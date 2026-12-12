@@ -2,43 +2,41 @@
 
 > **In this chapter, you will:**
 > - Attach an `Animation` to a signal so the renderer interpolates every change
-> - Choose between bezier curves and spring physics, and switch animation off
-> - Animate collection rows and conditional content with `.transition(...)`
-> - Morph one built-in shape into another
-> - Implement `Animatable` and drive an `AnimationTrack` yourself
+> - Choose between cubic Bézier curves, spring physics, and playback modifiers (delay, speed, repeat)
+> - Animate view insertion and removal with property transitions and opt-in GPU pixel transitions
+> - Morph between built-in shapes with `ShapeExt::morph_to`
+> - Implement `Interpolatable` and `Animatable`, and drive an `AnimationTrack` yourself
 
-WaterUI has no "start animation from A to B" call. You attach an `Animation`
-to a reactive value, and every later change to that value is interpolated
-instead of applied instantly. Because the metadata rides on the signal, every
-modifier or control that reads it animates the change with no further code.
-Structural changes (a row appearing, a view being replaced) are the second
-half of the story: they animate through a declared `Transition`, covered
-further down.
+WaterUI has no imperative "animate from A to B" call. Instead, you attach an
+`Animation` to a reactive signal, and every later update to that signal
+interpolates smoothly rather than jumping in one frame. Because the metadata
+travels with the signal, any modifier or control reading it animates without
+extra wiring. Structural changes, such as a list row appearing or a conditional branch
+swapping out, use a declared `Transition`, covered later in this chapter.
 
 ## Attaching an animation to a signal
 
-`SignalExt::with` attaches metadata to a signal's emissions. Pass an
-`Animation` and the value becomes animated:
+`SignalExt::with` attaches metadata to a signal's emissions. `Animation`,
+`Angle`, and `AnimationExt` are in the prelude, so you can pass an `Animation`
+straight to `.with(...)` and every downstream consumer receives that timing:
 
 ```rust
-use waterui::animation::Animation;
 use waterui::prelude::*;
 
 fn pulsing_box(scale: &Binding<f32>) -> impl View {
     let animated = scale.with(Animation::spring(300.0, 15.0));
 
-    Blue.size(80.0, 80.0).scale(animated.clone(), animated)
+    Blue.size(80.0, 80.0).scale(animated)
 }
 ```
 
-Setting `scale` to `1.5` now springs the box to its new size. The binding
-itself is unchanged: `with` returns a wrapper, so the same binding can feed
-several views with different timings. `Animation` is not in the prelude;
-import it from `waterui::animation`.
+Setting `scale` to `1.5` springs the box to its new size. The binding itself
+stays plain: `.with(...)` returns a wrapper signal, so one binding can drive
+several views with different curves. Uniform scaling takes one factor through
+`.scale(factor)`; per-axis scaling uses `.scale_xy(x, y)`.
 
-For the common case, `.animated()` attaches `Animation::Default`, the system
-timing. For a property change it is a 250 ms ease-in-out, which is what
-`Animation::duration()` and `Animation::curve()` report:
+For standard UI motion, `.animated()` attaches `Animation::DEFAULT`, a 250 ms
+ease-in-out in the shared timing engine:
 
 ```rust
 use waterui::prelude::*;
@@ -48,36 +46,42 @@ fn fading(opacity: &Binding<f32>) -> impl View {
 }
 ```
 
-`.animated()` comes from `AnimationExt`, which the prelude re-exports. It is
-the framework's only animation extension trait, so `waterui::animation::AnimationExt`
-and the prelude name the same thing, and `.with(animation)` is the one spelling
-for attaching an explicit animation.
+`.animated()` comes from `AnimationExt`, which the prelude re-exports. Use
+`.animated()` for the default timing and `.with(animation)` whenever you choose
+a specific curve or spring.
 
 ### Switching animation off
 
-A signal that names no animation leaves the choice to the receiver, and a
-control that owns its motion (a toggle, a slider, a progress bar) may still
-animate the change with its own default. `NoAnimation` states the opposite: the
-change must apply in the next frame.
+A signal carrying no animation metadata leaves the choice to the receiver, so a
+control that owns its own motion (a toggle, slider, or progress bar) may still
+animate the change. `NoAnimation` disables motion explicitly: the update lands
+on the next frame regardless of the receiver's default.
 
 ```rust
 use waterui::animation::NoAnimation;
 use waterui::prelude::*;
 
-fn snapping(angle: &Binding<f32>) -> impl View {
+fn snapping(angle: &Binding<Angle>) -> impl View {
     Blue.size(60.0, 60.0).rotation(angle.with(NoAnimation))
 }
 ```
 
-`NoAnimation` wins over an animation attached anywhere else on the same
-change, so `angle.animated().with(NoAnimation)` snaps too. Backends read the
-three cases (`Animated`, `Unspecified`, `Disabled`) through
-`waterui::animation::ChangeAnimation::of`; app code rarely needs it.
+`.rotation(...)` takes `impl IntoSignal<Angle>` rather than a raw float, so
+units are always explicit: build angles with `Angle::degrees(...)`,
+`Angle::radians(...)`, or `Angle::turns(...)` (plus `Angle::ZERO`,
+`Angle::QUARTER`, `Angle::HALF`, and `Angle::FULL`).
 
-## Bezier curves
+`NoAnimation` overrides any `Animation` attached anywhere else on the same
+change, so both `angle.animated().with(NoAnimation)` and
+`angle.with(NoAnimation).animated()` snap immediately. Backends distinguish the
+three metadata states (`Animated`, `Unspecified`, `Disabled`) through
+`waterui::animation::ChangeAnimation::of`; application code rarely needs to
+inspect it directly.
 
-`Animation::Bezier` is a timed curve through two control points, running from
-`(0, 0)` to `(1, 1)`. Four constructors match the CSS easing keywords:
+## Cubic Bézier curves
+
+Timed curves map normalized time to progress along a cubic Bézier from `(0, 0)`
+to `(1, 1)`. Four constructors match the standard CSS keywords:
 
 | Constructor | Control points | Behavior |
 |---|---|---|
@@ -86,70 +90,117 @@ three cases (`Animated`, `Unspecified`, `Disabled`) through
 | `Animation::ease_out(duration)` | `(0.0, 0.0, 0.58, 1.0)` | Starts fast, decelerates |
 | `Animation::ease_in_out(duration)` | `(0.42, 0.0, 0.58, 1.0)` | Slow start and end |
 
-`Animation::bezier` takes the control points directly:
+`Animation::bezier` accepts custom control points directly:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;
+use waterui::prelude::*;
 
 let gentle = Animation::bezier(Duration::from_millis(400), 0.25, 0.1, 0.25, 1.0);
 ```
 
-`x1` and `x2` must lie in `[0.0, 1.0]`, every value must be finite, and `y1`
-and `y2` are otherwise unclamped so curves can overshoot. The constructors are
-plain data: a debug build asserts the contract, and a consumer that takes an
-`Animation` from app code calls `Animation::validated`, which panics in debug
-builds and logs and falls back to `Animation::Default` in release builds.
+All four coordinates must be finite, and `x1` and `x2` must lie in `[0.0, 1.0]`
+so the curve remains a function of time; `y1` and `y2` are unclamped to allow
+overshoot. Debug builds assert these bounds in the constructor, and consumers
+call `Animation::validated`, which panics in debug builds and logs a contract
+violation while falling back to `Animation::DEFAULT` in release builds.
 
 ## Spring physics
 
-Drag releases and toggles feel wrong on a fixed-duration curve. Springs take
-stiffness (how hard the spring pulls) and damping (how fast oscillation dies):
+Drag releases, toggles, and interactive gestures feel stiff on a fixed duration
+because real motion responds to initial velocity. WaterUI exposes physical
+springs on a unit mass in two ways.
 
-```rust
-use waterui::animation::Animation;
-
-let springy = Animation::spring(100.0, 10.0);
-```
-
-The damping ratio `damping / (2 * sqrt(stiffness))` decides the character:
-below `1.0` the value overshoots and oscillates, at `1.0` it arrives as fast as
-possible without overshoot, above `1.0` it eases in slowly. Start at
-`(100.0, 10.0)`, lower the damping for more bounce, raise the stiffness to make
-it snappier. Stiffness must be finite and positive and damping finite and not
-negative.
-
-Springs have no natural end time. `Animation::duration()` reports 600 ms for
-scheduling purposes, but how long the motion looks like it lasts is decided by
-the physics parameters.
-
-## Curves as values
-
-`Animation::curve()` returns the `EasingCurve` behind an animation, and
-`EasingCurve` is also usable on its own (`waterui::easing::EasingCurve`). It has
-exactly two variants, `CubicBezier` and `Spring`, plus the constants `LINEAR`,
-`EASE_IN`, `EASE_OUT`, `EASE_IN_OUT` and the CSS `EASE`:
+You can pass stiffness and damping coefficients directly with
+`Animation::spring(stiffness, damping)`, or work in perceptual terms with
+`Animation::spring_response(response, damping_ratio)` and three presets:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;
-use waterui::easing::EasingCurve;
+use waterui::prelude::*;
 
-let curve = Animation::ease_in(Duration::from_millis(200)).curve();
-assert_eq!(curve, EasingCurve::EASE_IN);
+let custom_physics = Animation::spring(100.0, 10.0);
+let perceptual = Animation::spring_response(Duration::from_millis(450), 0.85);
 
-// Ease-out is ahead of linear at the halfway mark.
+let smooth = Animation::smooth(); // critically damped (damping ratio 1.0), 500 ms response
+let snappy = Animation::snappy(); // slight overshoot (0.85), 500 ms response
+let bouncy = Animation::bouncy(); // visible bounce (0.70), 500 ms response
+```
+
+For `Animation::spring`, the damping ratio is `damping / (2 * sqrt(stiffness))`:
+below `1.0` the spring overshoots and oscillates, at `1.0` it reaches the target
+as fast as possible without overshoot, and above `1.0` it settles slowly. Both
+stiffness and damping (or response and damping ratio) must be finite and
+strictly greater than zero, since an undamped spring never settles.
+
+Springs run in real seconds until every lane stays within
+`waterui::easing::SETTLE_TOLERANCE` of the target. `Animation::cycle_duration()`
+and `Animation::duration()` compute that settling duration from the physics
+parameters rather than guessing a fixed constant.
+
+### Delay, speed, and repeat
+
+Any curve or spring accepts schedule modifiers before you attach it to a signal:
+
+```rust
+use core::time::Duration;
+use waterui::animation::Repeat;
+use waterui::prelude::*;
+
+let staggered = Animation::ease_out(Duration::from_millis(250))
+    .delay(Duration::from_millis(80))
+    .speed(1.25);
+
+let pulsing = Animation::ease_in_out(Duration::from_millis(600))
+    .repeat(Repeat::Forever { autoreverse: true });
+```
+
+`Repeat` has three variants: `Repeat::Once` (the default),
+`Repeat::Count { count, autoreverse }`, and `Repeat::Forever { autoreverse }`.
+`Animation::total_duration()` returns `Option<Duration>`, yielding `None` for
+`Repeat::Forever`; `Animation::duration()` returns `Duration::MAX` instead.
+
+## Timing and easing curves as values
+
+`Animation::timing()` returns the single-cycle `Timing` enum: either
+`Timing::Curve { curve: CubicBezier, duration }` or `Timing::Spring(Spring)`.
+`Animation::playback()` returns the full `Playback` schedule with delay, speed,
+and repeat.
+
+When you only need a normalized timing curve without a duration or schedule, use
+`waterui::easing::EasingCurve`. It represents a cubic Bézier with the CSS
+constants `LINEAR`, `EASE`, `EASE_IN`, `EASE_OUT`, and `EASE_IN_OUT`, plus
+`EasingCurve::bezier(x1, y1, x2, y2)`:
+
+```rust
+use core::time::Duration;
+use waterui::easing::{EasingCurve, Timing};
+use waterui::prelude::*;
+
+let anim = Animation::ease_in(Duration::from_millis(200));
+assert_eq!(
+    anim.timing(),
+    Timing::Curve {
+        curve: EasingCurve::EASE_IN.cubic_bezier(),
+        duration: 0.2,
+    }
+);
+
+// Ease-out is already past 0.5 at the halfway mark.
 assert!(EasingCurve::EASE_OUT.ease(0.5) > 0.5);
 ```
 
+Both `waterui-animation` and the Cherenkov rendering engine evaluate curves and
+springs through the same `waterui-easing` math, so sampled values agree across
+CPU tracks, GPU transitions, and native backends.
+
 ## Different curves, one state change
 
-Each signal carries its own metadata, so a single state change can drive
-several properties on different timings:
+Because each signal carries its own metadata, one state flip can animate several
+properties on independent schedules:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;
 use waterui::prelude::*;
 
 fn card(revealed: &Binding<bool>) -> impl View {
@@ -167,17 +218,16 @@ fn card(revealed: &Binding<bool>) -> impl View {
         .padding()
         .opacity(opacity)
         .offset(0.0, offset_y)
-        .scale(scale.clone(), scale)
+        .scale(scale)
 }
 ```
 
-Flipping `revealed` starts all three at once, and each settles on its own
-schedule. A derived signal animates the same way: attach the metadata after
-the `map` or `zip`.
+Flipping `revealed` starts all three animations at once and lets each settle on
+its own curve. Derived signals work the same way: attach `.animated()` or
+`.with(...)` after `.map(...)` or `.zip(...)`.
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;
 use waterui::prelude::*;
 
 let count = Binding::i32(0);
@@ -193,32 +243,27 @@ let area = width
 
 ## What reads animation metadata
 
-The transform modifiers `.scale()`, `.rotation()` and `.offset()` and the
-`.opacity()` modifier take a signal and hand its animation to the platform
-animator, so the value is interpolated frame by frame. `.rotation()` is in
-degrees. Controls that own a value, such as `progress`, toggles and sliders,
-read the metadata of their bound signal as well. The example in
-`examples/animation` uses buttons to drive the scale, rotation and offset
-transforms and a progress bar.
+The visual modifiers `.scale()`, `.scale_xy()`, `.scale_from()`,
+`.scale_xy_from()`, `.rotation()`, `.rotation_from()`, `.offset()`, and
+`.opacity()` read signal metadata and interpolate frame by frame without
+re-running layout. Controls that own a value, such as `progress`, toggles, and
+sliders, also respect animation metadata on their bound signals.
 
-Layout parameters such as a stack's `spacing` or a `Frame`'s `width` accept
-signals and re-run layout when they change. To move something smoothly, animate a transform
-on top of a stable layout instead of animating the layout itself.
+Layout parameters like a stack's `spacing` or a frame's `width` accept signals
+too, but changing them re-runs layout. When you want smooth 60/120 Hz motion,
+animate a transform on top of a stable layout rather than animating layout
+dimensions directly.
 
 ## Animating structure with transitions
 
-A signal animation interpolates a value. It cannot animate a view that is
-being created or destroyed. For that, `View::transition` declares how a view
-enters and leaves:
+A signal animation interpolates a property on an existing view; it cannot
+animate a view being inserted into or removed from the tree. For structural
+changes, `ViewExt::transition` declares how a view enters and leaves:
 
 ```rust
 use core::time::Duration;
-use waterui::Identifiable;
-use waterui::PropertyTransition;
-use waterui::animation::Animation;
 use waterui::layout::stack::VStack;
 use waterui::prelude::*;
-use waterui::reactive::collection::List as ReactiveList;
 
 #[derive(Clone, Identifiable)]
 struct Message {
@@ -227,7 +272,7 @@ struct Message {
     title: Str,
 }
 
-fn inbox(rows: &ReactiveList<Message>) -> impl View {
+fn inbox(rows: &BindingList<Message>) -> impl View {
     VStack::for_each(rows.clone(), |message: Message| {
         text(message.title)
             .transition(PropertyTransition::opacity())
@@ -237,62 +282,63 @@ fn inbox(rows: &ReactiveList<Message>) -> impl View {
 }
 ```
 
-`.transition(...)` returns metadata whose `.animation(...)` sets the timing
-shared by the whole transition (the default is `Animation::Default`). Value
-updates never trigger it; only structural events do. Applied to a collection
-row it follows that row's membership; applied to a `Dynamic` (the view behind
-`watch` and `when`, see [the conditional chapter](../03-ui/06-conditional.md))
-it decorates the content that replaces the old content.
+`.transition(...)` wraps the view in `Transitioned<V>`, whose `.animation(...)`
+sets the timing shared across the transition (defaulting to
+`Animation::DEFAULT`). Ordinary property updates never trigger a transition;
+only structural insertion and removal do. On a collection row, the transition
+tracks row membership. On a `Dynamic` view (the mechanism behind `watch` and
+`when`; see [the conditional chapter](../03-ui/06-conditional.md)), it animates
+the swap between old and new branches.
 
-Removal has a defined shape, specified in section 4.5 of
-[the layout spec](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md):
+Removal follows a fixed contract (section 4.5 of
+[the layout spec](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md)):
 
-- The leaving view exits the accessibility tree, hit testing and focus
-  immediately. What remains is a non-interactive visual.
-- A row leaving a collection keeps a layout slot at the size it last measured
-  until the transition completes; then the siblings move into the freed space
-  using the container's animation.
-- Content a `watch` or `when` replaces holds no slot: the enclosing layout sizes
-  the live content alone, and the old visual paints at its last frame beneath it
-  until its transition completes.
-- An inserted row gets its slot at once at its normal size and animates only its
-  content. Re-inserting an item that is still leaving creates a new row; the old
-  visual finishes on its own clock.
+- The outgoing view leaves the accessibility tree, hit testing, and focus
+  immediately. Only a non-interactive visual remains while it animates out.
+- A leaving collection row keeps its last measured layout slot until the
+  transition completes, after which siblings close the gap.
+- Content replaced inside `watch` or `when` holds no layout slot: the container
+  sizes the new view immediately while the old visual finishes beneath it.
+- An inserted row receives its normal layout slot right away and animates its
+  visuals in. Re-inserting an item that is still exiting spawns a fresh row
+  while the old visual finishes on its own clock.
 
-The declaration is read from the row's outermost wrapper, so put `.transition(...)`
-last in the modifier chain. A row that declares no transition is inserted and
-removed at once, and its slot is released immediately.
+Put `.transition(...)` last in a row's modifier chain so the container reads it
+from the outermost wrapper. Rows without a transition appear and vanish in a
+single frame.
 
-### The transition vocabulary
+### Property transitions
 
-`PropertyTransition` builds the native-property effects. Each is a progress
-between the presented view and an absent endpoint, played backwards on
-insertion:
+`PropertyTransition` covers native property effects without capturing view
+pixels. Each constructor describes the view's absent endpoint (`progress = 1.0`);
+insertion plays the same path in reverse (`1.0 -> 0.0`):
 
 | Constructor | Absent state |
 |---|---|
 | `PropertyTransition::opacity()` | Fully transparent |
-| `PropertyTransition::scale(factor)` | Scaled about the center |
-| `PropertyTransition::move_in(edge)` | One slot extent toward an `Edge` |
-| `PropertyTransition::blur(radius)` | Blurred by a radius in logical pixels |
-| `PropertyTransition::rotation(radians)` | Rotated clockwise |
-| `PropertyTransition::slide()` | Enters from leading, leaves toward trailing |
+| `PropertyTransition::scale(factor)` | Scaled uniformly about the center |
+| `PropertyTransition::offset(x, y)` | Displaced by `(x, y)` logical pixels |
+| `PropertyTransition::move_in(edge)` | Displaced by one slot extent toward `edge` |
+| `PropertyTransition::slide()` | Enters from `Edge::Leading`, leaves toward `Edge::Trailing` |
+| `PropertyTransition::blur(radius)` | Blurred by `radius` logical pixels |
+| `PropertyTransition::rotation(angle)` | Rotated clockwise by `Angle` |
 
-`Edge` has four logical cases, `Top`, `Bottom`, `Leading` and `Trailing`;
-leading and trailing flip in right-to-left layouts. Transitions compose with
-the `Transition` trait, and `AnyTransition::asymmetric` gives insertion and
-removal different effects:
+`Edge` has four logical variants (`Top`, `Bottom`, `Leading`, `Trailing`);
+`Leading` and `Trailing` flip automatically in right-to-left layouts. Combine
+multiple effects with `Transition::combined`, and split insertion from removal
+with `AnyTransition::asymmetric`:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;
 use waterui::prelude::*;
-use waterui::{AnyTransition, Edge, PropertyTransition, Transition};
 
 fn toast_transition() -> impl Transition {
     AnyTransition::asymmetric(
-        PropertyTransition::move_in(Edge::Bottom).combined(PropertyTransition::opacity()),
-        PropertyTransition::scale(0.9).combined(PropertyTransition::opacity()),
+        PropertyTransition::move_in(Edge::Bottom)
+            .combined(PropertyTransition::opacity()),
+        PropertyTransition::scale(0.9)
+            .combined(PropertyTransition::rotation(Angle::degrees(-4.0)))
+            .combined(PropertyTransition::opacity()),
     )
 }
 
@@ -304,99 +350,150 @@ fn toast(message: Str) -> impl View {
 }
 ```
 
-Combined effects share one timing and one progress signal.
+Combined transitions share a single animation clock and progress signal.
 
-### Reduced motion
+### GPU pixel transitions
 
-Every transition declares its reduced form through `Transition::reduced`,
-which defaults to a plain opacity fade. When the `ReduceMotion(true)` flag is
-in the environment, each transition site plays the reduced form instead:
-movement, scale, rotation and blur collapse to a fade, and a combined or
-asymmetric transition reduces each part.
+For effects that deform or shatter the rendered pixels of a view, enable the
+opt-in `transition` feature on `waterui` (which implies `gpu`):
 
-The Apple and Hydrolysis backends read the flag from the environment, but
-neither sets it from the system accessibility preference, so you install it
-yourself for the subtree it covers:
+```toml
+waterui = { version = "0.6", features = ["transition"] }
+```
+
+This exposes `waterui::transition` with five self-drawn GPU transitions, each
+implementing `Transition`:
+
+| Transition | Visual effect | Notable builders |
+|---|---|---|
+| `Disintegrate` | Breaks the view into color-sampled dust blocks along a sweep front | `sweep`, `block_size`, `drift`, `gravity`, `curl`, `curl_frequency`, `jitter`, `seed` |
+| `Dissolve` | Erodes pixels along a fractal noise threshold with a glowing edge | `scale`, `edge_width`, `glow_color`, `glow_intensity`, `seed` |
+| `Pixelate` | Grows mosaic blocks that shrink and drop out | `max_block_size`, `seed` |
+| `Burn` | Advances a directional fire front with char darkening and embers | `edge`, `flame_width`, `char_width`, `noise_scale`, `seed` |
+| `Shatter` | Fractures the view into Voronoi shards with spread, spin, and gravity | `grid`, `spread`, `gravity`, `spin`, `seed` |
+
+Like property transitions, pixel transitions play forward on removal and in
+reverse on insertion, compose with `AnyTransition::asymmetric`, and automatically
+collapse to a plain opacity fade when reduced motion is active:
 
 ```rust
-use waterui::ReduceMotion;
+use core::time::Duration;
 use waterui::prelude::*;
+use waterui::transition::{Burn, Disintegrate, Dissolve, Pixelate, Shatter};
 
-fn settings(reduce_motion: bool) -> impl View {
-    vstack((text("Notifications"), text("Privacy"))).with(ReduceMotion(reduce_motion))
+fn dramatic_card(visible: &Binding<bool>) -> impl View {
+    let fx = AnyTransition::asymmetric(
+        Dissolve::new().scale(12.0),
+        Disintegrate::new().sweep(Edge::Trailing).block_size(2.5),
+    );
+
+    let _others = (
+        Pixelate::new().max_block_size(20.0),
+        Burn::new().edge(Edge::Bottom),
+        Shatter::new().grid(6, 4).spread(0.5),
+    );
+
+    when(visible.clone(), move || {
+        text("Archived")
+            .padding()
+            .transition(fx.clone())
+            .animation(Animation::ease_in_out(Duration::from_millis(500)))
+    })
 }
 ```
 
-A test puts it in the `Environment` it mounts with:
+Removal captures the view once into a frozen texture and renders the effect in a
+window-level overlay so particles and shards can travel outside the original
+layout bounds.
+
+### Reduced motion
+
+Every `Transition` defines a reduced fallback through `Transition::reduced`,
+which defaults to `PropertyTransition::opacity()`. When `ReduceMotion` is active
+in the environment, each transition site starts the reduced form instead:
+movement, scale, rotation, blur, and GPU pixel effects collapse to a fade.
+
+Platform hosts install `ReduceMotion` from the operating system's accessibility
+setting at startup and update its underlying signal live when the user toggles
+it. `ReduceMotion` wraps a private `Computed<bool>`; build custom scopes or test
+overrides with `ReduceMotion::new(...)`, which accepts a `bool`,
+`Binding<bool>`, or `Computed<bool>`:
 
 ```rust
-use waterui::Environment;
-use waterui::ReduceMotion;
+use waterui::prelude::*;
 
-let mut env = Environment::new();
-env.insert(ReduceMotion(true));
+fn settings(reduce_motion: &Binding<bool>) -> impl View {
+    vstack((text("Notifications"), text("Privacy")))
+        .with(ReduceMotion::new(reduce_motion.clone()))
+}
 ```
 
-Pixel-effect transitions (those that capture the view and draw through a GPU
-effect) are a backend-facing part of the `Transition` trait (`body` and
-`captures_content`); the `PropertyTransition` family covers app code.
+In unit tests, insert it directly into the `Environment`:
+
+```rust
+use waterui::prelude::*;
+
+let mut env = Environment::new();
+env.insert(ReduceMotion::new(true));
+assert!(ReduceMotion::is_reduced(&env));
+```
 
 ## Scrolling with an animation
 
-`ScrollController::animate_to` takes the same `Animation`, so a scripted
-scroll moves with the curve you choose; `Animation::Default` there plays the
-backend's own scroll motion. A later request, or the user scrolling, takes
-over a flight still in progress:
+`ScrollController::animate_to` takes the same `Animation` type, so scripted
+scrolls can follow any curve or spring (`Animation::DEFAULT` uses the backend's
+native scroll motion). A newer request or manual user scrolling cancels an
+in-flight animated scroll:
 
 ```rust
-use waterui::animation::Animation;
 use waterui::layout::{Point, scroll::ScrollController};
+use waterui::prelude::*;
 
 let controller = ScrollController::new(Point::zero());
 controller.scroll_to(Point::new(0.0, 2_400.0));
 controller.animate_to(Point::zero(), Animation::spring(100.0, 10.0));
 ```
 
-Attach the controller to a scroll view with `ScrollView::scroll_controller`.
-See [the lists chapter](../03-ui/05-lists.md) and
-[the layout chapter](../03-ui/02-layout.md) for the scroll views it drives.
+Attach the controller with `ScrollView::scroll_controller`. See
+[the lists chapter](../03-ui/05-lists.md) and
+[the layout chapter](../03-ui/02-layout.md) for scroll views.
 
 ## Shape morphing
 
-A shape is not a value a modifier interpolates, so `waterui::shape` provides
-morphing directly through `ShapeExt::morph_to`. It draws the in-between
-silhouettes live through a `Canvas`, so every backend produces the same outline
-at every progress, in square and non-square boxes alike:
+Shapes are geometry rather than scalar properties, so `ShapeExt::morph_to`
+interpolates between built-in shapes directly and renders the live silhouette on
+a `Canvas`. Every backend draws the same outline in both square and non-square
+bounds:
 
 ```rust
 use core::time::Duration;
+use waterui::animation::Repeat;
 use waterui::prelude::*;
-use waterui::shape::{Capsule, Circle, Rectangle, RoundedRectangle, ShapeExt};
 
 fn morphs() -> impl View {
     hstack((
         Circle
             .morph_to(RoundedRectangle::new(0.22), Color::srgb_hex("#3B82F6"))
-            .duration(Duration::from_millis(1100))
+            .animation(
+                Animation::ease_in_out(Duration::from_millis(1100))
+                    .repeat(Repeat::Forever { autoreverse: true }),
+            )
             .size(90.0, 90.0),
         Rectangle
             .morph_to(Capsule, Color::srgb_hex("#10B981"))
-            .duration(Duration::from_millis(900))
-            .autoreverse(true)
+            .animation(Animation::ease_out(Duration::from_millis(900)))
             .size(128.0, 72.0),
     ))
 }
 ```
 
-By default a morph repeats and reverses every other cycle (900 ms per cycle,
-ease-in-out). `MorphShape` configures that with `.duration`, `.easing`,
-`.repeat` and `.autoreverse`, or takes a whole `MorphAnimation`; `MorphAnimation::once`
-builds a one-shot. To drive the morph yourself, pass a progress signal in
-`[0, 1]`, which takes precedence over the clock:
+By default, `MorphShape` runs a 900 ms ease-in-out repeating forever with
+autoreverse. Override the timing with `.animation(Animation)`, or take direct
+control with a reactive progress signal in `[0.0, 1.0]`, which overrides the
+clock:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Circle, Rectangle, ShapeExt};
 
 fn manual_morph(progress: &Binding<f32>) -> impl View {
     Circle
@@ -406,21 +503,25 @@ fn manual_morph(progress: &Binding<f32>) -> impl View {
 }
 ```
 
-Morphing supports the built-in shapes: `Rectangle`, `Circle`, `Ellipse`,
-`Capsule`, `RoundedRectangle`, `UnevenRoundedRectangle`,
-`FixedRoundedRectangle` and `FixedUnevenRoundedRectangle`. A custom `Path` has
-no parameters to interpolate, so `morph_to` panics when either end is one.
+Morphing supports all parameterized built-in shapes (`Rectangle`, `Circle`,
+`Ellipse`, `Capsule`, `RoundedRectangle`, `UnevenRoundedRectangle`,
+`FixedRoundedRectangle`, and `FixedUnevenRoundedRectangle`). A custom `Path` has
+no corner parameters to blend; passing one triggers a contract violation that
+panics in debug builds and holds the other shape steady in release builds.
 
 ## Making your own types animatable
 
-Interpolation is defined by two small traits. `Interpolatable` (in
-`waterui::easing`) blends two values at a progress `t`; `Animatable` (in
-`waterui::animation`) maps a type to a payload that is `Interpolatable` and back:
+Animation tracks blend values by decomposing them into scalar `f64` lanes.
+`Interpolatable` (in `waterui::easing`) defines that lane layout so curves can
+blend every lane in lockstep and springs can carry per-lane velocity across
+mid-flight retargets. `Animatable` (in `waterui::animation`) maps a type to its
+`Interpolatable` payload and back:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::{Animatable, Animation};
+use waterui::animation::Animatable;
 use waterui::easing::Interpolatable;
+use waterui::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rgb {
@@ -430,11 +531,19 @@ struct Rgb {
 }
 
 impl Interpolatable for Rgb {
-    fn lerp(&self, other: &Self, t: f32) -> Self {
+    const LANES: usize = 3;
+
+    fn write_lanes(&self, lanes: &mut [f64]) {
+        lanes[0] = f64::from(self.r);
+        lanes[1] = f64::from(self.g);
+        lanes[2] = f64::from(self.b);
+    }
+
+    fn from_lanes(lanes: &[f64]) -> Self {
         Self {
-            r: self.r.lerp(&other.r, t),
-            g: self.g.lerp(&other.g, t),
-            b: self.b.lerp(&other.b, t),
+            r: lanes[0] as f32,
+            g: lanes[1] as f32,
+            b: lanes[2] as f32,
         }
     }
 }
@@ -458,51 +567,57 @@ let mid = Animation::linear(Duration::from_millis(100)).interpolate(
     &blue,
     Duration::from_millis(50),
 );
+assert!((mid.r - 0.5).abs() < 1e-5 && (mid.b - 0.5).abs() < 1e-5);
 ```
 
-The framework implements `Interpolatable` for `f32`, `f64`, tuples up to four
-elements and arrays, and `Animatable` for the same shapes. If your type is a
-bag of those, export a tuple or array as `AnimatableData` and you never write
-the blend yourself.
+`Interpolatable` provides `lerp(&self, other: &Self, t: f64)` automatically from
+your lane methods. The framework already implements `Interpolatable` and
+`Animatable` for `f32`, `f64`, tuples up to four elements, and fixed-size arrays
+(and `Interpolatable` for `Angle`). If your type is a plain group of scalars,
+set `type AnimatableData = [f32; 3];` (or a tuple) in `Animatable` and skip
+implementing `Interpolatable` altogether.
 
 ## Driving a timeline yourself
 
-Custom renderers sometimes own their frame loop. `AnimationTrack<T>` holds one
-value plus its in-flight animation, and you advance it by a frame delta:
+Custom renderers and GPU views often own their frame loop. `AnimationTrack<T>`
+holds one `Animatable` value plus its active animation and advances by a frame
+delta:
 
 ```rust
 use core::time::Duration;
-use waterui::animation::{Animation, AnimationTrack};
+use waterui::animation::AnimationTrack;
+use waterui::prelude::*;
 
 let mut track = AnimationTrack::new(0.0_f32);
 track.set_target(1.0, Some(Animation::ease_in_out(Duration::from_millis(120))));
 assert!(track.is_active());
 
-// Once per frame, with the frame's delta:
 while track.advance(Duration::from_millis(16)) {
     let _sample = track.value();
 }
 assert_eq!(track.value(), 1.0);
 ```
 
-`advance` returns `true` while the animation is still running and lands the
-value exactly on the target when it completes. `set_target` with `None`, or
-with a zero-duration animation, applies the value immediately. For a one-off
-sample without a track, `Animation::interpolate`, `Animation::progress` and
-`Animation::is_complete` take the elapsed time directly.
+`advance` returns `true` while motion is still in progress and snaps exactly to
+the target on completion. Calling `set_target` mid-flight starts from the
+current value and carries over the current per-lane velocity, so an interrupted
+spring redirects smoothly instead of snapping to zero velocity. Passing `None`
+(or a zero-duration, non-repeating curve with no delay) snaps immediately. For
+stateless one-off sampling without a track, call `Animation::interpolate`,
+`Animation::progress`, or `Animation::is_complete` directly with an elapsed
+`Duration`.
 
 ## Testing animation
 
-The animation clock is virtual in `waterui-testing`: it advances when frames are
-pumped, never with wall-clock time. A test that sleeps freezes the clock and
-captures the end state while still passing, so tests never call
-`std::thread::sleep`. Sample a phase with `OffscreenApp::pump_for`:
+In `waterui-testing`, the animation clock is virtual: time advances only when
+your test pumps frames, not by wall-clock time. Skip `std::thread::sleep` and
+drive frames with `OffscreenApp::pump_for`:
 
 ```rust,ignore
 use std::time::Duration;
 use waterui_testing::{Role, TestStyle, ui};
 
-let mut rows = ReactiveList::from(vec![
+let mut rows = BindingList::from(vec![
     Message { id: 1, title: "Welcome".into() },
     Message { id: 2, title: "Invoice".into() },
 ]);
@@ -517,21 +632,21 @@ let _ = rows.remove(0);
 app.pump_for(Duration::from_millis(16));
 assert_eq!(app.query().role(Role::LABEL).all().len(), 1);
 
-// ...while its 220 ms removal holds the slot; sample mid-exit, then settled.
+// ...while its 220 ms removal keeps the layout slot; sample mid-exit, then settled.
 app.pump_for(Duration::from_millis(90));
 app.pump_for(Duration::from_millis(200));
 ```
 
-The fragment reuses `inbox` and `Message` from the transition example above
-and needs `waterui-testing` as a dev-dependency.
-`pump_until(timeout, condition)` pumps frames until a condition holds. See
+This snippet reuses `inbox` and `Message` from the transition section above and
+requires `waterui-testing` as a dev-dependency. `pump_until(timeout, condition)`
+pumps frames until a predicate succeeds. See
 [the testing chapter](../07-tools/03-testing.md) for the query and snapshot
 APIs.
 
 ## What's next
 
-Animation reacts to state; gestures produce it. In the
-[next chapter](02-gestures.md) you will recognize taps, drags, pinches and
-rotations, and feed them into the signals you just learned to animate. For the
-signals themselves, see [the reactive chapter](../02-core/02-reactive.md), and
-for the modifiers the transforms come from, [the modifiers chapter](../02-core/04-modifiers.md).
+Animations respond to state changes; in the [next chapter](02-gestures.md), you
+will recognize taps, drags, pinches, and rotations to drive that state. For the
+signals themselves, see [the reactive chapter](../02-core/02-reactive.md); for
+visual transform modifiers, see
+[the modifiers chapter](../02-core/04-modifiers.md).

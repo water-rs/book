@@ -1,13 +1,13 @@
 # Modifiers and ViewExt
 
 > **In this chapter, you will:**
-> - Understand how modifier chaining builds a nested type, and why order matters
-> - Size, pad, and align views, and tell the `Frame` modifiers from the rest
-> - Style views with backgrounds, borders, shadows, clips, transforms, and tints
-> - Inject state into handlers with `.state(...)` and disable a whole subtree correctly
-> - Find any modifier quickly in an index of every `ViewExt` and `FilterViewExt` method
+> - See how modifier chaining wraps a view in nested static types, and why order matters
+> - Size, pad, align, and measure views with `Frame`, `EdgeInsets`, and `report_size`
+> - Style views and subtrees with backgrounds, borders, shadows, clips, transforms, `muted`, `control_size`, and `text_selectable`
+> - Attach gestures, hover handlers, tooltips, badges, `sensory_feedback`, `task`, and `capture`, and inject handler state with `.state(...)`
+> - Look up every `ViewExt` and `FilterViewExt` method in the complete index
 
-Modifiers are chainable methods that add styling, layout, and behavior to any view. Instead of a constructor with twenty parameters, you describe the view once and layer on the rest:
+Modifiers are chainable methods that add styling, layout, and behavior to any view. Instead of constructors with twenty optional parameters, you construct the view once and layer modifiers on top:
 
 ```rust
 use waterui::prelude::*;
@@ -26,18 +26,18 @@ fn badge_label() -> impl View {
 
 ## How modifiers work
 
-Every method on `ViewExt` consumes `self` and returns a new type that wraps it:
+Every method on `ViewExt` consumes `self` and returns a new typed wrapper:
 
 ```rust,ignore
 text!("Hello")                          // Text
-    .padding()                          // Padding
-    .background(Color::blue())          // BackgroundView<Padding, Color>
-    .border(Color::srgb(0, 0, 0), 1.0)  // Metadata<Border>
+    .padding()                          // Padding<Text>
+    .background(Color::blue())          // BackgroundView<Padding<Text>, Color>
+    .border(Color::srgb(0, 0, 0), 1.0)  // Metadata<Border, BackgroundView<Padding<Text>, Color>>
 ```
 
-Each step is a typed wrapper, not an entry in a runtime property bag, so passing the wrong kind of argument is a compile error. Most modifiers return a `Metadata<T>` (the content, held as an `AnyView`, plus a typed value `T` a backend reads), an `IgnorableMetadata<T>` (the same, but a backend that does not understand `T` renders the content unchanged), or a small wrapper view such as `Padding` or `Frame`. A few return `impl View` because they compose several others. Because `Metadata<T>` erases its content, the type records the outermost modifier, not the whole chain.
+Each step produces a concrete wrapper type rather than a runtime property bag, so passing the wrong argument type fails at compile time. Most modifiers return `Metadata<T, Self>` (pairing `Self` with a `MetadataKey` value `T`), a layout wrapper like `Padding<Self>` or `Frame<Self>`, an environment scope (`With<Self, T>` or `Installed<Self, P>`), or `impl View` when composing several modifiers.
 
-`ViewExt` is blanket-implemented for every view, and it is in the prelude, so `use waterui::prelude::*;` is all you need:
+`ViewExt` is blanket-implemented for every `View + Sized` and exported by `waterui::prelude::*`:
 
 ```rust,ignore
 pub trait ViewExt: View + Sized { /* ... */ }
@@ -47,9 +47,9 @@ impl<V: View + Sized> ViewExt for V {}
 
 ## Layout modifiers
 
-### padding
+### `padding`
 
-`padding()` adds 14 points on every side. `padding_with` takes anything that converts to `EdgeInsets`, reactive or not, and `padding_horizontal` / `padding_vertical` pad one axis:
+`padding()` adds 14 points on every side (`DEFAULT_PADDING`). `padding_with` accepts any `IntoSignal<EdgeInsets>`, `padding_horizontal` and `padding_vertical` pad one axis, and `padding_on` pads a chosen `EdgeSet`:
 
 ```rust
 use waterui::prelude::*;
@@ -58,7 +58,7 @@ fn padded() -> impl View {
     vstack((
         text!("Default").padding(),
         text!("Uniform").padding_with(16.0),
-        text!("Vertical, horizontal").padding_with((8.0, 16.0)),
+        text!("Symmetric").padding_with(EdgeInsets::symmetric(8.0, 16.0)),
         text!("Top, leading, bottom, trailing").padding_with([4.0, 16.0, 12.0, 16.0]),
         text!("Explicit").padding_with(EdgeInsets::new(10.0, 20.0, 10.0, 20.0)),
     ))
@@ -68,50 +68,56 @@ fn rails() -> impl View {
     vstack((
         text!("Side rails").padding_horizontal(24.0),
         text!("Top and bottom").padding_vertical(8.0),
+        text!("Top and leading").padding_on(EdgeSet::TOP | EdgeSet::LEADING, 12.0),
     ))
 }
 ```
 
-`EdgeInsets::new` takes `top, leading, bottom, trailing`, the same order as the four-element array. `EdgeInsets::all` and `EdgeInsets::symmetric(vertical, horizontal)` cover the common shapes.
+`EdgeInsets::new` takes `top, leading, bottom, trailing`, matching the four-element array order. `EdgeInsets::all`, `EdgeInsets::symmetric(vertical, horizontal)`, and builders such as `EdgeInsets::vertical(8.0).with_horizontal(16.0)` cover common combinations. Every padding variant accepts a reactive signal (`IntoSignal<EdgeInsets>` or `IntoSignalF32`).
 
-### Size, constraints, and alignment
+### Size, constraints, alignment, and `report_size`
 
-`width`, `height`, `size`, the `min_*` and `max_*` variants, and `alignment` all wrap the view in a `Frame`:
+`width`, `height`, `ideal_width`, `ideal_height`, `min_*`, `max_*`, `size`, `min_size`, `max_size`, and `alignment` all wrap the view in a `Frame`. Every numeric sizing modifier accepts `impl IntoSignalF32`, so both constants and reactive bindings drive layout directly:
 
 ```rust
 use waterui::prelude::*;
 
 fn sized() -> impl View {
+    let column_width = Binding::f32(200.0);
+
     vstack((
         Color::red().width(100.0),
-        Color::red().size(100.0, 50.0),
+        text!("Fixed box").size(140.0, 44.0),
         text!("Bounded").min_size(80.0, 40.0).max_size(300.0, 200.0),
-        text!("Top left").width(200.0).height(60.0).alignment(Alignment::TopLeading),
+        text!("Dynamic")
+            .width(column_width)
+            .height(60.0)
+            .alignment(Alignment::TopLeading),
     ))
 }
 ```
 
-On a `Text`, `.size(..)` is the *font* size: `Text`'s own one-argument method shadows the two-argument frame `.size(w, h)`, so size a text frame with `.width(..).height(..)` as above.
+On `Text`, font sizing uses `.font_size(...)`, so `.size(w, h)` applies the frame size without shadowing. Calling a `ViewExt` sizing method wraps the view in a new `Frame`; chaining `Frame`'s own methods (`.width(...)`, `.height(...)`, `.min_width(...)`, `.max_width(...)`, `.alignment(...)`) mutates fields on that same `Frame` instead of nesting another one.
 
-The `ViewExt` versions take plain `f32`. `Frame` itself is chainable, and its own methods (`width`, `height`, `ideal_width`, `ideal_height`, `min_*`, `max_*`) accept any `IntoSignalF32`, so a reactive constraint re-runs layout:
+To observe a view's committed placed size after layout without altering proposals, attach `.report_size(&binding)`. The backend writes into the `Binding<Size>` only when the committed size changes:
 
 ```rust
+use waterui::layout::Size;
 use waterui::prelude::*;
 
-fn reactive_width() -> impl View {
-    let column_width = Binding::f32(200.0);
+fn adaptive() -> impl View {
+    let size = Binding::container(Size::zero());
 
-    text!("Hello")
-        .alignment(Alignment::Leading) // ViewExt method, returns a Frame
-        .width(column_width)           // Frame's own method, reactive
+    when(size.map(|s| s.width > 600.0), || text("Wide"))
+        .otherwise(|| text("Narrow"))
+        .max_width(f32::INFINITY)
+        .report_size(&size)
 }
 ```
 
-Each `ViewExt` call starts a new `Frame`, so `text!("A").min_size(80.0, 40.0).max_size(300.0, 200.0)` nests two frames. Calling a method `Frame` has itself, as `.width(column_width)` does above, sets a field on the same frame.
+### `aspect_ratio` and `layout_priority`
 
-### aspect_ratio and layout_priority
-
-`aspect_ratio(ratio)` fits the view inside what it is offered at a width-to-height ratio. For the filling mode, construct `AspectRatio::new(view, ratio, ContentMode::Fill)` yourself. `layout_priority(i32)` decides who gives way when a stack runs short: the lowest priority is compressed first, and the default is `0`.
+`aspect_ratio(ratio)` accepts any `IntoSignalF32` and defaults to `ContentMode::Fit`, shrinking the view to fit inside its proposed bounds. Chain `.content_mode(ContentMode::Fill)` on the returned `AspectRatio` to cover the box instead. `layout_priority(i32)` decides which sibling yields first when a stack runs short: lower priorities compress first, and the default is `0`.
 
 ```rust
 use waterui::prelude::*;
@@ -130,7 +136,7 @@ fn thumbnail() -> impl View {
 
 ### Alignment guides
 
-`horizontal_alignment_guide` and `vertical_alignment_guide` override where one view's guide sits. The closure receives the view's `ViewDimensions` and returns the guide position in the view's own coordinates; stacks and frames use it when they line children up. Overriding a guide changes where the child lines up, never how much space it claims.
+`horizontal_alignment_guide` and `vertical_alignment_guide` override where a view's alignment guide sits in its own coordinate space. The closure receives `&ViewDimensions` and returns the guide offset; overriding a guide shifts how stacks and frames align the child without changing its measured size.
 
 ```rust
 use waterui::prelude::*;
@@ -142,11 +148,11 @@ fn nudged() -> impl View {
 }
 ```
 
-The contract is in [the layout chapter](../03-ui/02-layout.md) and [the layout engine](../08-internals/03-layout-engine.md).
+See [the layout chapter](../03-ui/02-layout.md) and [the layout engine](../08-internals/03-layout-engine.md) for how proposals and guides interact.
 
-### ignore_safe_area
+### `ignore_safe_area`
 
-Extend past the safe-area insets, for full-bleed backgrounds. The argument is an `EdgeSet`, or `SafeAreaRegions::KEYBOARD.on(EdgeSet::BOTTOM)` to name one region:
+Extend a view past safe-area insets for edge-to-edge backdrops. Pass an `EdgeSet` to ignore all regions on those edges, or `SafeAreaRegions::KEYBOARD.on(EdgeSet::BOTTOM)` to target one region:
 
 ```rust
 use waterui::prelude::*;
@@ -162,9 +168,9 @@ fn full_bleed() -> impl View {
 
 ## Visual modifiers
 
-### background
+### `background`
 
-`background` accepts anything that implements `IntoBackground`: a `Color`, a gradient, any view, a `Material`, or a `Glass`.
+`background` accepts any `IntoBackground`: a `Color`, a color signal, a gradient, any `View`, a `Material`, or a `Glass`:
 
 ```rust
 use waterui::prelude::*;
@@ -179,9 +185,11 @@ fn backgrounds() -> impl View {
 }
 ```
 
-The content determines the layout size and the background stretches to fill it. The split matters for how it renders. A view (including a color or gradient) is composed in Rust as a `BackgroundView`. `Material` and `Glass` instead become `MaterialBackground` and `GlassBackground` metadata that each backend realizes, because they treat the content behind the view. Materials have five levels (`UltraThin`, `Thin`, `Regular`, `Thick`, `UltraThick`). `Regular`, `Thick`, and `UltraThick` treat the window's own content behind the view and work on every mainline backend. `UltraThin` and `Thin` blur what lies behind the window, which is the compositor's job: on Hydrolysis they are only realized as a window background, and as a view's background they panic naming the level. `Glass` has two looks (`Glass::regular()`, `Glass::clear()`) with `.interactive(bool)`, `.tint(color)`, and `.shape(shape)` (a capsule by default). Glass is not a sixth material; it is a separate type. Apple backends project it onto the platform's glass effect, and other backends approximate it or render the content without a background.
+The content determines the layout size and the background fills its bounds. A `View` (including a `Color` or gradient) wraps in `BackgroundView`, whereas `Material` and `Glass` attach `MaterialBackground` and `GlassBackground` metadata realized by each backend because they sample what lies behind the view.
 
-`material_group()` makes the materials in a subtree share one capture of what lies behind them, so a style may merge neighboring glass controls into one shape. The nearest enclosing group wins, and a style that does not group materials renders the content unchanged:
+Materials come in five levels (`UltraThin`, `Thin`, `Regular`, `Thick`, `UltraThick`). `Regular`, `Thick`, and `UltraThick` blur window content behind the view on all mainline backends; `UltraThin` and `Thin` sample behind the window itself, so Hydrolysis realizes them only as a window background and panics if applied to an interior view. `Glass` (`Glass::regular()`, `Glass::clear()`) supports `.interactive(bool)`, `.tint(color)`, and `.shape(shape)` (defaulting to a capsule). The Apple backend maps `Glass` to native glass effects; Hydrolysis draws it through the active theme's `GlassLook` backdrop material.
+
+`.material_group()` lets backdrop materials in a subtree share one behind-group capture so styles can merge neighboring glass controls into a single surface:
 
 ```rust
 use waterui::prelude::*;
@@ -195,27 +203,44 @@ fn toolbar() -> impl View {
 }
 ```
 
-### foreground, muted, and tint
+### `foreground`, `muted`, `tint`, `font`, `control_size`, `icon_size`, and `text_selectable`
 
-These three write theme tokens into the environment, so each reaches every descendant that does not set its own:
+These modifiers write ambient appearance settings into the subtree's environment so descendants inherit them unless overridden closer to the leaf:
 
 ```rust
 use waterui::prelude::*;
+use waterui::theme::color::Foreground;
 
-fn colored() -> impl View {
+fn subtree_styling(auto: Binding<bool>) -> impl View {
     vstack((
         vstack((text!("Hello"), text!("World"))).foreground(Color::red()),
-        text!("Last run: never").caption().muted(),
-        button("Delete").action(|| {}).tint(Color::red()),
+        vstack((
+            text!("Last run: never").caption(),
+            text!("Primary again").foreground(Foreground),
+        ))
+        .muted(),
+        hstack((
+            button("Apply").action(|| {}),
+            toggle("Auto", &auto),
+        ))
+        .control_size(ControlSize::Small)
+        .tint(Color::blue()),
+        vstack((text("Copyable log line"), text("Second line")))
+            .font(font::Caption)
+            .text_selectable(true),
     ))
 }
 ```
 
-`foreground` overrides the `Foreground` token. `muted()` is `foreground(MutedForeground)`, the color captions and inactive icons share, and `.foreground(Foreground)` restores the primary color below a muted subtree. Both tokens live in `waterui::theme::color`, which the prelude also exports as `theme_color`. `tint` sets the color controls draw their emphasis with: the nearest enclosing tint, or the theme's `Accent` token when none is set. All three take `impl Into<Color>`; for a color that changes, wrap a signal with `signal_color(signal)` (in the prelude, from `waterui::color`), and a change updates the controls in place without rebuilding them.
+- `foreground` and `tint` accept `impl IntoSignal<Color>` directly (theme tokens, palette colors, or reactive color signals). `muted()` is shorthand for `.foreground(MutedForeground)`; call `.foreground(Foreground)` inside a muted subtree to restore the primary text color.
+- `control_size` sets the ambient `ControlSize` (`ExtraSmall`, `Small`, `Medium`, `Large`, `ExtraLarge`) for controls in the subtree that have no explicit `.size(...)`.
+- `font` installs a `DefaultFont` (`impl IntoSignal<Font>`) for unstyled descendant `Text` views; explicit text style calls like `.body()` or `.title()` still take precedence.
+- `icon_size` sets the shared icon size in points (`impl IntoSignalF32`, default `24.0`) for icons in the subtree.
+- `text_selectable` (`impl IntoSignal<bool>`) enables or disables copy selection on static `Text` views in the subtree (default `false`; leaf `Text::selectable(...)` overrides).
 
-### opacity and visible
+### `opacity` and `visible`
 
-`opacity` accepts any `IntoSignalF32`, a constant or a signal:
+`opacity` accepts any `IntoSignalF32` and maps to compositor-native alpha without an offscreen GPU pass:
 
 ```rust
 use waterui::prelude::*;
@@ -227,11 +252,11 @@ fn faded() -> impl View {
 }
 ```
 
-It maps to compositor-native operations rather than an offscreen GPU pass. `visible(signal)` composes three things: opacity goes to `0.0`, hit testing turns off, and the accessibility state reports the view as hidden, so a hidden view also disappears for screen readers.
+`visible(signal)` composes three modifiers: opacity drops to `0.0`, hit testing turns off, and accessibility state marks the node as hidden so screen readers skip it.
 
-### overlay
+### `overlay`
 
-Draw content on top without affecting the base view's layout. Unlike a `ZStack`, an overlay never influences the size of what is underneath, which makes it the right tool for badges and status dots:
+Draw content on top of a view without affecting its measured size. Unlike a `ZStack`, an overlay never grows or shrinks the base view, which fits badges and status dots:
 
 ```rust
 use waterui::prelude::*;
@@ -241,50 +266,47 @@ fn dimmed() -> impl View {
 }
 ```
 
-For popovers anchored to a view, and for modal dialogs, use `anchored_overlay` and `dialog`; they are covered in [Overlays and dialogs](../03-ui/10-overlays.md).
+For popovers anchored to a view, modal sheets, and dialogs, use `anchored_overlay`, `sheet`, and `dialog`; see [Overlays and dialogs](../03-ui/10-overlays.md).
 
-### shadow
+### `shadow`
 
-`Shadow::new(color, offset, blur_radius, silhouette)` takes the shape of the element casting the shadow, because backends that rasterize the shadow blur that shape. Pass the shape the view is filled or clipped with, or `Rectangle` for a plain box. `Shadow::splat(value)` builds a black rectangular shadow offset `value` on both axes with blur radius `value`. A plain number `n` also converts into a black rectangular shadow, but offset `n` points straight down, with blur radius `n`:
+`Shadow::new(radius)` creates a black shadow with the given blur radius (`IntoSignalF32`) and zero offset. By default, a shadow inherits the view's `.clip(...)` silhouette (falling back to a rectangle when unclipped). Chain `.color(...)`, `.offset(x, y)`, and `.silhouette(shape)` to customize it, or use `Shadow::splat(value)` and `Shadow::default()`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Rectangle, RoundedRectangle};
 
 fn shadowed() -> impl View {
-    let card_shape = RoundedRectangle::new(0.1);
-
     vstack((
-        text!("Box").shadow(Shadow::new(
-            Color::srgb(0, 0, 0).with_opacity(0.3),
-            Vector::new(2.0, 2.0),
-            4.0,
-            Rectangle,
-        )),
-        text!("Card")
+        text!("Soft")
             .padding()
             .background(Color::srgb(255, 255, 255))
-            .clip(card_shape)
-            .shadow(Shadow::new(
-                Color::srgb(0, 0, 0).with_opacity(0.2),
-                Vector::new(0.0, 4.0),
-                8.0,
-                card_shape,
-            )),
+            .clip(RoundedRectangle::new(12.0))
+            .shadow(
+                Shadow::new(8.0)
+                    .color(Color::srgb(0, 0, 0).with_opacity(0.2))
+                    .offset(0.0, 4.0),
+            ),
+        text!("Explicit silhouette").shadow(
+            Shadow::new(4.0)
+                .color(Color::srgb(0, 0, 0).with_opacity(0.3))
+                .offset(2.0, 2.0)
+                .silhouette(Rectangle),
+        ),
         text!("Quick").shadow(Shadow::splat(4.0)),
-        text!("Dropped").shadow(4.0),
+        text!("Default").shadow(Shadow::default()),
     ))
 }
 ```
 
-`Shadow` and `Vector` live in `waterui::style`, and the prelude re-exports them. `Shadow` keeps its fields private; read them through `color()`, `offset()`, `radius()`, and `silhouette()`.
+`Shadow` lives in `waterui::style` and is re-exported by the prelude. Its fields are private; read them through `get_color()`, `offset_x()`, `offset_y()`, `radius()`, and `get_silhouette()`.
 
-### border
+### `border` and `border_shape`
 
-`border(color, width)` draws a square border on every edge. For rounded corners or selected edges, build a `Border` and pass it to `border_with`:
+`border(color, width)` draws a square border on all edges. For rounded corners or selected edges, build a `Border` and pass it to `border_with`; to stroke along any `Shape` outline (without clipping content), use `border_shape`:
 
 ```rust
 use waterui::prelude::*;
+use waterui::theme::color::Accent;
 
 fn bordered() -> impl View {
     let custom = Border::new(Color::blue(), 2.0)
@@ -294,31 +316,39 @@ fn bordered() -> impl View {
     vstack((
         text!("Bordered").border(Color::red(), 2.0),
         text!("Custom").border_with(custom),
+        text!("Pill").padding().border_shape(Capsule, Accent, 1.0),
     ))
 }
 ```
 
-`Border::corner_radius` takes points, unlike `clip`, which is normalized. `Border` is in the prelude and lives in `waterui::border`.
+### `clip` and `mask`
 
-### clip
-
-The shape is normalized to the view's bounds, so `RoundedRectangle::new` takes a corner radius in `0.0..=0.5`, not points. For an absolute radius, use `FixedRoundedRectangle::new(8.0)`:
+Built-in shapes (`Circle`, `Capsule`, `Rectangle`, `RoundedRectangle`, and `ShapeExt`) live in `waterui::prelude::*`. `RoundedRectangle::new(radius)` takes logical points by default (`RoundedRectangle::new(12.0)`). Pass `CornerRadius::fraction(0.1)` (`waterui::shape::CornerRadius`) for a normalized fraction of the shorter side, `CornerRadii::new(...)` for per-corner radii, or `Capsule` for fully rounded ends:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Circle, RoundedRectangle};
+use waterui::shape::CornerRadius;
 
 fn clipped() -> impl View {
     hstack((
         Color::red().size(48.0, 48.0).clip(Circle),
-        text!("Card").padding().background(Color::blue()).clip(RoundedRectangle::new(0.1)),
+        text!("Card")
+            .padding()
+            .background(Color::blue())
+            .clip(RoundedRectangle::new(12.0)),
+        text!("Fractional")
+            .padding()
+            .background(Color::green())
+            .clip(RoundedRectangle::new(CornerRadius::fraction(0.2))),
     ))
 }
 ```
 
-### floating
+`.mask(view)` masks a view using the alpha channel of another view while keeping the base view's layout size (useful for gradient-filled text, for example `gradient.mask(text("Title").title())`).
 
-`floating()` promotes a view onto the elevated surface layer: themed container color, clip radius, and a pair of ambient and key shadows that follow the control's interaction state.
+### `floating`
+
+`floating()` promotes a view onto the active theme's elevated surface layer:
 
 ```rust
 use waterui::prelude::*;
@@ -328,13 +358,11 @@ fn compose_button() -> impl View {
 }
 ```
 
-The tokens come from a `FloatingStyle` in the environment, which a theme provides. When there is none, `floating()` falls back to `FloatingStyle::default()`, which is itself expressed in theme tokens (`Surface`, `Accent`, a 44-point minimum target). Override the tokens for one view with `floating_with(style)`, or install your own `FloatingStyle`, which is a `Plugin`.
-
-Presentation stays an attribute: a floating button is still semantically a button, with the same identity and accessibility.
+Floating presentation is a visual attribute (`Metadata<Floating, Self>`): a floating button keeps its semantic button identity and accessibility role while delegating elevation treatment to the backend.
 
 ## Transform modifiers
 
-Transforms are purely visual. They change how a view is drawn without touching layout, which is what makes them cheap to animate. Every numeric argument is an `IntoSignalF32`:
+Transforms are purely visual and skip layout passes, so they are cheap to animate. Scale and offset take `IntoSignalF32`; rotation takes `IntoSignal<Angle>` (`Angle` is in the prelude):
 
 ```rust
 use waterui::prelude::*;
@@ -343,39 +371,51 @@ fn transformed() -> impl View {
     let s = Binding::f32(1.0);
 
     vstack((
-        text!("Stretched").scale(2.0, 1.0),
-        text!("Bound").scale(s.clone(), s),
-        text!("Corner").scale_from(0.5, 0.5, Anchor::TOP_LEFT),
-        text!("Dial").rotation_from(90.0, Anchor::TOP_LEFT),
-        text!("Arrow").rotation(45.0),
+        text!("Uniform").scale(1.5),
+        text!("Stretched").scale_xy(2.0, 1.0),
+        text!("Bound").scale(s),
+        text!("Corner").scale_from(0.5, Anchor::TOP_LEFT),
+        text!("Corner XY").scale_xy_from(2.0, 1.0, Anchor::TOP_LEFT),
+        text!("Dial").rotation_from(Angle::QUARTER, Anchor::TOP_LEFT),
+        text!("Arrow").rotation(Angle::degrees(45.0)),
         text!("Badge").offset(10.0, -5.0),
     ))
 }
 ```
 
-`rotation` takes degrees, positive clockwise, around the center. `Anchor` lives in `waterui::style` (the prelude re-exports it), with `CENTER`, `TOP_LEFT`, `TOP_RIGHT`, `BOTTOM_LEFT`, `BOTTOM_RIGHT` and `Anchor::new(x, y)` in normalized coordinates. To animate a transform, bind it to an animated signal; see [Animation](../06-advanced/01-animation.md).
+`Angle::degrees(...)`, `Angle::radians(...)`, `Angle::turns(...)`, and the constants `Angle::ZERO`, `Angle::QUARTER`, `Angle::HALF`, and `Angle::FULL` specify rotation; positive values rotate clockwise. `Anchor` (`CENTER`, `TOP_LEFT`, `TOP_RIGHT`, `BOTTOM_LEFT`, `BOTTOM_RIGHT`, `Anchor::new(x, y)`) uses normalized coordinates and lives in the prelude. Bind any transform to an animated signal to animate it; see [Animation](../06-advanced/01-animation.md).
 
 ## Interaction modifiers
 
-Tap and long-press recognizers are one-liners; the gesture model itself is in [Gestures](../06-advanced/02-gestures.md):
+`on_tap` and `on_long_press` attach standard single-tap and platform-timeout long-press handlers without needing an event parameter. Use `.gesture(recognizer, handler)` for multi-tap counts, custom hold durations, or drag/magnification/rotation gestures; `.gesture` passes the gesture's event value as the first handler argument, followed by any extractors:
 
 ```rust
-use waterui::gesture::TapGesture;
+use core::num::NonZeroU32;
+use core::time::Duration;
+use waterui::gesture::{LongPressEvent, LongPressGesture, TapEvent, TapGesture};
 use waterui::prelude::*;
+
+const TRIPLE: NonZeroU32 = NonZeroU32::MIN.saturating_add(2);
 
 fn taps() -> impl View {
     vstack((
         text!("Click me").on_tap(|| waterui::log::info!("tapped")),
-        text!("Double-tap me").on_tap_gesture_count(2, || waterui::log::info!("twice")),
-        text!("Press and hold").on_long_press_gesture(500, || waterui::log::info!("held")),
-        text!("Triple tap").gesture(TapGesture::repeat(3), || waterui::log::info!("thrice")),
+        text!("Hold me").on_long_press(|| waterui::log::info!("long-pressed")),
+        text!("Hold 500ms").gesture(
+            LongPressGesture::new().minimum_duration(Duration::from_millis(500)),
+            |_event: LongPressEvent| waterui::log::info!("held 500ms"),
+        ),
+        text!("Triple tap").gesture(
+            TapGesture::repeat(TRIPLE),
+            |_event: TapEvent| waterui::log::info!("thrice"),
+        ),
     ))
 }
 ```
 
-`on_tap_gesture` is an alias of `on_tap`. `gesture` attaches any recognizer, and `gesture_observer` attaches a pre-built `GestureObserver`. The long-press duration is in milliseconds.
+See [Gestures](../06-advanced/02-gestures.md) for the full gesture vocabulary.
 
-`hittable` controls whether a view receives pointer events at all, without changing how it looks:
+`hittable` controls whether pointer events hit a view or pass through behind it without altering visuals:
 
 ```rust
 use waterui::prelude::*;
@@ -390,9 +430,11 @@ fn decoration() -> impl View {
 }
 ```
 
-### disabled
+On desktop platforms, `.window_drag_region()` marks a view's unclaimed points as a native window-dragging area while keeping interactive descendants clickable.
 
-`disabled` is not a visual dimming shortcut. It installs a `Disabled` scope into the subtree's environment:
+### `disabled`
+
+`disabled` installs a `Disabled` scope into the subtree's environment instead of dimming opacity blindly:
 
 ```rust
 use waterui::prelude::*;
@@ -409,18 +451,17 @@ fn submit_form() -> impl View {
 }
 ```
 
-Three things follow. Controls inside the subtree render their **platform-correct disabled appearance** instead of a blanket 50% opacity. The subtree stops hit-testing and reports the disabled state to assistive technologies. And nested scopes **OR-combine**: a control stays disabled while any enclosing `.disabled(...)` is disabled, tracked reactively without rebuilding the subtree. Controls fold the inherited scope into their own configuration through `Disabled::resolve`.
+Controls inside the subtree adopt their platform's disabled appearance, stop hit-testing, and report the disabled state to assistive technologies. Nested `.disabled(...)` scopes OR-combine reactively, so an inner control remains disabled while any enclosing scope is disabled.
 
-### selected and interaction_state
+### `selected` and `interaction_state`
 
-`selected(signal)` marks the control it modifies as selected: it enters `InteractionState::SELECTED`, so its style's selected values apply and assistive technology announces it. It applies to the control itself, not to controls nested inside it.
+`selected(signal)` sets `InteractionState::SELECTED` on the modified control so its style's selected state applies and assistive technology announces it.
 
-`interaction_state(&binding)` goes the other way and reports the state of the control it modifies, or the outermost control inside it, into a `Binding<InteractionState>` whenever it changes. The flags are `HOVERED`, `FOCUSED` (keyboard focus that should be shown), `PRESSED`, `DRAGGED`, `SELECTED`, and `DISABLED`. Use it to style chrome the control does not draw itself, such as a dot that appears while the chip has keyboard focus:
+`interaction_state(&binding)` reports a control's live `InteractionState` flags (`HOVERED`, `FOCUSED`, `PRESSED`, `DRAGGED`, `SELECTED`, `DISABLED`) into a `Binding<InteractionState>` so surrounding chrome can react:
 
 ```rust
 use waterui::interaction::InteractionState;
 use waterui::prelude::*;
-use waterui::shape::Circle;
 
 fn chip() -> impl View {
     let state = binding(InteractionState::empty());
@@ -434,17 +475,17 @@ fn chip() -> impl View {
         .selected(selected)
         .interaction_state(&state)
         .overlay(Color::blue().size(8.0, 8.0).clip(Circle).opacity(ring))
-        .alignment(Alignment::TopTrailing) // Overlay's own method
+        .alignment(Alignment::TopTrailing)
 }
 ```
 
 ### Drag and drop, keyboard, and menus
 
-`draggable(payload)` and `drop_destination(handler)` move typed values (`Str`, `Url`, `Files`, or your own `Transferable` types) between views; see [Drag and drop](../06-advanced/10-drag-drop.md). `on_key_press(handler)` receives keys the focused view leaves unconsumed, and `focused(&binding, value)` ties focus to a binding; see [Keyboard and focus](../06-advanced/09-keyboard-focus.md). `context_menu` is covered in [Menus](../03-ui/09-menus.md).
+`draggable(payload)` and `drop_destination(handler)` transfer typed values (`Str`, `Url`, `Files`, or custom `Transferable` types) between views; see [Drag and drop](../06-advanced/10-drag-drop.md). `on_key_press(handler)` intercepts keys unconsumed by focused descendants (`Key`, `KeyPress`, `KeyHandling`, `Modifiers`, and `NamedKey` are all in the prelude), and `focused(&binding, value)` binds focus; see [Keyboard and focus](../06-advanced/09-keyboard-focus.md). `context_menu` is covered in [Menus](../03-ui/09-menus.md).
 
 ## Stateful event handlers
 
-Handlers are extractor-based, exactly like `use_env`. `ViewExt::state` injects a cloneable value into the environment, and the handler pulls it back out with `State<T>`:
+Handlers pull state from the environment using the same extractors as `use_env`. `.state(&value)` injects a cloneable value into the environment so `State<T>` (or a bare `#[state]` type) can extract it:
 
 ```rust
 use waterui::prelude::*;
@@ -455,23 +496,24 @@ fn hoverable() -> impl View {
 
     text("Hover me")
         .padding()
-        .on_hover_enter(
-            |State(count): State<Binding<i32>>, State(hovered): State<Binding<bool>>| {
-                *count.get_mut() += 1;
-                hovered.set(true);
+        .on_hover(
+            |hovered: bool,
+             State(count): State<Binding<i32>>,
+             State(is_hovered): State<Binding<bool>>| {
+                if hovered {
+                    *count.get_mut() += 1;
+                }
+                is_hovered.set(hovered);
             },
         )
-        .on_hover_exit(|State(hovered): State<Binding<bool>>| {
-            hovered.set(false);
-        })
         .state(&count)
         .state(&is_hovered)
 }
 ```
 
-One `.state(&value)` per injected value, one `State<T>` parameter per value you want back. A handler sees the environment its modified view resolves in, so within one modifier chain the `.state` install may sit before or after the handler, gestures and `on_tap` included. State installed inside a view's own `body` is not part of the chain and stays invisible to the handler. A missing value is a contract violation, not a silent default: a debug build panics naming the type and telling you to install it with `.state(&value)`, and a release build logs it and skips the handler. A handler takes at most eight parameters; when several values belong together, bundle them into one `#[derive(Clone)]` struct and inject that.
+One `.state(&value)` per injected value, one extractor parameter per value you read back. Within a single modifier chain, `.state(...)` may sit before or after the handler and resolves to the same environment; state installed inside a view's own `body()` is invisible to handlers attached outside it. Missing state is a contract violation (panicking in debug builds, logging and skipping the handler in release). Handlers take up to eight parameters; bundle larger state into one `#[state] #[derive(Clone)]` struct.
 
-`on_hover_enter` and `on_hover_exit` are shortcuts for `event(Event::HoverEnter, ..)` and `event(Event::HoverExit, ..)`; `Event` lives in `waterui::event`. They only fire on platforms with a pointer.
+`on_hover` delivers `true` on enter and `false` on exit as the first argument. For separate callbacks or pointer coordinates, `on_hover_enter`, `on_hover_exit`, `on_hover_move` (delivering `HoverEvent`), and the generic `event(target, handler)` live alongside it (`waterui::event`).
 
 ## Feedback modifiers
 
@@ -480,27 +522,25 @@ use waterui::cursor::CursorStyle;
 use waterui::prelude::*;
 
 fn feedback() -> impl View {
-    let unread = Binding::i32(5);
+    let unread = Binding::u32(5);
+    let saved = Binding::i32(0);
 
     vstack((
-        text!("Click me").cursor(CursorStyle::PointingHand),
+        text!("Click me")
+            .cursor(CursorStyle::PointingHand)
+            .tooltip("Opens the detail view"),
         text!("Inbox").badge(unread),
+        text!("Alerts").badge(BadgeValue::Dot),
+        text!("Beta").badge(BadgeValue::text("NEW")).color(Color::blue()),
+        text!("Saved").sensory_feedback(Feedback::Success, &saved),
     ))
 }
 ```
 
-`cursor` accepts a signal and applies while the pointer is over the view, then reverts. `badge` draws a numeric badge, typically for unread counts, and needs a `Clone` view.
-
-The haptic modifiers require the `std` feature of the `waterui` facade, which is not a default feature, and take an `Intensity` re-exported at `waterui::Intensity`:
-
-```rust,ignore
-use waterui::Intensity;
-
-text!("Haptic tap").on_tap_haptic_default(|| { /* ... */ });
-text!("Explicit tap").on_tap_haptic(Intensity::MEDIUM, || { /* ... */ });
-text!("Hold").on_long_press_haptic_default(500, || { /* ... */ });
-text!("Explicit hold").on_long_press_haptic(500, Intensity::MEDIUM, || { /* ... */ });
-```
+- `cursor(style)` accepts a `CursorStyle` or reactive signal and reverts when the pointer leaves the view.
+- `tooltip(text)` takes `impl IntoText` (localized literal or reactive signal) without affecting layout; an empty string suppresses the tooltip.
+- `badge(value)` accepts `impl IntoSignal<BadgeValue>`. `BadgeValue` (in the prelude) has `BadgeValue::Hidden`, `BadgeValue::Dot`, `BadgeValue::Count(u32)` (`BadgeValue::count(u32)` and `From<u32>` map `0` to `Hidden`), and `BadgeValue::Text(Text)` (`BadgeValue::text(impl IntoText)`). Chain `.color(...)` on the returned `Badge` to override the default `Error` color slot.
+- `sensory_feedback(feedback, &trigger)` (requires the `haptics` feature) triggers `Feedback` whenever `trigger` changes to a distinct value, ignoring initial mount and consecutive equal updates. For imperative haptics inside a gesture or button handler, use `Haptic` (`waterui::haptic`, also in the prelude when `haptics` is enabled).
 
 ## Lifecycle modifiers
 
@@ -517,9 +557,9 @@ fn lifecycle_hooks() -> impl View {
 }
 ```
 
-`body()` running does not mean the view is on screen, because a lazy container may resolve views ahead of time. Use `on_appear` for work that should start when the view is actually displayed. `on_disappear` fires when the view leaves the hierarchy, not when it is hidden, and it does not mean the view is destroyed; to release resources at that point, keep them alive with `retain`. Lifecycle handlers run once.
+`body()` running does not guarantee a view is on screen (virtualized containers may build rows ahead of time). Use `on_appear` for work that begins when the view mounts. `on_disappear` fires when the view leaves the hierarchy rather than when hidden or dropped; release drop-scoped resources with `.retain(...)`. Lifecycle handlers are one-shot (`HandlerOnce`).
 
-`on_change` watches a signal and runs a handler on every change, tied to the view's lifetime. The handler gets the new value first, then any extractors:
+`on_change(&signal, handler)` watches a signal for the view's lifetime and collapses consecutive equal values (`PartialEq + Clone`), passing the new value first followed by extractors:
 
 ```rust
 use waterui::prelude::*;
@@ -540,43 +580,58 @@ fn search() -> impl View {
 }
 ```
 
-Consecutive equal values are collapsed, which is why the signal's output must be `PartialEq + Clone`.
-
-`task` spawns an async task bound to the view's lifetime and cancels it when the view is dropped. The task is spawned when the modifier is called, not when the view mounts:
+`task(handler)` takes a one-shot handler (`HandlerOnce`) returning a `Future<Output = ()>`: it starts when the view appears, supports environment extractors, and cancels automatically when the view disappears. `task_for(&key, handler)` restarts the future whenever `key` changes, cancelling the previous future first:
 
 ```rust
 use waterui::prelude::*;
 
-fn loading() -> impl View {
-    text!("Loading...").task(async {
-        waterui::log::info!("background work");
-    })
+fn loading(query: Binding<Str>, results: Binding<Str>) -> impl View {
+    vstack((
+        text!("Loading...").task(|| async {
+            waterui::log::info!("started on appear");
+        }),
+        text!("{results}")
+            .task_for(
+                &query,
+                |q: Str, State(out): State<Binding<Str>>| async move {
+                    out.set(q);
+                },
+            )
+            .state(&results),
+    ))
 }
 ```
 
-## Environment and identity modifiers
+## Environment, capture, and identity modifiers
 
 ```rust
+use waterui::CaptureHandle;
 use waterui::prelude::*;
+use waterui::text::Text;
 
 fn identity<G: 'static>(guard: G) -> impl View {
+    let snapshot = CaptureHandle::<Text>::new();
+
     vstack((
-        // Type erasure
-        text!("Hello").anyview(),
+        // Explicit type erasure when a heterogeneous set is open at runtime
+        AnyView::new(text!("Hello")),
         // Keep a guard alive for the view's lifetime
         text!("Watching").retain(guard),
-        // Wrap in a navigation view with a title. `Text` has its own `.title()`
-        // font preset, so on a text the modifier is spelled through `ViewExt`.
-        ViewExt::title(text!("Body"), "Settings"),
+        // Wrap in a NavigationView without colliding with Text::title()
+        text!("Body").navigation_title("Settings"),
         // Block screenshots of sensitive content
         text!("Secret").secure(),
+        // Request HDR range for this subtree
+        text!("Sunset").dynamic_range(DynamicRange::High),
+        // Wire an offscreen capture handle without altering layout (`capture` feature)
+        text!("Exportable").capture(&snapshot).state(&snapshot),
     ))
 }
 
 fn size_picker() -> impl View {
     let size = binding("Medium");
 
-    // `tag` pairs a view with the value that selects it
+    // `tag` pairs a view with the selection value a Picker or List reads
     Picker::new(
         "Size",
         vec![text("Small").tag("Small"), text("Medium").tag("Medium")],
@@ -585,13 +640,16 @@ fn size_picker() -> impl View {
 }
 ```
 
-`tag(value)` returns a `TaggedView`, which is not a view by itself: it is the item a `Picker` takes (`PickerItem<T>` is `TaggedView<T, Text>`) and how a static list row becomes selectable. See [Forms](../03-ui/04-forms.md) and [Lists](../03-ui/05-lists.md).
-
-`with(value)` and `install(plugin)` write into the environment for a subtree; see [the Environment chapter](03-environment.md) and [Plugins](../06-advanced/07-plugins.md). `metadata(key)` attaches a custom `MetadataKey` for a backend to read, which is mostly for [library authors](../08-internals/05-library-authoring.md). `color_space(ColorSpace::Hdr)` and `color_space(ColorSpace::Sdr)` choose the dynamic range of a subtree (`ColorSpace` is in `waterui::metadata::secure`), and `list_min_row_height(points)` sets the floor row height for every list inside a view; `0.0` sizes each row to its content plus insets.
+- `tag(value)` returns a `TaggedView`, which is not a `View` itself: `Picker` (`PickerItem<T>`) and selectable static list rows consume it. See [Forms](../03-ui/04-forms.md) and [Lists](../03-ui/05-lists.md).
+- `capture(&handle)` (requires the `capture` feature) wires a `CaptureHandle<V>` to the active backend's offscreen `ViewRenderer` when the view dispatches, keeping `V` statically typed without erasing to `AnyView`.
+- `dynamic_range(range)` takes `impl IntoSignal<DynamicRange>` (`DynamicRange::Standard` or `DynamicRange::High`, in the prelude).
+- `frame_rate(rate)` joins the window's refresh-rate vote (`impl IntoSignal<Option<FrameRate>>`) while mounted and visible.
+- `transition(t)` attaches structural insertion/removal animations inside `when`, `watch`, or `ForEach` boundaries; see [Animation](../06-advanced/01-animation.md).
+- `with(value)`, `install(plugin)`, `hooks(hooks)`, and `metadata(key)` extend environment values, plugins, native hooks, and custom metadata; see [the Environment chapter](03-environment.md) and [Library authoring](../08-internals/05-library-authoring.md).
 
 ## Accessibility modifiers
 
-Accessibility attributes are modifiers too, and they are ignorable metadata, so a backend that has no use for one renders the view unchanged:
+Accessibility modifiers attach strict `Metadata` read by platform screen readers (`VoiceOver`, `TalkBack`, `AT-SPI`, `UI Automation`) and `waterui-testing`:
 
 ```rust
 use waterui::accessibility::AccessibilityRole;
@@ -602,8 +660,11 @@ fn labelled() -> impl View {
     let summary = unread.map(|n| Str::from(format!("{n} unread messages")));
 
     vstack((
-        text!("Star").a11y_label("Favorite").a11y_role(AccessibilityRole::Button),
-        text!("Inbox").a11y_label(summary),
+        text!("Star")
+            .a11y_label("Favorite")
+            .a11y_hint("Toggles favorite status")
+            .a11y_role(AccessibilityRole::Button),
+        text!("Inbox").a11y_label(summary).a11y_live(LiveRegion::Polite),
         text!("Save").a11y_id("save-button"),
         text!("Decoration").a11y_hidden(true),
     ))
@@ -612,20 +673,24 @@ fn labelled() -> impl View {
 
 | Modifier | What it sets |
 |----------|--------------|
-| `a11y_label` | The spoken name; accepts a signal |
-| `a11y_value` | The node's own content, announced after the label; accepts a signal |
-| `a11y_role` | The `AccessibilityRole` |
-| `a11y_id` | A stable automation identifier for `waterui-testing` and native UI tests, invisible to users |
-| `a11y_hidden` | Hides the view from assistive technologies |
-| `a11y_state`, `a11y_state_signal` | An explicit or reactive `AccessibilityState` |
-| `a11y_geometry` | Which rectangle the element reports: `Response` (default), `Allocation`, or `Region(Rect)` |
-| `a11y_children` | `AccessibilityChildren::Automatic` or `ExcludeDescendants` |
+| `a11y_label` | Spoken name; accepts `impl IntoText` (localized literal or reactive signal) |
+| `a11y_value` | Node's semantic content announced after the label; accepts `impl IntoText` |
+| `a11y_hint` | Describes the result of acting on the view; accepts `impl IntoText` |
+| `a11y_role` | `AccessibilityRole` |
+| `a11y_id` | Stable automation identifier for `waterui-testing` and UI tests, hidden from users |
+| `a11y_hidden` | Hides the view from assistive technologies (`impl IntoSignal<bool>`) |
+| `a11y_state` | Static or reactive `AccessibilityState` (`impl IntoSignal<AccessibilityState>`) |
+| `a11y_live` | Live-region announcement politeness (`impl IntoSignal<LiveRegion>`) |
+| `a11y_action` | Named custom accessibility action (chainable in declaration order) |
+| `a11y_adjustable` | Increment and decrement handlers for adjustable controls |
+| `a11y_geometry` | Reported rectangle: `Response` (default), `Allocation`, or `Region(Rect)` |
+| `a11y_children` | `AccessibilityChildren::Automatic`, `ExcludeDescendants`, or `Combine` |
 
-Always label icon-only controls. Screen readers have nothing else to announce. The full model is in [Accessibility](../06-advanced/05-accessibility.md).
+Always label icon-only controls so screen readers have something meaningful to announce. See [Accessibility](../06-advanced/05-accessibility.md) for the complete model.
 
 ## Filter modifiers
 
-Filters come from `FilterViewExt`, a second extension trait defined in the graphics crate. The prelude exports it when the `effects` feature is on, which `gpu` (a default feature) implies; `effect`, which runs an arbitrary GPU effect, needs `gpu` itself. Numeric filter parameters take an `impl IntoSignalF32`, so a `Binding<f32>` animates the effect without rebuilding the view:
+Image and view filters live on `FilterViewExt`, re-exported by `waterui::prelude::*` when the `effects` feature is enabled (implied by the default `gpu` feature; custom GPU `.effect(...)` requires `gpu`). Numeric parameters accept `impl IntoSignalF32` (and angle parameters take `impl IntoSignal<Angle>`), so reactive signals animate filters without rebuilding the view:
 
 ```rust
 use waterui::prelude::*;
@@ -636,18 +701,18 @@ fn blurred(content: impl View) -> impl View {
 }
 ```
 
-Beyond the general `filter(filter)` and `effect(effect)`, the trait has 66 named filters: color adjustments (`brightness`, `contrast`, `saturation`, `hue_rotation`, `sepia`, `tone_curve`, …), blurs and sharpening (`blur`, `gaussian_blur`, `motion_blur`, `sharpen`, …), edge and morphology kernels, photo effects, distortions, halftones, and image transitions. Some, like `invert` and `sobel`, take no parameter. The index below lists every one; their parameters, ranges, and how filters compose are in [Filters](../05-graphics/04-filters.md).
+Alongside the general `.filter(filter)` and `.effect(effect)`, `FilterViewExt` defines 66 named shortcuts covering color grading, blurs, sharpening, convolution and morphology kernels, photo presets, distortions, halftones, and image transitions. See [Filters](../05-graphics/04-filters.md) for parameter ranges and composition rules.
 
 ## Modifier order
 
-Each modifier wraps the previous result, so order changes the outcome:
+Each modifier wraps the previous view, so order changes layout and hit areas:
 
 ```rust
 use waterui::prelude::*;
 
 fn ordered() -> impl View {
     vstack((
-        // The background covers the padded area
+        // Background covers the padded area
         text!("Hello").padding().background(Color::red()),
         // Padding sits outside the background
         text!("Hello").background(Color::red()).padding(),
@@ -655,26 +720,27 @@ fn ordered() -> impl View {
 }
 ```
 
-Rules of thumb: layout modifiers before visual ones; gestures after both, so the hit area matches what the user sees; lifecycle hooks anywhere, since they do not affect rendering.
+Apply layout modifiers (`padding`, `size`, `width`) before visual modifiers (`background`, `border`, `clip`, `shadow`), and attach gestures after both so the hit target matches what appears on screen. Lifecycle hooks can sit anywhere in the chain.
 
 ## Modifier index
 
-Every method of `ViewExt` (`waterui/src/view.rs`) and `FilterViewExt` (`waterui/components/visual/graphics/src/effects/filter_view.rs`).
+Every method of `ViewExt` (`waterui/src/view.rs`) and `FilterViewExt` (`waterui/components/visual/graphics/src/effects/filter_view.rs`):
 
 | Category | Modifiers |
 |----------|-----------|
-| **Layout** | `padding`, `padding_with`, `padding_horizontal`, `padding_vertical`, `width`, `height`, `size`, `min_width`, `max_width`, `min_height`, `max_height`, `min_size`, `max_size`, `alignment`, `horizontal_alignment_guide`, `vertical_alignment_guide`, `aspect_ratio`, `layout_priority`, `ignore_safe_area`, `list_min_row_height` |
-| **Visual** | `background`, `material_group`, `foreground`, `muted`, `tint`, `opacity`, `visible`, `overlay`, `shadow`, `border`, `border_with`, `clip`, `floating`, `floating_with`, `color_space` |
-| **Transform** | `scale`, `scale_from`, `rotation`, `rotation_from`, `offset` |
-| **Interaction** | `on_tap`, `on_tap_gesture`, `on_tap_gesture_count`, `on_long_press_gesture`, `gesture`, `gesture_observer`, `hittable`, `disabled`, `selected`, `interaction_state`, `state` |
-| **Feedback** (`std`) | `on_tap_haptic`, `on_tap_haptic_default`, `on_long_press_haptic`, `on_long_press_haptic_default` |
-| **Feedback** | `cursor`, `badge` |
-| **Event** | `event`, `on_hover_enter`, `on_hover_exit`, `on_key_press` ([keyboard](../06-advanced/09-keyboard-focus.md)), `focused` |
-| **Lifecycle** | `lifecycle`, `on_appear`, `on_disappear`, `on_change`, `task` |
-| **Presentation** | `context_menu` ([menus](../03-ui/09-menus.md)), `anchored_overlay`, `dialog` (`dialog` feature, default; both in [overlays](../03-ui/10-overlays.md)), `title` ([navigation](../03-ui/07-navigation.md)) |
-| **Drag and drop** | `draggable`, `drop_destination` ([drag and drop](../06-advanced/10-drag-drop.md)) |
-| **Accessibility** | `a11y_label`, `a11y_value`, `a11y_role`, `a11y_id`, `a11y_hidden`, `a11y_state`, `a11y_state_signal`, `a11y_geometry`, `a11y_children` |
-| **Environment and identity** | `with`, `install`, `metadata`, `retain`, `tag`, `secure`, `anyview` |
-| **Filter** (`FilterViewExt`, `effects`; `effect` needs `gpu`) | `filter`, `effect`, `blur`, `brightness`, `exposure`, `gamma`, `contrast`, `saturation`, `vibrance`, `grayscale`, `hue_rotation`, `invert`, `sobel`, `prewitt`, `median3x3`, `convolution3x3`, `convolution5x5`, `morphology_min`, `morphology_max`, `morphology_gradient`, `photo_effect_mono`, `photo_effect_noir`, `photo_effect_chrome`, `photo_effect_instant`, `photo_effect_fade`, `photo_effect_process`, `photo_effect_tonal`, `photo_effect_transfer`, `sepia`, `sharpen`, `temperature_tint`, `highlights_shadows`, `motion_blur`, `vignette`, `white_point`, `zoom_blur`, `gaussian_blur`, `color_matrix`, `bloom`, `gloom`, `unsharp_mask`, `bump_distortion`, `pinch_distortion`, `twirl_distortion`, `vortex_distortion`, `perspective_transform`, `perspective_correction`, `pixellate`, `crystallize`, `edge_work`, `dot_halftone`, `line_halftone`, `kaleidoscope`, `mirror_tile`, `blend_with_image`, `masked_blur`, `transition_to_image`, `swipe_transition_to_image`, `radial_transition_to_image`, `zoom_transition_to_image`, `displacement_transition_to_image`, `displacement_warp`, `guided_smooth`, `depth_aware_blur`, `temporal_denoise`, `replace_background`, `lut_color_grade`, `tone_curve` |
+| Layout | `padding`, `padding_with`, `padding_horizontal`, `padding_vertical`, `padding_on`, `width`, `height`, `ideal_width`, `ideal_height`, `size`, `min_width`, `max_width`, `min_height`, `max_height`, `min_size`, `max_size`, `alignment`, `horizontal_alignment_guide`, `vertical_alignment_guide`, `aspect_ratio`, `layout_priority`, `report_size`, `ignore_safe_area` |
+| List layout (`list`, default) | `list_style`, `list_min_row_height`, `list_row_deletable`, `list_row_insets` |
+| Visual | `background`, `material_group`, `foreground`, `font`, `muted`, `tint`, `control_size`, `icon_size`, `text_selectable`, `opacity`, `visible`, `overlay`, `shadow`, `border`, `border_with`, `border_shape`, `clip`, `mask`, `floating`, `dynamic_range`, `transition`, `frame_rate` |
+| Control styles | `button_style`, `toggle_style` (`toggle`, default), `picker_style` (`picker`, default) |
+| Transform | `scale`, `scale_xy`, `scale_from`, `scale_xy_from`, `rotation`, `rotation_from`, `offset` |
+| Interaction | `on_tap`, `on_long_press`, `gesture`, `hittable`, `window_drag_region`, `disabled`, `selected`, `interaction_state`, `state` |
+| Feedback | `cursor`, `tooltip`, `badge`, `sensory_feedback` (`haptics` feature) |
+| Event | `event`, `on_hover`, `on_hover_enter`, `on_hover_move`, `on_hover_exit`, `on_key_press` ([keyboard](../06-advanced/09-keyboard-focus.md)), `focused` |
+| Lifecycle | `lifecycle`, `on_appear`, `on_disappear`, `on_change`, `task`, `task_for` |
+| Presentation | `context_menu` (`menu`, default; [menus](../03-ui/09-menus.md)), `anchored_overlay`, `sheet`, `dialog` (`dialog`, default), `snackbar_host`, `snackbar_host_with_icons` (`snackbar`, default; [overlays](../03-ui/10-overlays.md)), `navigation_title` (`navigation`, default; [navigation](../03-ui/07-navigation.md)) |
+| Drag and drop | `draggable`, `drop_destination` ([drag and drop](../06-advanced/10-drag-drop.md)) |
+| Accessibility | `a11y_label`, `a11y_value`, `a11y_hint`, `a11y_role`, `a11y_id`, `a11y_hidden`, `a11y_state`, `a11y_live`, `a11y_action`, `a11y_adjustable`, `a11y_geometry`, `a11y_children` |
+| Environment, capture, and identity | `with`, `install`, `hooks`, `metadata`, `retain`, `tag`, `secure`, `capture` (`capture` feature) |
+| Filter (`FilterViewExt`, `effects`; `effect` needs `gpu`) | `filter`, `effect`, `blur`, `brightness`, `exposure`, `gamma`, `contrast`, `saturation`, `vibrance`, `grayscale`, `hue_rotation`, `invert`, `sobel`, `prewitt`, `median3x3`, `convolution3x3`, `convolution5x5`, `morphology_min`, `morphology_max`, `morphology_gradient`, `photo_effect_mono`, `photo_effect_noir`, `photo_effect_chrome`, `photo_effect_instant`, `photo_effect_fade`, `photo_effect_process`, `photo_effect_tonal`, `photo_effect_transfer`, `sepia`, `sharpen`, `temperature_tint`, `highlights_shadows`, `motion_blur`, `vignette`, `white_point`, `zoom_blur`, `gaussian_blur`, `color_matrix`, `bloom`, `gloom`, `unsharp_mask`, `bump_distortion`, `pinch_distortion`, `twirl_distortion`, `vortex_distortion`, `perspective_transform`, `perspective_correction`, `pixellate`, `crystallize`, `edge_work`, `dot_halftone`, `line_halftone`, `kaleidoscope`, `mirror_tile`, `blend_with_image`, `masked_blur`, `transition_to_image`, `swipe_transition_to_image`, `radial_transition_to_image`, `zoom_transition_to_image`, `displacement_transition_to_image`, `displacement_warp`, `guided_smooth`, `depth_aware_blur`, `temporal_denoise`, `replace_background`, `lut_color_grade`, `tone_curve` |
 
 Next: [Building UIs](../03-ui/01-text.md), which puts views, state, environment, and modifiers to work on text, layout, controls, forms, and navigation.

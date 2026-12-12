@@ -1,20 +1,20 @@
 # Shaders
 
 > **In this chapter, you will:**
-> - Paint a view with your own WGSL fragment shader using `shader!` and `ShaderPaintView`
-> - Read the built-in uniforms and pass your own values that follow a signal
-> - Animate a shader only while you need it to
-> - Write colors in the right space for the engine's output
-> - Post-process any view with a `ShaderEffect` through `.effect(...)`
+> - Paint a view with a WGSL fragment shader using `shader!` and `ShaderPaintView`
+> - Read built-in uniforms and bind reactive parameters with `.param(...)` and `.params(...)`
+> - Drive time-based redraws on demand with `.continuous(...)`
+> - Convert colors cleanly into WaterUI's premultiplied linear Display P3 working space
+> - Post-process any view with `ShaderEffect` and `.effect(...)`, and know when `shaderloom` precompiles static WGSL
 
-WaterUI gives you two ways to put your own WGSL on screen, and they answer different questions:
+WaterUI has two entry points for custom WGSL shaders, depending on whether you are generating new pixels or transforming an existing view:
 
-- **`ShaderPaintView`** *generates* pixels. The shader has no input; it fills the view's rectangle from `uv`, time and your parameters. Starfields, plasma and procedural backgrounds belong here.
-- **`ShaderEffect`** *transforms* pixels. The shader receives the rendered content of a view as a texture and writes the result. CRT scanlines, distortion and color grading belong here.
+- `ShaderPaintView` generates pixels from scratch. The fragment shader takes no input texture; it fills the view's rectangle from `uv`, `uniforms.time`, `uniforms.resolution`, and your parameters. Procedural backgrounds, starfields, and plasma belong here.
+- `ShaderEffect` transforms pixels. The fragment shader samples a captured view's rendered texture and outputs the filtered result. Scanlines, chromatic aberration, distortion, and color grading belong here.
 
-Both need the `gpu` feature of the `waterui` crate, which is on by default. When your shader needs its own pipelines, buffers or a compute pass, step down to [`GpuContent`](02-gpu-surface.md).
+`ShaderPaintView` and `shader!` require either the `gpu` feature (enabled by default) or the `cpu` feature. `ShaderEffect` requires the `gpu` feature. When you need custom pipelines, vertex buffers, or compute passes, drop down to [`GpuContent` and `GpuView`](02-gpu-surface.md).
 
-Shader source lives in its own `.wgsl` file, never in a Rust string literal. You get syntax highlighting, and the file can be read on its own.
+Keep shader source in dedicated `.wgsl` files rather than inline Rust string literals so editors can highlight and check them independently.
 
 ## Painting a view: `shader!`
 
@@ -23,19 +23,21 @@ use waterui::graphics::shader;
 use waterui::prelude::*;
 
 fn starfield() -> impl View {
-    shader!("starfield.wgsl").animated(true).size(400.0, 500.0)
+    shader!("starfield.wgsl")
+        .continuous(true)
+        .size(400.0, 500.0)
 }
 ```
 
-`shader!` expands to `ShaderPaintView::new(include_str!("starfield.wgsl"))`. Because `include_str!` resolves relative to the file that contains the call, `starfield.wgsl` sits **next to that Rust source file**. The fence is `rust,ignore` because the book crate has no such file; `examples/starfield` in the WaterUI repository is the working version.
+The `shader!` macro loads the WGSL file relative to the calling Rust source file, parses and validates it at compile time against the engine's shader prelude, and expands to a validated `ShaderPaintView`. Invalid syntax, type errors, or a missing `@fragment fn main` fail the Rust build directly with line and column numbers pointing into your `.wgsl` file. The snippet above is marked `ignore` because this book crate has no `starfield.wgsl`; see `examples/starfield` in the WaterUI repository for the runnable example.
 
-A `ShaderPaintView` stretches on both axes, so constrain it with `.size(w, h)`, `.width(..)`, `.height(..)` or the `min_`/`max_` variants like any other greedy view (see [layout](../03-ui/02-layout.md)).
+A `ShaderPaintView` stretches on both axes, so constrain it with `.size(w, h)`, `.width(..)`, `.height(..)`, or `min_`/`max_` modifiers like any other greedy view (see [layout](../03-ui/02-layout.md)). Give it an accessible name with `.offered_label(...)` (or `.a11y_label(...)`) when it conveys information.
 
-`ShaderPaintView::new` does not validate the WGSL. The module is compiled when the view is first set up on the GPU, so a mistake in a paint shader shows up when the view renders, not when you build it.
+If you load shader source dynamically at runtime, call `ShaderPaintView::new(source)` instead. It runs the same CPU-side `naga` parse and validation pass as `shader!` and returns `Result<ShaderPaintView, ShaderError>`. `ShaderError` (`waterui::graphics::ShaderError`, `#[non_exhaustive]`) reports `Parse`, `Validation`, `MissingEntryPoint`, or `TooManyParams`.
 
 ## What your fragment can use
 
-You write only the fragment stage. WaterUI puts a prelude in front of your file that provides the uniforms, the parameter block and a full-screen vertex stage:
+You write only the fragment stage. WaterUI supplies the uniforms, parameter array, helper accessor, and full-screen vertex stage in its prelude:
 
 ```wgsl
 struct Uniforms {
@@ -45,16 +47,20 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<uniform> params: array<vec4<f32>, 16>;
+
+fn shader_param(index: u32) -> f32 {
+    return params[index / 4u][index % 4u];
+}
 ```
 
 | Name | Meaning |
 | --- | --- |
 | `uniforms.time` | Seconds since the view's GPU content was set up |
-| `uniforms.resolution` | The render target size in pixels |
-| `params` | Your values, sixteen `vec4` (see below) |
-| `uv` | The fragment's position in `[0, 1]`, **`(0, 0)` at the top-left** |
+| `uniforms.resolution` | The render target size in physical pixels |
+| `shader_param(index)` / `params` | Your bound scalar parameters, up to 64 floats (`16` `vec4<f32>` slots) |
+| `uv` | Fragment position in `[0, 1]`, with `(0, 0)` at the top-left |
 
-The vertex stage is also provided (`vs_main`, a single oversized triangle that covers the view, writing a `VertexOutput` struct). `Uniforms`, `uniforms`, `params`, `VertexOutput` and `vs_main` are therefore taken; do not declare them again. Your file defines the fragment entry point, which must be named `main`, and takes `uv` at location 0:
+The prelude also defines `VertexOutput` and `vs_main` (a single oversized triangle covering the viewport). Those names (`Uniforms`, `uniforms`, `params`, `shader_param`, `VertexOutput`, and `vs_main`) are reserved. Your file defines `@fragment fn main` taking `@location(0) uv: vec2<f32>` (or `in: VertexOutput`):
 
 ```wgsl
 @fragment
@@ -65,74 +71,80 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 ```
 
-Names starting with `cherenkov_` come from the engine and are in scope without declaring them, as are the engine's color-space declarations named `space_*` and `SPACE_*`.
+Engine color helpers prefixed with `cherenkov_` and color-space definitions prefixed with `space_` / `SPACE_` are already in scope.
 
 ### Aspect-correct coordinates
 
-`uv` is normalized per axis, so a circle drawn from it stretches with the view. Correct it with the resolution:
+Because `uv` runs `0..1` independently along both axes, shapes drawn directly from `uv` stretch when the view is not square. Normalize against the aspect ratio first:
 
 ```wgsl
 let aspect = uniforms.resolution.x / uniforms.resolution.y;
 let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
 ```
 
-`examples/starfield/src/starfield.wgsl` does exactly this, then layers noise and stars on `p`.
+`examples/starfield/src/starfield.wgsl` uses this pattern before layering noise and stars over `p`.
 
 ## Color output
 
-A shader paints into the engine's working space: **premultiplied, linear Display P3**. Returning sRGB values unconverted shifts both brightness and saturation. The engine's helpers convert for you:
+Every paint shader writes into the engine's working color space: premultiplied, linear Display P3. Returning raw sRGB shifts both luminance and saturation. Convert with the built-in helpers:
 
 | Helper | Converts |
 | --- | --- |
-| `cherenkov_linear_srgb(rgb: vec3)` | linear sRGB to the working space |
-| `cherenkov_srgb_decode(rgb: vec3)` | the sRGB transfer curve, decoding to linear |
-| `cherenkov_srgb(color: vec4)` | straight-alpha sRGB to premultiplied working color |
-| `cherenkov_premultiplied_srgb(color: vec4)` | encoded premultiplied sRGB, as browser compositors produce it |
+| `cherenkov_linear_srgb(rgb: vec3<f32>)` | Linear sRGB to linear Display P3 |
+| `cherenkov_srgb_decode(rgb: vec3<f32>)` | sRGB transfer decode to linear |
+| `cherenkov_srgb(color: vec4<f32>)` | Straight-alpha sRGB to premultiplied linear Display P3 |
+| `cherenkov_premultiplied_srgb(color: vec4<f32>)` | Encoded premultiplied sRGB to premultiplied linear Display P3 |
 
-Do your lighting math in linear space, then pass the result through `cherenkov_linear_srgb`. If you write a translucent color, multiply the color by its alpha yourself.
+Do lighting and mixing math in linear space, convert through `cherenkov_linear_srgb`, and multiply `rgb` by `alpha` if you output translucent pixels.
 
 ## Passing parameters
 
-`ShaderPaintView::uniforms` takes a `Vec<f32>` that follows a signal. Each change reaches the shader without rebuilding the view, and an idle (non-animated) shader re-renders once per change. At most 64 floats are accepted (sixteen `vec4`); a longer list panics when read.
+Bind reactive scalar parameters to a `ShaderPaintView` with `.param(value)` or `.params(iter)`. Each argument accepts any `impl IntoSignalF32` (a literal `f32`/`f64`, a `Binding<f32>`, a `Binding<f64>`, or a `Computed`). Changing a parameter updates the shader without rebuilding the view, and a non-continuous shader renders once per change. Up to `SHADER_MAX_PARAMS` (64) parameters are supported; adding more returns `Err(ShaderError::TooManyParams { count, max })`.
 
 ```rust
-use waterui::graphics::ShaderPaintView;
+use waterui::graphics::{ShaderError, ShaderPaintView};
 use waterui::prelude::*;
 
-fn tunable(fragment: &'static str, params: Binding<Vec<f32>>, running: Binding<bool>) -> impl View {
-    ShaderPaintView::new(fragment)
-        .uniforms(params)
-        .animated(running)
-        .size(320.0, 240.0)
+fn tunable(
+    fragment: &'static str,
+    speed: Binding<f32>,
+    hue: Binding<f32>,
+    running: Binding<bool>,
+) -> Result<impl View, ShaderError> {
+    Ok(ShaderPaintView::new(fragment)?
+        .param(speed)?
+        .param(hue)?
+        .continuous(running)
+        .size(320.0, 240.0))
 }
 ```
 
-The floats are packed flat, so element `i` is `params[i / 4u][i % 4u]` in WGSL:
+Parameters are indexed in the order you add them. Read them in WGSL with `shader_param(index)` (or directly through `params[index / 4u][index % 4u]`):
 
 ```wgsl
 @fragment
 fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    let speed = params[0].x;
-    let hue = params[0].y;
+    let speed = shader_param(0u);
+    let hue = shader_param(1u);
     let wave = 0.5 + 0.5 * sin(uv.x * 10.0 + uniforms.time * speed);
     return vec4<f32>(cherenkov_linear_srgb(vec3<f32>(wave, hue, 1.0 - wave)), 1.0);
 }
 ```
 
-Because `uniforms` takes `impl IntoComputed<Vec<f32>>`, a plain `Vec<f32>`, a `Binding<Vec<f32>>` or a `Computed` that packs several slider bindings into one list all work. Signals are covered in [Reactive state](../02-core/02-reactive.md).
+Signals are covered in [Reactive state](../02-core/02-reactive.md).
 
-## Animating on demand
+## Continuous redraws and reduced motion
 
-`.animated(signal)` decides whether the shader keeps rendering:
+`.continuous(signal)` controls whether the shader ticks every frame:
 
-- While the signal is `true`, the view asks for another frame after every frame, and `uniforms.time` advances.
-- While it is `false`, the shader renders once per change of its parameters or size, and the host stays idle.
+- While the signal is `true`, the view requests another frame after every presented frame so `uniforms.time` advances continuously.
+- While the signal is `false` (the default), the shader renders only when a parameter or the view size changes, so the host stays idle otherwise.
 
-`.animated(true)` is the constant case. Bind it to a `Binding<bool>` (as in the example above) to pause a background when it is off-screen or when the user prefers reduced motion. A paused shader requests no frames.
+Pass `.continuous(true)` for always-on procedural backgrounds, or bind a `Binding<bool>` to pause when off-screen. `ShaderPaintView` also checks `ReduceMotion` from the environment when mounted and automatically suppresses continuous redraws if the user requested reduced motion.
 
 ## Post-processing a view: `.effect(...)`
 
-A `ShaderEffect` runs your fragment over the **captured content of a view**. Build it from WGSL source, then apply it with `.effect(...)` from `FilterViewExt`, which the prelude brings in:
+`ShaderEffect` runs a WGSL fragment shader over the captured output of any view. Construct it from WGSL source and attach it with `.effect(...)` from `FilterViewExt` (imported by the prelude):
 
 ```rust,ignore
 use waterui::graphics::filter_view::{ShaderEffect, ShaderEffectError};
@@ -141,12 +153,12 @@ use waterui::prelude::*;
 fn scanlines(content: impl View) -> Result<impl View, ShaderEffectError> {
     let shader = ShaderEffect::new(include_str!("crt.wgsl"))?
         .param(0.35)
-        .animated();
+        .continuous();
     Ok(content.effect(shader))
 }
 ```
 
-`ShaderEffect::param(f32)` adds a constant parameter, and `ShaderEffect::animated()` marks the shader as time-driven, so the host renders another frame after each one. This `crt.wgsl` darkens every other pair of pixel rows by the strength in parameter 0 and flickers faintly:
+`ShaderEffect::param(f32)` adds a constant parameter, and `ShaderEffect::continuous()` marks the effect as time-driven. This `crt.wgsl` darkens alternating pairs of pixel rows by parameter 0 and adds a subtle flicker:
 
 ```wgsl
 @fragment
@@ -160,24 +172,24 @@ fn main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 ```
 
-An effect shader sees a different prelude from a paint shader. These declarations are available without writing them:
+Effect shaders use a separate prelude with these built-in declarations:
 
 | Name | Meaning |
 | --- | --- |
-| `input_texture`, `input_sampler` | The captured content, and a bilinear clamp-to-edge sampler |
-| `uniforms.resolution`, `uniforms.input_resolution` | Output and input size in physical pixels |
-| `uniforms.time`, `uniforms.time_delta` | Seconds on the host timeline, and since the previous frame |
-| `uniforms.frame`, `uniforms.param_count` | Frame sequence (wrapping at 2^32) and the number of parameters added |
-| `effect_param(index: u32) -> f32` | The parameters you added, in order |
-| `VertexOutput` | `position` (output pixel, top-left origin) and `uv` (addresses the input texture) |
+| `input_texture`, `input_sampler` | The captured view texture and a bilinear clamp-to-edge sampler |
+| `uniforms.resolution`, `uniforms.input_resolution` | Output and input dimensions in physical pixels |
+| `uniforms.time`, `uniforms.time_delta` | Seconds on the host timeline and delta since the previous frame |
+| `uniforms.frame`, `uniforms.param_count` | Frame counter (wrapping at 2^32) and number of bound parameters |
+| `effect_param(index: u32) -> f32` | Parameters added to the effect, in order |
+| `VertexOutput` | `position` (output pixel, top-left origin) and `uv` (input texture coordinates) |
 
-The names above and the vertex entry `shader_effect_vs` are reserved. The input carries premultiplied alpha in the working space, and your output must too.
+Those names and the vertex entry point `shader_effect_vs` are reserved. Input texels arrive in premultiplied linear Display P3, and your fragment output must stay in the same format.
 
 ### Errors surface at construction
 
-`ShaderEffect::new` parses and validates the WGSL on the CPU and returns `Result<ShaderEffect, ShaderEffectError>`. The error is one of `Parse`, `Validation` or `MissingEntryPoint` (no `@fragment fn main`), with line and column numbers counted in *your* source, so no invalid shader reaches the renderer. Validation uses the capabilities of a core WebGPU device, so a shader that validates runs on every device; the one device-dependent check, that the input format can be filtered when your shader reads `input_sampler`, happens when the effect is set up on the GPU.
+`ShaderEffect::new` parses and validates the WGSL on the CPU against core WebGPU capabilities and returns `Result<ShaderEffect, ShaderEffectError>` (`Parse`, `Validation`, or `MissingEntryPoint`), with line and column numbers counted in your source. Only device-specific constraints (such as whether the input format is filterable when your shader uses `input_sampler`) are checked during GPU setup.
 
-A shader compiled into the binary propagates the error with `?`, as above. If you load a shader at run time, from a user's configuration file for example, handle the error where you read it and report it through the facade's `waterui::log` (the `tracing` crate):
+For static shaders, propagate errors with `?`. When loading user-supplied shaders at runtime, log rejections through `waterui::log`:
 
 ```rust
 use waterui::graphics::filter_view::{ShaderEffect, ShaderEffectError};
@@ -200,7 +212,7 @@ fn is_missing_entry(error: &ShaderEffectError) -> bool {
 
 ### Reactive parameters
 
-`.effect(...)` returns a `WithEffect` (`waterui::graphics::WithEffect`). For a `ShaderEffect`, its `param` takes any signal of a primitive number (`impl IntoSignalF32`, such as `Binding<f32>`) and its `animated` takes `impl IntoComputed<bool>`, so neither change rebuilds the view. Parameters are numbered in the order you add them, so the constants the `ShaderEffect` already carries come first:
+`.effect(...)` returns `WithEffect<V, E>` (`waterui::graphics::WithEffect`). For `ShaderEffect`, `WithEffect::param` accepts any `impl IntoSignalF32` and `WithEffect::continuous` accepts any `impl IntoSignal<bool>`. Both update GPU uniforms without rebuilding the wrapped view. Parameter indices count constants added on `ShaderEffect` first, followed by reactive parameters in call order:
 
 ```rust
 use waterui::graphics::filter_view::ShaderEffect;
@@ -212,21 +224,35 @@ fn crt(
     strength: Binding<f32>,
     running: Binding<bool>,
 ) -> impl View {
-    content.effect(shader).param(strength).animated(running)
+    content.effect(shader).param(strength).continuous(running)
 }
 ```
 
-A change to `strength` re-renders the effect and follows any animation the change carries (see [Animation](../06-advanced/01-animation.md)). An effect holds at most `waterui::graphics::SHADER_EFFECT_MAX_PARAMS` (16) parameters, constants and signals together. Adding a seventeenth is a contract violation: it panics in a debug build, and in a release build the extra parameter is logged and dropped.
+Changes to `strength` re-render the effect and interpolate along any animation attached to the signal (see [Animation](../06-advanced/01-animation.md)). One `ShaderEffect` holds at most `waterui::graphics::filter_view::SHADER_EFFECT_MAX_PARAMS` (16) parameters in total (constants and signals combined). Adding a seventeenth triggers a contract violation: debug builds panic, while release builds log the error and drop the extra parameter.
 
-For built-in filters such as blur or brightness, which fuse into shared passes and need no WGSL, see [Filters](04-filters.md).
+## Build-time shader precompilation with `shaderloom`
 
-## Which one to use
+`ShaderPaintView` and `ShaderEffect` compile dynamic WGSL at runtime through `naga`. When you author custom [`GpuContent`](02-gpu-surface.md) or component crates with static WGSL pipelines, you can eliminate runtime WGSL translation on native backends with `shaderloom` (`0.4.0`), the standalone build-time shader compiler used by WaterUI's own engine and components (`waterui-particle`, `cherenkov-gpu`).
+
+`shaderloom` compiles static `.wgsl` files during `build.rs` into target-native binaries (MetalLib on Apple, DXIL on Windows Direct3D 12, SPIR-V on Linux/Android Vulkan, and validated WGSL for browser WebGPU) and embeds them as a `CompiledShader` constant. Because `waterui`'s shared `GpuRuntime` already requests `shaderloom::required_features(adapter.features())` (`Features::PASSTHROUGH_SHADERS`) when creating its device, precompiled shaders load directly on the engine's `wgpu::Device` via `CompiledShader::create_render_stages` or `create_entry_point`:
+
+```toml
+[dependencies]
+shaderloom = "0.4"
+
+[build-dependencies]
+shaderloom = { version = "0.4", default-features = false, features = ["build"] }
+```
+
+Keep `default-features = false, features = ["build"]` in `[build-dependencies]` so the build script compiles `naga` without pulling `wgpu` into the host build.
+
+## Which tool to use
 
 | You want to... | Use |
 | --- | --- |
 | Fill a rectangle with generated pixels | `shader!` / `ShaderPaintView` |
-| Change how existing views look | `.effect(ShaderEffect)` |
-| A standard blur, tint or sharpen | a [filter](04-filters.md) |
-| Your own pipelines, buffers or compute | [`GpuContent`](02-gpu-surface.md) |
+| Transform the rendered output of an existing view | `.effect(ShaderEffect)` |
+| Apply a standard blur, tint, color grade, or warp | Built-in [filters](04-filters.md) |
+| Build custom pipelines, buffers, or compute passes | [`GpuContent` and `GpuView`](02-gpu-surface.md) (optionally with `shaderloom`) |
 
-Next: [Filters](04-filters.md).
+Next: [Filters and visual effects](04-filters.md).

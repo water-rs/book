@@ -1,77 +1,80 @@
 # Platforms and backends
 
 > **In this chapter, you will:**
-> - Learn which backend renders your app on each platform
-> - Choose a backend in `Water.toml` and understand how the CLI resolves it
-> - Pick the Android painter and the Hydrolysis style package
-> - Know which platforms are supported, experimental, or not supported
+> - Learn which backend renders your app on each platform and which targets are supported
+> - Pin backends in `Water.toml` and know how the CLI resolves conflicts
+> - Choose between Android's three Hydrolysis painters, Cherenkov GPU/CPU rendering, and Hydrolysis themes
+> - Understand platform-only capabilities versus cross-platform components
 
-Your view code does not change between platforms. A `vstack` is a `vstack`
-on an iPhone, a Pixel and a Linux desktop, and layout and gestures behave the
-same everywhere. What changes is the **backend**: the piece that turns your
-view tree into pixels and input on one platform. Choosing a backend is a
-deliberate decision you record once, not a fallback the framework reaches for
-when something fails.
+Your view code stays the same across platforms. A `vstack` lays out identically
+on an iPhone, an Android phone, and a Linux desktop, and gestures recognize the
+same input rules everywhere. What changes is the backend: the layer that turns
+your view tree into pixels, controls, and events on a given target. Picking a
+backend is a build-time choice, never a silent runtime fallback.
 
-## Two ways to realize a component
+## Two mainline backends
 
-WaterUI has two mainline backends.
+WaterUI ships two mainline backends in the framework repository.
 
-- **Apple** realizes components with AppKit on macOS and UIKit on iOS. It uses
-  the platform's own control where that control carries the whole semantic,
-  and otherwise composes AppKit or UIKit views itself. With no style set, a
-  `Toggle` is a checkbox `NSButton` on macOS and a `UISwitch` on iOS.
-- **Hydrolysis** is self-drawn. It lays your tree out and paints it through
-  Cherenkov, WaterUI's 2D engine, so a `Toggle` is drawn by the framework in
-  the look of the selected style package. Hydrolysis is the backend for
-  Android, Windows and the web, and an option on Linux and macOS.
+The Apple backend (`waterui-apple`) builds AppKit views on macOS and UIKit
+views on iOS through `objc2`, with a thin Swift host and no hand-written C FFI
+bridge. Where an OS control covers the full semantic, it uses that control;
+otherwise it composes AppKit or UIKit views directly from Rust. With no style
+override, a `Toggle` is a checkbox `NSButton` on macOS and a `UISwitch` on iOS.
 
-Either way, the component's meaning (its semantics and its API) is defined
-once in Rust. The backend decides how it looks on that platform, which is why
-a toggle is a switch on one platform and a checkbox on another without any
-change in your code.
+Hydrolysis (`hydrolysis`) is self-drawn. It lays out the view tree and renders
+every widget itself through Cherenkov (WaterUI's 2D engine) or, on Android when
+selected, through Android HWUI `RenderNode` display lists. Hydrolysis is the
+backend for Android, Windows, and the web, and an option on Linux, macOS, and
+iOS.
 
-## Platform support
+In both cases, component semantics and APIs are defined once in Rust while the
+backend supplies the platform look.
 
-| Tier | Platforms | What it means |
-|---|---|---|
+## Platform support and floors
+
+| Tier | Platforms | Meaning |
+| --- | --- | --- |
 | 1 | macOS, iOS, Android | Tested on real devices |
-| 2 | Windows, Linux | Built and tested in CI, failures fixed promptly |
-| 3 | GTK, WinUI and TUI backends | Experimental |
+| 2 | Windows, Linux | Built and tested in CI; failures fixed promptly |
+| 3 | GTK4, WinUI, and TUI backends | Experimental |
 
-Apple support is ARM64 only: `aarch64-apple-darwin`, `aarch64-apple-ios` and
-`aarch64-apple-ios-sim`. Intel macOS and Intel iOS simulators are retired.
-Default target selection leaves them out, and asking for one explicitly fails
-with an unsupported-target error. x86 remains supported on other operating
-systems. Windows does not support dynamic linking, so development builds link
-statically.
+Platform limits and deployment floors:
+
+| Area | Constraint |
+| --- | --- |
+| Apple architectures | ARM64 only (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`). Intel macOS and Intel iOS simulators are retired and rejected with an unsupported-target error. `x86_64` remains supported on Linux, Windows, and Android emulators. |
+| Apple OS floors | macOS 26.0, iOS 26.0, tvOS 26.0, watchOS 26.0, and visionOS 2.5. Projects bundling a web frontend (`include_web!`) raise the Apple deployment target to 27.0. |
+| Android floor | Minimum API 33 (API 34 with the `hwui` painter), built with Gradle 9.7.1 and NDK `29.0.14206865`. |
+| Windows linkage | No dynamic runtime linking; development builds link statically. |
+| Embedded | ESP32 is not supported. |
 
 ## Which backend runs where
 
 | Platform | Default backend | Also available |
-|---|---|---|
+| --- | --- | --- |
 | macOS | `apple` (AppKit) | `hydrolysis` |
-| iOS and iOS simulator | `apple` (UIKit) | none |
+| iOS and iOS simulator | `apple` (UIKit) | `hydrolysis` (UIKit host; no preview) |
 | Android | `hydrolysis` | none |
 | Linux | `gtk4` (experimental) | `hydrolysis` |
 | Windows | `hydrolysis` | `winui` (experimental) |
-| Web | `hydrolysis` | none |
+| Web | `hydrolysis` (WASM + WebGPU) | none |
 
-Backend names are `apple`, `gtk4`, `hydrolysis` and `winui`. The Android
-backend is Hydrolysis: Android's widgets are not used, and Hydrolysis draws
-every component itself, as it does on the other platforms.
+Valid backend names are `apple`, `gtk4`, `hydrolysis`, and `winui`. On Android,
+Hydrolysis is the sole backend: Android's legacy View widgets are not used, and
+Hydrolysis draws every component itself.
 
-The GTK, WinUI and TUI backends are experimental. They live in their own
-repositories, carry no stability guarantee, and their failures never hold up
-the mainline backends. On Linux the CLI still defaults to `gtk4` for an
-undeclared project; declare `hydrolysis` (next section) to use the mainline
-renderer there.
-
-ESP32 is not supported.
+The GTK4 (`waterui-gtk`), WinUI (`waterui-winui`), and TUI (`waterui-tui`)
+backends are experimental. They live in separate repositories
+(`water-rs/gtk-backend`, `water-rs/winui-backend`, `water-rs/tui-backend`),
+carry no stability guarantee, and never block a mainline release. On Linux, the
+CLI still defaults undeclared projects to `gtk4` and asks for confirmation
+(`-y`); declare `hydrolysis` in `Water.toml` to use the mainline renderer
+without passing `--backend hydrolysis` every time.
 
 ## Choose a backend in Water.toml
 
-Declare the backend per platform with a `[platforms.<platform>]` table:
+Declare per-platform backends with `[platforms.<platform>]`:
 
 ```toml
 [platforms.linux]
@@ -81,106 +84,142 @@ backend = "hydrolysis"
 backend = "apple"
 ```
 
-The platform keys are `ios`, `ios-simulator`, `macos`, `android`, `linux`,
-`windows` and `web`. `water create` writes no declarations, so a new project
-uses the defaults in the table above until you add one.
+Valid platform keys are `ios`, `ios-simulator`, `macos`, `android`, `linux`,
+`windows`, and `web`. `water create` leaves these tables out so new projects
+use the defaults above until you pin one.
 
-`water build`, `water run`, `water package` and previews all read the
-declaration. The resolution rules are short:
+`water build`, `water run`, `water package`, and previews resolve the backend
+in order:
 
-1. If `Water.toml` declares a backend for the platform, that is the backend.
-2. A `--backend` flag may **confirm** the declaration but never contradict it.
-   A different value is an error before anything builds.
-3. With no declaration, an explicit `--backend` is used.
-4. With neither, the platform's default applies.
+1. If `Water.toml` declares a backend for the platform, that declaration wins.
+2. An explicit `--backend` flag may repeat the declaration, but contradicting it
+   fails before compilation begins.
+3. With no declaration, `--backend` is used.
+4. With neither, the platform default applies.
 
-An unknown platform name, an unknown backend name, or a backend the platform
-cannot run (`apple` on Linux, say) is an error that lists the valid names.
-Nothing is substituted.
+An unknown platform name, unknown backend name, or unsupported pair (such as
+`apple` on Linux) fails immediately and lists the valid options.
 
-## Android: two painters
+## Android: three painters
 
-On Android, Hydrolysis draws through one of two painters:
+On Android, Hydrolysis supports three painters:
 
-| Painter | How it draws | Minimum |
-|---|---|---|
-| `gpu` (default) | A `SurfaceView`-backed GPU band | API 26 |
-| `hwui` | `RenderNode` display lists through the host view hierarchy | API 34 |
+| Painter | How it draws | Effective minimum SDK |
+| --- | --- | --- |
+| `gpu` (default) | Cherenkov GPU into a `SurfaceView` (`HydrolysisGpuBand`) | API 33 (painter floor 26, raised to framework floor 33) |
+| `cpu` | Cherenkov CPU RGBA8 frames through `ANativeWindow` (`HydrolysisCpuBand`) | API 33 (painter floor 26, raised to framework floor 33) |
+| `hwui` | Android `RenderNode` display lists through the host view hierarchy | API 34 (`Canvas.drawMesh`) |
 
-The generated app uses the higher of the painter's minimum and the framework
-floor. Select the painter in `Water.toml`:
+Set the project default in `Water.toml`:
 
 ```toml
 [hydrolysis]
 painter = "hwui"
 ```
 
-Leaving it out means `gpu`. `water run` and `water package` also take
-`--painter gpu` or `--painter hwui`, which overrides the `Water.toml` value
-for that command and is an error on any platform other than Android. A
-painter the pinned host cannot provide is an error when the project is
-generated, never a silent switch to the other one.
+Leaving `painter` unset selects `gpu`. `water run` and `water package` also
+accept `--painter gpu`, `--painter cpu`, or `--painter hwui` to override the
+manifest for one Android command (passing `--painter` for any other platform is
+an error). Selecting a painter that the pinned Android host does not provide
+fails at scaffold time rather than substituting another painter.
 
-## GPU API policy
+## GPU API policy and Cherenkov rendering
 
-GPU rendering compiles in one graphics API per platform, which keeps the
-package small:
+GPU rendering compiles in one native graphics API per platform to keep binary
+sizes tight:
 
-- **Linux and Android**: Vulkan only. On Android this covers the `gpu`
-  painter; `hwui` draws through Android's own display lists.
-- **Windows**: DX12 only.
-- **macOS**: Metal.
-- **Browsers**: WebGPU. GL exists only as a compatibility path for browsers
-  without WebGPU, gets no significant investment, and is planned for removal
-  once WebGPU is widespread.
+| Platform | Graphics API |
+| --- | --- |
+| Linux and Android (`gpu` painter) | Vulkan only (`hwui` uses Android display lists; `cpu` rasterizes on CPU) |
+| Windows | DX12 only |
+| macOS and iOS | Metal |
+| Browsers | WebGPU (OpenGL remains only as a compatibility path for browsers without WebGPU and will be removed once WebGPU is ubiquitous) |
 
-No other API is selected, compiled in, or fallen back to. A device without the
-required API fails with a clear unsupported-device error.
+No alternate GPU API is compiled in or fallen back to on any platform.
 
-## Style packages
+For desktop and offscreen Hydrolysis builds, `[hydrolysis] render` controls
+which Cherenkov engines are compiled (matching the `gpu` and `cpu` Cargo
+features):
 
-Hydrolysis itself is theme-independent. How a button or a switch looks comes
-from a style package that implements Hydrolysis's public widget and theme
-contracts. The Hydrolysis project the CLI generates draws with Material 3 from
-the `hydrolysis-m3` package.
+```toml
+[hydrolysis]
+render = "both"   # "gpu", "cpu", or "both"
+```
 
-Previews use the same package. `--theme material3` names it; it is the only
-value today and the default for a Hydrolysis preview, and passing `--theme`
-to a preview on another backend is an error:
+- `gpu`: compiles `cherenkov-gpu` only. A machine without a usable native GPU
+  adapter fails at startup with an unsupported-device error.
+- `cpu`: compiles `cherenkov-cpu` only, with no `wgpu` dependency; desktop
+  windows present frames through `softbuffer`.
+- `both`: compiles both engines; renders on the GPU when a usable hardware
+  adapter is present, and renders on the CPU otherwise.
+
+When `render` is omitted, Linux, Windows, and offscreen previews default to
+`both` (so headless runners and machines without hardware Vulkan or DX12 still
+render), while Apple targets default to `gpu`.
+
+## Hydrolysis style packages
+
+Hydrolysis itself is theme-independent: `hydrolysis-style` defines the public
+widget and theme traits, and style packages implement them in separate
+repositories. Two first-party themes ship today:
+
+| Theme | Package | Look |
+| --- | --- | --- |
+| `material3` (default) | `hydrolysis-m3` | Material Design 3 widgets and tokens, bundling Roboto's variable font offline |
+| `glass` | `hydrolysis-glass` | Translucent glass surfaces that refract, blur, and tint the captured backdrop through Cherenkov backdrop materials |
+
+Choose a theme for your project in `Water.toml`:
+
+```toml
+[hydrolysis]
+theme = "glass"
+```
+
+Override it for a single run or preview with `--theme`:
 
 ```bash
+water run --backend hydrolysis --theme glass
 water preview my_view --backend hydrolysis --theme material3
 ```
 
-Your view code never names a style package. With no modifiers, a backend
-draws from theme tokens such as `Accent` and `Surface`, so the same tree gets
-the platform's look without extra code. See
-[Styling](../03-ui/11-styling.md) for the tokens.
+Passing `--theme` with a backend other than `hydrolysis` is an error.
 
-## Platform-only capabilities
+Your view code does not reference a style package directly. Views read semantic
+theme tokens (`Foreground`, `Background`, `Surface`, `Accent`, `Border`,
+`Error`) so the same tree picks up the active backend's appearance without
+hardcoded colors. See [Colors, themes, and styles](../03-ui/11-styling.md).
 
-Some capabilities depend on an asset or service that only one platform can
-supply. SF Symbols is the standard case: Apple ships the catalog, Android has
-no OS icon catalog. Such a capability is documented as unsupported where it is
-absent. WaterUI does not bundle a lookalike and call it "system".
+## Platform-only capabilities and escape hatches
 
-For icons that must look the same everywhere, use an icon-set crate
-(`waterui-icons-lucide`, `waterui-icons-material-icon` or
-`waterui-icons-fontawesome7`), as described in
-[Icons](../03-ui/12-icons.md).
+Some capabilities depend on an OS asset or service that only one platform
+provides. SF Symbols is the canonical example: Apple ships the icon catalog in
+the OS, while Android has none. WaterUI exposes `SfSymbol` only under Apple
+targets (it does not exist at compile time on non-Apple targets) instead of
+bundling a lookalike and pretending it is a system icon. For icons that must
+render identically everywhere, use an icon-set crate (`waterui-icons-lucide`,
+`waterui-icons-material-icon`, or `waterui-icons-fontawesome7`); see
+[Icons and SVG](../03-ui/12-icons.md).
 
-This is different from a missing control. A control that a backend lacks, or
-one that lacks part of its semantics, is a backend bug to fix, not a capability
-to mark unsupported.
+A few other capabilities carry explicit platform boundaries at compile time.
+When a plugin must embed a genuinely platform-coupled native view (such as
+`PKPaymentButton` or an ad SDK banner), `waterui-apple` provides `AppleView`
+(`AppleContent`) and `hydrolysis` provides `AndroidView` (`AndroidContent`,
+Android only). TypeScript views (`ts` feature) run on JavaScriptCore on macOS,
+iOS, tvOS, and visionOS, and on QuickJS-NG on Android, Linux, and Windows;
+watchOS is unsupported and fails at compile time.
+
+By contrast, a missing standard WaterUI control (or one missing part of its
+semantics) is never "unsupported": every backend implements the complete
+`NativeBackend` contract, and gaps are backend bugs to fix.
 
 ## Your code stays the same
 
-Platform-specific behavior belongs in the backend, not in conditional app
-code. The same `app` entry point, the one `water create` generates, serves
-every platform:
+Platform realization belongs in the backend, not in `#[cfg]` branches scattered
+across your views (save for intentional shell adaptations like desktop menu
+bars vs. mobile sheets). The same `app` entry point serves every platform:
 
 ```rust
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
 fn root() -> impl View {
@@ -190,21 +229,22 @@ fn root() -> impl View {
     ))
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(root, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Hello", root))
 }
 ```
 
-Switching `[platforms.linux]` between `gtk4` and `hydrolysis` changes how this
-renders, not what you write.
+Switching `[platforms.linux]` between `gtk4` and `hydrolysis`, or switching
+`[hydrolysis] theme` between `material3` and `glass`, changes how this tree
+renders without touching your Rust code.
 
 ## Next steps
 
-- Generate a project and see the manifest in full:
+- Inspect the full manifest reference in
   [Project structure and Water.toml](04-project-structure.md).
-- Render a view on the backend you chose:
-  [Preview](../07-tools/01-preview.md).
-- Learn how Hydrolysis and the Apple backend work inside:
-  [Backends](../08-internals/04-backends.md) and
-  [Rendering](../08-internals/01-rendering.md).
-- Ship the result: [Packaging](../07-tools/07-packaging.md).
+- Capture a view on any backend with [Previews](../07-tools/01-preview.md).
+- Read how Apple and Hydrolysis work internally in
+  [Backend architecture](../08-internals/04-backends.md) and
+  [How WaterUI renders](../08-internals/01-rendering.md).
+- Build release artifacts in
+  [Packaging and distribution](../07-tools/07-packaging.md).

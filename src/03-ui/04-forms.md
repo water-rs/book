@@ -1,13 +1,13 @@
 # Forms and data entry
 
 > **In this chapter, you will:**
-> - Generate a whole form from a Rust struct with `#[form]` and know which field types map to which control
-> - Drive individual fields yourself by projecting a struct binding
-> - Choose between `Picker`, `DatePicker`, `Calendar`, `ColorPicker`, `FilePicker` and `SecureField`
-> - Attach validators to a control with `ValidatableView`
-> - Read form values safely when the user submits
+> - Generate a full form from a Rust struct with `#[form]` and customize fields with `#[form(...)]` attributes
+> - Project individual field bindings or implement `FormBuilder` manually for custom layouts
+> - Use `Picker` (including radio groups and wheel pickers), `DatePicker`, `Calendar`, `MultiDatePicker`, `ColorPicker`, `FilePicker`, and `SecureField`
+> - Validate individual controls or entire forms with `ValidatableView` and surface errors in `AccessibilityState`
+> - Read form data safely in submit handlers
 
-Data entry is the part of an app where the type of a value already says which control the user needs: a `bool` is a switch, a number is a stepper or a slider, a date is a calendar. WaterUI uses that. Put `#[form]` on a struct and every field gets a control chosen by its type, a label derived from its name, and a binding wired straight back into the struct. When the generated layout is not what you want, the same controls are plain constructors you place yourself.
+In most data-entry screens, a field's Rust type already implies its control: a `bool` is a toggle, a date is a date picker, a secret is a masked field. Putting `#[form]` on a struct maps each field to a matching control, derives a label from the field name, and wires two-way bindings back into the struct. Whenever you need custom layout or controls, those same components stand on their own.
 
 ![WaterUI form preview with field toggle stepper slider and accent color swatch](../assets/visuals/03-ui/forms-data-entry-sample.png)
 
@@ -15,19 +15,24 @@ Data entry is the part of an app where the type of a value already says which co
 
 ## A form from a struct
 
-`#[form]` derives `Default`, `Clone`, `Debug`, `FormBuilder` and `Project` for a struct with named fields. `form()` turns a `Binding` of that struct into a view:
+`#[form]` derives `Default`, `Clone`, `Debug`, `FormBuilder`, and `Project` for a struct with named fields. `form(&binding)` returns a `Form<T>` view backed by that binding:
 
 ```rust
 use waterui::prelude::*;
 
 #[form]
 pub struct UserProfile {
-    /// Display name
+    #[form(label = "Display Name", prompt = "Enter your full name")]
     pub name: String,
-    /// Account active status
+    #[form(secure, prompt = "API token")]
+    pub api_token: Str,
+    #[form(range = 0.0..=1.0, step = 0.05)]
+    pub volume: f64,
     pub active: bool,
-    /// User's current level
+    #[form(range = 1..=100, step = 1)]
     pub level: i32,
+    #[form(skip)]
+    pub revision: u64,
 }
 
 fn profile_editor() -> impl View {
@@ -36,7 +41,7 @@ fn profile_editor() -> impl View {
 }
 ```
 
-`UserProfile::binding()` is a `Binding<UserProfile>` that starts from `Default`. To pre-fill the form, build the binding from a value instead:
+`UserProfile::binding()` constructs a `Binding<UserProfile>` initialized from `Default`. To pre-fill a form with existing data, wrap the value in `Binding::container`:
 
 ```rust
 use waterui::prelude::*;
@@ -48,28 +53,36 @@ fn edit_profile(initial: UserProfile) -> impl View {
 }
 ```
 
-The derive stacks one control per field in a `vstack`. The label is the field name converted from `snake_case` to `Title Case`, and the field's doc comment becomes the prompt of a text field. See [Reactive state](../02-core/02-reactive.md) for what a `Binding` is and [Controls](03-controls.md) for the controls the form is made of.
+The macro stacks one control per non-skipped field in a `vstack`. By default, a field's label comes from converting its `snake_case` identifier to `Title Case`. Rust doc comments (`///`) are never turned into placeholder text; configure field presentation explicitly with `#[form(...)]` attributes:
+
+| Attribute | Effect |
+|---|---|
+| `#[form(label = "...")]` | Custom localized field label |
+| `#[form(prompt = "...")]` | Placeholder prompt shown while empty |
+| `#[form(secure)]` | Render a `Str`, `String`, or `Secure` field with `SecureField` |
+| `#[form(range = min..=max)]` | Inclusive bounds for `Stepper`, `Slider`, or `DatePicker` |
+| `#[form(step = s)]` | Step increment for `Stepper` or `Slider` |
+| `#[form(skip)]` | Omit non-UI fields from the form view while keeping them in `Project` |
 
 ### Type-to-control mapping
 
-`FormBuilder` is implemented for exactly these types:
+`FormBuilder` is implemented for these built-in field types:
 
-| Rust type | Control | Notes |
+| Rust type | Control | Default configuration |
 |---|---|---|
-| `String`, `Str` | `TextField` | The doc comment is the prompt |
-| `bool` | `Toggle` | |
+| `String`, `Str` | `TextField` | Plain text (or `SecureField` with `#[form(secure)]`) |
+| `Secure` | `SecureField` | Masked password input |
+| `bool` | `Toggle` | Platform default toggle style |
 | `i32` | `Stepper` | Range `i32::MIN..=i32::MAX` |
-| `f64` | `Slider` | Range `0.0..=1.0` |
-| `f32` | `Slider` | Range `0.0..=1.0`, mapped through `f64` |
+| `f64`, `f32` | `Slider` | Range `0.0..=1.0` |
 | `Color` | `ColorPicker` | Without alpha or HDR |
+| `Date`, `Time`, `DateTime` | `DatePicker` | Presentation chosen from the `jiff` civil type |
 
-Any other field type (`u32`, `i64`, `Option<T>`, an enum) has no `FormBuilder` implementation and does not compile inside a derived form. Convert the field to a type in the table, or implement `FormBuilder` for a newtype around it. A field whose type is itself a `#[form]` struct is fine, because the derive asks each field type for its own view.
-
-Only the text controls use the doc comment. The others ignore it.
+Other types (`u32`, `i64`, `Option<T>`, enums) have no default `FormBuilder` impl and will not compile in a derived form unless skipped with `#[form(skip)]` or wrapped in a type that implements `FormBuilder`. Nested `#[form]` structs compose automatically because each field delegates to its own `FormBuilder` impl.
 
 ## Driving fields yourself
 
-`Project` gives you one `Binding` per field, so you can lay the controls out in any container, in any order, with labels you choose. Use this when the generated layout is not enough:
+`Project` splits a `Binding<Struct>` into one `Binding` per field so you can arrange controls in any container, order, or custom layout:
 
 ```rust
 use waterui::prelude::*;
@@ -91,19 +104,19 @@ fn settings_panel(settings: &Binding<Settings>) -> impl View {
 }
 ```
 
-`field` is a `TextField` over a `Binding<Str>`, which is why this struct declares `display_name` as `Str`. A `String` field in a derived form is adapted to `Str` for you; when you call `field` yourself, hold a `Str`.
+`field` takes `&Binding<Str>` (or `&Binding<StyledStr>`), so declaring `display_name: Str` avoids converting from `String` when building controls manually.
 
-Every control in this chapter takes its label at construction, because assistive technology needs something to announce. When the surrounding layout already names the control, chain `.hide_label()`: the label disappears from the screen and stays in the accessibility tree. See [Accessibility](../06-advanced/05-accessibility.md).
+Every control in this chapter requires a label at construction for assistive technology. When surrounding layout already labels a control, call `.hide_label()` to remove the visible chrome while preserving its accessible name (see [Accessibility](../06-advanced/05-accessibility.md)).
 
 ### Implementing `FormBuilder` yourself
 
-To make a type of your own a form field, implement the trait. It maps a type to a view that edits a `Binding` of it:
+Implement `FormBuilder` when a custom type needs its own layout or binds a field type without a built-in mapping. The trait uses a generic associated type `View<L: LabelKind>` so static dispatch preserves the concrete label type:
 
 ```rust,ignore
-pub trait FormBuilder: Sized {
-    type View: View;
+pub trait FormBuilder: Sized + 'static {
+    type View<L: LabelKind>: View;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L, placeholder: Str) -> Self::View;
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind>;
 
     fn binding() -> Binding<Self>
     where
@@ -114,7 +127,7 @@ pub trait FormBuilder: Sized {
 }
 ```
 
-`binding()` has a default body, so `view` is the only method you write. `label` and `placeholder` are what an enclosing form passes for this type when it is one of its fields; `form()` passes empty ones. A type that edits a whole struct ignores them and names its own fields, as the derive does. `Project` still does the field-by-field work:
+`binding()` has a default implementation, so you only write `view`. `form(&binding)` passes an empty title label for top-level structs, while a parent `#[form]` passes the field's label when nesting your type inside another form:
 
 ```rust
 use waterui::form::secure::Secure;
@@ -127,13 +140,13 @@ struct LoginForm {
 }
 
 impl FormBuilder for LoginForm {
-    type View = VStack<((TextField, SecureField),)>;
+    type View<L: LabelKind> = VStack<((TextField<TitleLabel>, SecureField<TitleLabel>),)>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, _label: L, _placeholder: Str) -> Self::View {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, _label: L) -> Self::View<L::Kind> {
         let fields = binding.project();
         vstack((
-            field("Username", &fields.username),
-            secure("Password", &fields.password),
+            field("Username", &fields.username).prompt("you@company.org"),
+            secure("Password", &fields.password).prompt("Password"),
         ))
     }
 }
@@ -143,11 +156,11 @@ fn login() -> impl View {
 }
 ```
 
-`vstack(contents)` returns `VStack<(C,)>`, so the associated type wraps the field tuple one level deeper than you might expect. The derive does the same. `Secure` has no `FormBuilder` implementation of its own, which is why a login form is written by hand rather than derived.
+`vstack(contents)` returns `VStack<(C,)>`, which accounts for the outer single-element tuple in `type View`.
 
 ## Picker
 
-`Picker` selects one value from a list. Each item is `text(label).tag(value)`: the text is shown, the tag is written into the binding when the item is chosen. The tag type is your own type; it needs `Ord + Clone`:
+`Picker` chooses one value from a list of tagged options. Build each option with `text(label).tag(value)`, where the tag type implements `Ord + Clone`. `PickerItem<T>` is nameable, so a fixed array works without allocating a `Vec`:
 
 ```rust
 use waterui::prelude::*;
@@ -160,34 +173,35 @@ enum Plan {
 }
 
 fn plan_picker(plan: &Binding<Plan>) -> impl View {
-    let items = vec![
+    let items = [
         text("Free").tag(Plan::Free),
         text("Pro").tag(Plan::Pro),
         text("Team").tag(Plan::Team),
     ];
-    Picker::new("Plan", items, plan).style(PickerStyle::Menu)
+    picker("Plan", items, plan).menu()
 }
 ```
 
-`Picker::new` is generic over your tag type. Internally it assigns each value a stable `Id` and maps the selection back, so you never see the erased form and never write `Id` yourself. The items argument is anything convertible into a `Computed<Vec<PickerItem<T>>>`, so a list that changes over time is a `Computed` rather than a rebuilt picker. `picker(label, items, &selection)` is the same constructor as a free function.
+`Picker::new` (and the prelude free function `picker`) maps your tag values to internal stable IDs and back automatically. The items argument accepts any `impl IntoSignal<Vec<PickerItem<T>>>` (or an array convertible to it), so a dynamic option list can be driven by a `Computed` without rebuilding the picker.
 
-The look is an attribute of the picker, never a different type:
+Presentation is controlled through `PickerStyle`, never a separate component type:
 
-| `PickerStyle` | Appearance |
-|---|---|
-| `Automatic` | The platform default: a menu button on iOS, a pop-up button on macOS |
-| `Menu` | A button that opens a menu |
-| `Radio` | A radio group |
-| `Segmented` | Horizontal, mutually exclusive segments |
+| `PickerStyle` | Shorthand | Appearance |
+|---|---|---|
+| `Automatic` | (default) | Platform default (menu button on iOS, pop-up button on macOS) |
+| `Menu` | `.menu()` | Button that opens a dropdown menu |
+| `Radio` | `.radio()` | Vertical radio button group on every platform (including iOS) |
+| `Segmented` | `.segmented()` | Horizontal mutually exclusive segments filling offered width |
+| `Wheel` | `.wheel()` | Scrollable vertical drum with a centered selection band (`UIPickerView` on iOS) |
 
-`.segmented()` is shorthand for `.style(PickerStyle::Segmented)`. A segmented picker takes the width it is offered; the other styles keep the platform control's intrinsic size. On iOS there is no radio group in UIKit, so the Apple backend renders `Radio` as the inline wheel picker there and keeps radio buttons on macOS.
+You can set a default style for an entire subtree with `ViewExt::picker_style(PickerStyle::...)`; an explicit `.style(...)` or shorthand on a picker overrides the ambient style.
 
 ## Dates and the calendar
 
-`DatePicker::new(label, &binding)` chooses its presentation from the binding's type: a date, a time of day, or both. `Date`, `Time` and `DateTime` come from [`jiff`](https://docs.rs/jiff), and the picker module re-exports them, so you do not need your own dependency to name them:
+`DatePicker::new(label, &binding)` adapts to the binding's type: `Date`, `Time`, or `DateTime` (re-exported from `jiff` under `waterui::form::picker::date`, so you do not need a direct `jiff` dependency):
 
 ```rust
-use waterui::form::picker::date::{Date, DatePicker, DatePickerType, Time};
+use waterui::form::picker::date::{Date, DatePicker, DateTime, DateTimePickerComponents, Time};
 use waterui::prelude::*;
 
 fn birthday(date: &Binding<Date>) -> impl View {
@@ -195,7 +209,11 @@ fn birthday(date: &Binding<Date>) -> impl View {
 }
 
 fn alarm(time: &Binding<Time>) -> impl View {
-    DatePicker::new("Alarm", time).ty(DatePickerType::HourMinuteAndSecond)
+    DatePicker::new("Alarm", time).seconds()
+}
+
+fn deadline(due: &Binding<DateTime>) -> impl View {
+    DatePicker::new("Due", due).components(DateTimePickerComponents::DateHourMinuteAndSecond)
 }
 
 fn departure(date: &Binding<Date>, earliest: Date, latest: Date) -> impl View {
@@ -203,9 +221,9 @@ fn departure(date: &Binding<Date>, earliest: Date, latest: Date) -> impl View {
 }
 ```
 
-`DatePickerType` is `Date`, `HourAndMinute`, `HourMinuteAndSecond`, `DateHourAndMinute` (the default for `DateTime`) or `DateHourMinuteAndSecond`. `.ty(..)` overrides the one the binding type picked. `.range(start..=end)` clamps what the picker shows and writes into that span; the binding you passed keeps an out-of-range value until the user picks a new one.
+`.seconds()` is available on `Time` and `DateTime` pickers to include seconds. `.components(...)` takes a typed enum matching the bound type (`DatePickerComponents`, `TimePickerComponents`, or `DateTimePickerComponents`). `.range(start..=end)` accepts a `RangeInclusive<T>` or signal of one and clamps values to that span.
 
-For a month grid instead of a compact control, use `Calendar`. It takes two bindings, the selected date and the month on display, so the navigation state belongs to you:
+For a full month grid instead of a compact control, use `Calendar::new(label, &date)`. The calendar owns its displayed month by default; attach `.visible_month(&binding)` only when you need to observe or drive month navigation from outside. `.decorated(dates)` marks dates with passive indicator dots from a `BTreeSet<Date>` or signal of one:
 
 ```rust
 use std::collections::BTreeSet;
@@ -218,30 +236,30 @@ fn trip_calendar(
     visible_month: &Binding<Date>,
     booked: BTreeSet<Date>,
 ) -> impl View {
-    Calendar::new("Trip date", trip, visible_month).decorated(booked)
+    Calendar::new("Trip date", trip)
+        .visible_month(visible_month)
+        .decorated(booked)
 }
 ```
 
-Any day of a month in `visible_month` shows that month, and the calendar writes the month's first day when the user navigates. `.decorated(dates)` marks days with a passive dot; it takes a plain `BTreeSet<Date>` or a `Binding` or `Computed` of one, so the dots can follow your data. `.range(..)` limits the selectable days and moves the visible month into the range when it starts outside it. `MultiDatePicker::new(label, &dates, &visible_month)` is the multi-selection form over a `Binding<BTreeSet<Date>>`, with the same `.range` and `.decorated`:
+`MultiDatePicker::new(label, &dates)` selects multiple dates into a `Binding<BTreeSet<Date>>` and shares `.visible_month(...)`, `.range(...)`, and `.decorated(...)`:
 
 ```rust
 use std::collections::BTreeSet;
 
 use waterui::form::picker::date::Date;
-use waterui::form::picker::multi_date::MultiDatePicker;
 use waterui::prelude::*;
 
 fn availability(days: &Binding<BTreeSet<Date>>, visible_month: &Binding<Date>) -> impl View {
-    MultiDatePicker::new("Available days", days, visible_month)
+    MultiDatePicker::new("Available days", days).visible_month(visible_month)
 }
 ```
 
 ## Color and files
 
-`ColorPicker` edits a `Binding<Color>`. `.with_alpha()` adds opacity and `.with_hdr()` allows HDR values:
+`ColorPicker::new(label, &binding)` edits a `Binding<Color>`. Chain `.with_alpha()` for opacity and `.with_hdr()` for extended-range colors:
 
 ```rust
-use waterui::form::picker::ColorPicker;
 use waterui::prelude::*;
 
 fn accent_picker() -> impl View {
@@ -250,46 +268,49 @@ fn accent_picker() -> impl View {
 }
 ```
 
-`FilePicker` is a button that opens the platform file dialog and writes the chosen locations into a `Binding<Vec<Url>>`. `FilePicker::open` hands back URLs that point at the original files; `FilePicker::import` copies the files into the app's cache directory first. One file is allowed unless you raise it with `.max_count(n)`. A selection replaces the vector, and cancelling the dialog leaves it unchanged:
+`FilePicker::new(label, &urls)` renders a button that opens the platform file dialog and writes chosen paths into a `Binding<Vec<Url>>`. By default it selects at most one file and returns URLs to the original locations. Chain `.max_count(n)` to allow multiple selections and `.import()` to copy selected files into the app's sandboxed cache directory first:
 
 ```rust
 use waterui::Url;
-use waterui::form::picker::file::FilePicker;
 use waterui::prelude::*;
 
 fn attachments(files: &Binding<Vec<Url>>) -> impl View {
-    FilePicker::import("Attachments", files).max_count(5)
+    FilePicker::new("Attachments", files).import().max_count(5)
 }
 ```
 
-`wasm32` targets have no file dialog: the button builds, but pressing it panics with a message that the dialog is unavailable on this target.
+Choosing files replaces the vector; cancelling the dialog leaves it untouched. On `wasm32`, no native file dialog is available, so pressing the button logs an error and leaves the binding unchanged.
 
 ## Secure fields
 
-`SecureField` masks what the user types and stores it in a `Secure`. `Secure` redacts itself in `Debug` output (`Secure(****)`) and zeroes its buffer when dropped, so a stray `tracing` call cannot print a password:
+`SecureField` masks typed input and stores it in `Secure`, which redacts itself in `Debug` output (`Secure(****)`) and zeroes its buffer on drop. `SecureField` defaults to `ContentType::Password` and shares `.prompt(...)`, `.content_type(...)`, `.submit_label(...)`, and `.on_submit(...)` with `TextField`:
 
 ```rust
-use waterui::form::secure::Secure;
+use waterui::form::secure::{ContentType, Secure, SubmitLabel};
 use waterui::prelude::*;
 
-fn password_field() -> impl View {
+fn signup_password() -> impl View {
     let password = Binding::container(Secure::default());
-    secure("Password", &password)
+    secure("New password", &password)
+        .prompt("At least 12 characters")
+        .content_type(ContentType::NewPassword)
+        .submit_label(SubmitLabel::Done)
+        .on_submit(|| waterui::log::debug!("password submitted"))
 }
 ```
 
-`Secure::expose()` returns the raw `&str` for the moment you need to send it.
+Call `Secure::expose()` to borrow the raw `&str` only at the point you hand it to authentication code.
 
-> **Warning:** Do not log or store the exposed string. Hand it to your authentication code and let the `Secure` drop.
+> **Warning:** Never log or persist the exposed string. Pass it straight to your auth client and let the `Secure` drop.
 
 ## Validation
 
-A validator checks a value and explains why it failed. The `Validator<T>` trait has one required method, `validate(&self, value: T) -> Result<(), Self::Err>`, plus `.and()` and `.or()` to combine validators. `Range<T>` and `Required` come with the form crate:
+A `Validator<T>` checks a value and returns `Result<(), Self::Err>`. Combine validators with `.and(...)` (short-circuits on the first failure) and `.or(...)` (passes if either succeeds, returning both errors otherwise). Closures `Fn(T) -> Result<(), E>` implement `Validator<T>` automatically, alongside the built-in `Range<T>` and `Required`:
 
 | Validator | Accepts |
 |---|---|
-| `Range<T>` (`18..100`) | Values inside the half-open range; `T` must be `Ord + Display`, so not `f64` |
-| `Required` | `Some(_)` for an `Option`, and non-blank text for `&str`, `Str` and `String` |
+| `Range<T>` (`18..100`) | Values inside the half-open range (`T: Ord + Display`, so not `f64`) |
+| `Required` | `Some(_)` for `Option<T>`, and non-blank text for `&str`, `Str`, `String`, and `Secure` |
 
 ```rust
 use waterui::form::valid::{Required, Validator};
@@ -306,40 +327,52 @@ assert!(working_age.validate(30i32).is_ok());
 assert!(working_age.validate(70i32).is_err());
 ```
 
-`a.and(b)` fails with the first validator that rejects the value. `a.or(b)` passes when either does and reports both errors otherwise.
+### Attaching a validator to a control or form
 
-### Attaching a validator to a control
+`ValidatableView::new(control, validator)` wraps any `Validatable` view and observes its binding reactively. When the current value fails validation, `ValidatableView` sets `AccessibilityState::invalid(Some(reason))` on the control so screen readers announce the error, and displays the failure message visually below the control (hiding that duplicate text from the accessibility tree). While the value is valid, the invalid state clears and the visual error row is omitted entirely.
 
-`ValidatableView::new(control, validator)` wraps a control and filters writes to its binding through the validator: an edit the validator rejects is never written. Under the control it shows the validator's error for the binding's current value. Because rejected edits never reach the binding, that message appears only for a value that was already invalid, such as the empty starting value of a `Required` field or a value set elsewhere through the original binding. The control has to implement `Validatable`, which exposes its binding; `TextField`, `Stepper` and `Slider` do:
+Six view types implement `Validatable`:
+- `TextField` (`StyledStr`; wrap plain-text validators with `Plain(...)`)
+- `SecureField` (`Secure`)
+- `Stepper` (`i64`)
+- `Slider` (`f64`)
+- `DatePicker` (`DateTime`)
+- `Form<T>` (`T`; validates an entire `#[form]` struct at once)
 
 ```rust
+use waterui::form::secure::Secure;
 use waterui::form::valid::{Plain, Required, ValidatableView};
 use waterui::prelude::*;
 
 fn name_field(name: &Binding<Str>) -> impl View {
-    ValidatableView::new(TextField::new("Name", name), Plain(Required))
+    ValidatableView::new(field("Name", name), Plain(Required))
+}
+
+fn password_field(password: &Binding<Secure>) -> impl View {
+    ValidatableView::new(secure("Password", password), Required)
 }
 
 fn age_stepper(age: &Binding<i32>) -> impl View {
-    ValidatableView::new(stepper("Age", age), 18i32..100)
+    ValidatableView::new(stepper("Age", age), 18i64..100)
 }
 ```
 
-A text field holds styled text, while validators are written against plain text. `Plain(validator)` lifts any plain-text validator onto a text field, so `Required` works without a second styled implementation.
-
-The `waterui-form` crate has two optional features that the `waterui` facade does not forward: `regex-validation`, which implements `Validator` for `regex::Regex`, and `password-hash`, which adds the bcrypt `Secure::hash`. To use one, add `waterui-form` as a direct dependency at the version your `waterui` uses, with that feature enabled. Cargo unifies features, so the types you reach through `waterui::form` gain it.
+`waterui-form` also has two optional features that the top-level `waterui` facade does not forward: `regex-validation` (implements `Validator` for `regex::Regex`) and `password-hash` (adds bcrypt `Secure::hash`). To enable either, add `waterui-form` directly at the matching version with that feature turned on; Cargo unifies features across the dependency graph.
 
 ## Submitting a form
 
-A form is a `Binding` of your struct, so a submit button reads it once, in the handler. Handlers run in response to an event, which makes `.snapshot()` correct there. Calling `.snapshot()` in a view body reads the value a single time and the view never updates, so inside a body pass the binding or a projected field instead:
+Because a form edits a `Binding<T>`, your submit button reads the current struct once inside its action handler with `.snapshot()`. Never call `.snapshot()` in the view body itself; pass projected bindings to `text!` or controls so they stay reactive:
 
 ```rust
 use waterui::prelude::*;
 
 #[form]
 pub struct Registration {
+    #[form(prompt = "Choose a handle")]
     pub username: String,
+    #[form(prompt = "name@domain.org")]
     pub email: String,
+    #[form(range = 13..=120)]
     pub age: i32,
     pub newsletter: bool,
 }
@@ -367,8 +400,8 @@ fn registration_form() -> impl View {
 }
 ```
 
-`text!` interpolates the projected binding, so the line under the form updates as the user types. `.state(&form_data)` makes the binding available to the handler through the `State` extractor; [Controls](03-controls.md) covers buttons and their handlers in full.
+`text!` subscribes to `fields.username` and updates as you type, while `.state(&form_data)` passes the binding to the submit handler. See [Buttons and controls](03-controls.md) for handler extraction and single-flight `.action_async()`.
 
 ## Where to go next
 
-Forms collect structured data; [Lists](05-lists.md) shows it back to the user as lazy rows and sections. If a field needs to react to focus or the keyboard, read [Keyboard and focus](../06-advanced/09-keyboard-focus.md).
+Next, [Lists and collections](05-lists.md) covers lazy rows, sections, selection, and tables for growing data sets. For focus management and keyboard handling across form fields, see [Keyboard and focus](../06-advanced/09-keyboard-focus.md).

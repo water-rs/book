@@ -1,21 +1,21 @@
 # Resolvers and hooks
 
 > **In this chapter, you will:**
-> - Understand how a design token like `theme_color::Accent` becomes a reactive signal
-> - Implement `Resolvable` for your own color and font tokens and install their signals
+> - Follow how a design token like `theme::color::Accent` resolves to a reactive signal
+> - Implement `Resolvable` for custom color and font tokens, and install signals or scheme derivations
 > - Erase and transform resolvables with `AnyResolvable<T>` and `Map`
-> - Intercept a component before it renders with `Hook<C>`
+> - Intercept native and hookable views on a subtree with `Hook`, `HookList`, `ViewExt::hooks`, and `HookableParent`
 > - Know when a signal still needs `Dynamic`, and when it does not
 
-When you write `.foreground(theme_color::Accent)`, nothing in that expression holds a color. `Accent` is a *token*: a zero-sized value that knows how to find its color in the `Environment` and hand back a **signal**. When the system switches to dark mode the signal fires and the affected views update. Nothing is rebuilt and nothing is diffed.
+When you write `.foreground(theme::color::Accent)`, nothing in that expression holds RGB numbers. `Accent` is a zero-sized token that looks up its color in the `Environment` and returns a reactive signal. When the system switches to dark mode, that signal emits and the affected views repaint in place. Nothing is rebuilt and nothing is diffed.
 
 ![WaterUI custom color token preview with accent success highlight and foreground swatches](../assets/visuals/06-advanced/theme-color-resolver-sample.png)
 
 *A Hydrolysis preview of custom color tokens resolved through the environment. [Example source](https://github.com/water-rs/book/tree/main/examples/book-visuals).*
 
-`Resolvable`, `AnyResolvable` and the `resolve` module are re-exported by the `waterui` facade, so this chapter needs no dependency beyond `waterui`.
+`Resolvable`, `AnyResolvable`, `resolve`, and `view::hook` are all re-exported through the `waterui` facade, so every example in this chapter uses `waterui` alone.
 
-## The Resolvable trait
+## The `Resolvable` trait
 
 ```rust,ignore
 pub trait Resolvable: Debug + Clone {
@@ -25,11 +25,7 @@ pub trait Resolvable: Debug + Clone {
 }
 ```
 
-The return type is the whole design. `resolve` does not produce a value, it produces a signal, so three things follow:
-
-1. A backend can inject a `Computed<WorkingColor>` that tracks the system appearance.
-2. Every view that read the token subscribes to that signal and updates on its own.
-3. There is no rebuild step, so a theme change costs one signal emission per affected leaf.
+Returning a signal instead of a plain value is what makes tokens reactive. A backend injects a `Computed<WorkingColor>` that tracks system appearance, every view resolving the token subscribes to that signal, and a theme change fires directly into the affected leaves without rebuilding the tree.
 
 ```text
 Backend                   Environment                 View
@@ -49,13 +45,13 @@ Backend                   Environment                 View
 
 ## What a color resolves to
 
-A color token resolves to `WorkingColor`, the single color type every backend and the graphics engine share: linear Display P3 components plus alpha, in `waterui::color`. It has `WorkingColor::BLACK`, `WHITE` and `TRANSPARENT`, `new([r, g, b, a])` and `with_alpha`. You rarely build one by hand; every color space type converts into it (`Srgb`, `P3`, `Oklch` all implement `From<...> for WorkingColor`), and `waterui::color::working` holds the conversion helpers (`to_oklch`, `from_oklch`, `to_srgb`, `lerp`, `with_headroom`).
+Every color token resolves to `WorkingColor` (in `waterui::color`), the shared working-space representation used across all backends and the graphics engine: linear Display P3 components plus alpha. It provides `WorkingColor::BLACK`, `WHITE`, and `TRANSPARENT`, `WorkingColor::new([r, g, b, a])`, and `with_alpha`. You rarely assemble channels by hand because `Srgb`, `P3`, and `Oklch` convert into `WorkingColor`, and `waterui::color::working` provides perceptual helpers (`to_oklch`, `from_oklch`, `to_srgb`, `lerp`, `with_headroom`).
 
-`Color`, the type modifiers accept, is a newtype over `AnyResolvable<WorkingColor>`. Anything that implements `Resolvable<Resolved = WorkingColor>` converts into it, which is why a bare token, an `Srgb` and a `Map` can all be passed to `.foreground(...)`.
+`Color`, the type accepted by view modifiers, wraps `AnyResolvable<WorkingColor>`. Any type implementing `Resolvable<Resolved = WorkingColor>` converts into `Color` via `Color::new(...)`, and the built-in tokens also implement `Signal` (and have constructors like `Color::accent()` and `Color::background()`), so a token, a `Color`, an `Srgb`, or a reactive `Computed<Color>` all work directly in `.foreground(...)`.
 
 ## The built-in color tokens
 
-`waterui::theme::color` defines the tokens, each a unit struct created by one `define_color_token!` macro and implementing `Resolvable<Resolved = WorkingColor>`:
+`waterui::theme::color` defines the built-in semantic tokens. Because `theme` is in the prelude, you can write `theme::color::Accent` (or `Color::accent()`) anywhere you have `use waterui::prelude::*;`. Each token is a zero-sized unit struct implementing `Resolvable<Resolved = WorkingColor>`, `ColorSlot`, `Signal`, and `View`:
 
 - Surfaces: `Background`, `Surface`, `SurfaceVariant`, `Border`
 - Text: `Foreground`, `MutedForeground`, `TertiaryForeground`, `DisabledForeground`
@@ -63,23 +59,23 @@ A color token resolves to `WorkingColor`, the single color type every backend an
 - Selection: `SelectionContainer`, `SelectionForeground`, `UnemphasizedSelection`
 - Error and overlay: `Error`, `ErrorForeground`, `Scrim`
 
-The prelude imports the module as `theme_color`.
+`Theme` is a `Plugin`. Each setter on `ColorSettings` takes `impl IntoSignal<WorkingColor>`, accepting both static colors and reactive signals, and installs each slot through `theme::install_color_signal::<Token>`.
 
-`Theme` is a `Plugin`. Its `ColorSettings` builder takes `impl IntoSignal<WorkingColor>` per slot, so a constant color and a reactive `Binding` both work, and installing it stores one signal per slot through `theme::install_color_signal::<Token>`. For a built-in token that function also mirrors the signal into the matching key in `waterui::graphics::color` (`Accent` into `AccentColor`, and so on), so GPU-drawn primitives track the same value.
+When a slot should change automatically whenever a subtree overrides `ColorScheme`, install it with `theme::install_color_derivation::<Token>` and a `ColorDerivation` (`ColorDerivation::new(|scheme| ...)` or `ColorDerivation::per_scheme(light_signal, dark_signal)`). Unlike `install_color_signal`, which pins the slot's signal regardless of downstream scheme overrides, a derivation is re-evaluated whenever `Theme::new().color_scheme(...)` runs on a descendant subtree. `theme::system_color_scheme(env)` (and the `SystemColorScheme` extractor) always tracks the host OS appearance even inside a subtree whose `current_color_scheme(env)` was overridden.
 
-Resolution is a contract: a token whose slot was never installed is a contract violation. A debug build panics with
+Resolving an uninstalled token is a contract violation: a debug build panics with
 
 ```text
-WaterUI color token `waterui::theme::color::Accent` is not installed in the environment, so it resolves opaque black
+WaterUI color token `waterui_color::token::Accent` is not installed in the environment, so it resolves opaque black
 ```
 
-and a release build logs the same message through `tracing` and resolves opaque black. The same applies to `theme::current_color_scheme(env)`, which falls back to the light scheme. When you need to ask without committing, use the companions that return an `Option`: `theme::installed_color_signal::<Token>(env)` and `theme::installed_color_scheme(env)`.
+and a release build logs the same message through `tracing` and resolves opaque black. `theme::current_color_scheme(env)` follows the same contract and falls back to `ColorScheme::Light`. To check whether a slot is present without triggering a contract violation, call `theme::installed_color_signal::<Token>(env)` or `theme::installed_color_scheme(env)`, which return `Option`.
 
-Practical consequence: a bare `Environment::new()` cannot render themed views. Install a backend or a `Theme` first.
+Because a bare `Environment::new()` holds no theme slots, install a backend or a `Theme` before rendering themed views.
 
 ## Implementing your own token
 
-A token is a unit struct plus a lookup. `install_color_signal` and `installed_color_signal` are generic over the slot type, so your token uses exactly the mechanism the built-in ones use. Here is a token, the plugin that installs its signal, and a view that uses it:
+A custom color token is a unit struct paired with `installed_color_signal` and `install_color_signal`, which are generic over any `'static` slot type:
 
 ```rust
 use waterui::color::{Srgb, WorkingColor};
@@ -89,6 +85,12 @@ use waterui::{Plugin, Resolvable, contract_violation};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BrandColor;
+
+impl BrandColor {
+    pub fn color() -> Color {
+        Color::new(Self)
+    }
+}
 
 impl Resolvable for BrandColor {
     type Resolved = WorkingColor;
@@ -111,13 +113,15 @@ impl Plugin for BrandPlugin {
 }
 
 fn brand_title() -> impl View {
-    text("Water").foreground(BrandColor).install(BrandPlugin)
+    text("Water")
+        .foreground(BrandColor::color())
+        .install(BrandPlugin)
 }
 ```
 
-The fallback arm follows the framework's own rule for tokens: panic in a debug build, log in a release build. `Srgb::resolve()` with no arguments is the inherent conversion to `WorkingColor`; the `Resolvable` method of the same name takes an environment.
+The fallback matches the built-in contract: panic in debug builds, log and return black in release builds. `Srgb::resolve()` (with no arguments) is the inherent conversion into `WorkingColor`, distinct from `Resolvable::resolve(&self, env)`. Modifiers like `.foreground(...)` take `impl IntoSignal<Color>`, so wrapping the custom token with `Color::new(BrandColor)` (or `BrandColor::color()`) passes it straight into view code.
 
-A constant signal is the simplest case. Feed it a `Computed` derived from the installed color scheme instead and the brand color follows dark mode with no further work:
+To make `BrandColor` follow dark mode automatically, derive its signal from `current_color_scheme(env)` inside `BrandPlugin::install`:
 
 ```rust
 use waterui::color::{Srgb, WorkingColor};
@@ -134,15 +138,13 @@ fn brand_for_scheme(env: &Environment) -> Computed<WorkingColor> {
 }
 ```
 
-In `BrandPlugin::install`, pass `brand_for_scheme(env)` to `install_color_signal` in place of the constant.
+Pass `brand_for_scheme(env)` to `install_color_signal::<BrandColor>` in `BrandPlugin::install` instead of the constant signal.
 
-`.foreground(...)`, `.tint(...)` and `.border(...)` take `impl Into<Color>`, so the token drops straight into view code: `text("Water").foreground(BrandColor)`.
+## Fonts: slots and `ResolvedFont`
 
-## Fonts: slots and ResolvedFont
+Font tokens follow the same pattern, resolving to `ResolvedFont` (size, weight, optional family and design, line height, and letter spacing). The theme's type scale has six slots in `waterui::text::font`: `Body`, `Title`, `Headline`, `Subheadline`, `Caption`, and `Footnote`. Each implements `FontSlot` (carrying a `FontSlot::DEFAULT` constant) and `Resolvable<Resolved = ResolvedFont>`.
 
-Fonts follow the same shape with a different output. A font token resolves to `ResolvedFont`: size, weight, optional family and design, line height and letter spacing. The theme's type scale has six slots, `Body`, `Title`, `Headline`, `Subheadline`, `Caption` and `Footnote` in `waterui::text::font`. Each implements `FontSlot`, whose associated constant `FontSlot::DEFAULT` is the framework-wide default for that slot, and each implements `Resolvable<Resolved = ResolvedFont>`.
-
-Override slots with `FontSettings` through `Theme`. `FontSettings::default_scale()` returns every slot at its `DEFAULT`; `FontSettings::new()` starts empty and installs only what you set:
+Override slots through `FontSettings` on `Theme`. `FontSettings::default_scale()` populates all six slots with their defaults, while `FontSettings::new()` installs only the slots you set:
 
 ```rust
 use waterui::prelude::*;
@@ -157,7 +159,7 @@ fn app_theme() -> Theme {
 }
 ```
 
-A font slot is stored as `Store<Token, Computed<ResolvedFont>>`, which `theme::install_font_signal::<Token>` writes and `env.query::<Token, Computed<ResolvedFont>>()` reads. That is the keyed-slot mechanism the [Plugins](07-plugins.md) chapter describes, so your own font token is a `Resolvable` that queries it, wrapped in `Font::new`:
+Font slots live in keyed environment storage (`Store<Token, Computed<ResolvedFont>>`), written by `theme::install_font_signal::<Token>` and read by `env.query::<Token, Computed<ResolvedFont>>()`. Defining a custom font token follows the same structure as a color token, wrapped in `Font::new(...)`:
 
 ```rust
 use waterui::prelude::*;
@@ -185,31 +187,29 @@ fn snippet() -> impl View {
 }
 ```
 
-A plugin installs its value with `install_font_signal::<CodeFont>(env, signal)`, exactly as `FontSettings` does for the built-in slots.
+Install the signal from a plugin with `theme::install_font_signal::<CodeFont>(env, signal)`. Unlike custom tokens, the six built-in font slots `expect` their slot to be present and panic in every build if no type scale was installed. Backends install the full scale automatically, and tests can install `FontSettings::default_scale()`.
 
-Note that the six built-in slot tokens are stricter than your own: they `expect` their slot, so resolving `Body` in an environment with no installed type scale panics in every build. Backends install the full scale, and `FontSettings::default_scale()` is how a test environment gets one.
+## `AnyResolvable<T>`
 
-## AnyResolvable\<T\>
-
-Many types resolve to the same output. A color can come from an sRGB literal, a theme token or a derived expression; `AnyResolvable<T>` erases the difference:
+Different sources can resolve to the same output type: an sRGB literal, a theme token, or a mapped token all produce `WorkingColor`. `AnyResolvable<T>` erases the concrete source type:
 
 ```rust
+use waterui::AnyResolvable;
 use waterui::color::{Srgb, WorkingColor};
 use waterui::prelude::*;
-use waterui::AnyResolvable;
 
 fn sources() -> (AnyResolvable<WorkingColor>, AnyResolvable<WorkingColor>) {
     let from_srgb = AnyResolvable::new(Srgb::new_u8(255, 0, 0));
-    let from_token = AnyResolvable::new(theme_color::Accent);
+    let from_token = AnyResolvable::new(theme::color::Accent);
     (from_srgb, from_token)
 }
 ```
 
-`AnyResolvable<T>` implements `Resolvable<Resolved = T>` itself, so it composes anywhere a resolvable is expected, and its inherent `resolve` returns a concrete `Computed<T>` rather than `impl Signal`: the type you can store, clone and pass on. `Color` and `Font` are built exactly this way.
+`AnyResolvable<T>` implements `Resolvable<Resolved = T>`, and its inherent `resolve(&self, env)` method returns a concrete `Computed<T>` that you can store, clone, and pass around. Both `Color` and `Font` are built on top of `AnyResolvable`.
 
-## The Map combinator
+## The `Map` combinator
 
-`Map<R, F>` derives a variation of a token without losing reactivity. It lives in `waterui::resolve`:
+`waterui::resolve::Map<R, F>` derives a new resolvable value from an existing one while keeping reactivity intact:
 
 ```rust
 use waterui::color::WorkingColor;
@@ -217,66 +217,87 @@ use waterui::prelude::*;
 use waterui::resolve::Map;
 
 fn translucent_accent() -> Color {
-    Color::new(Map::new(theme_color::Accent, |color: WorkingColor| {
+    Color::new(Map::new(theme::color::Accent, |color: WorkingColor| {
         color.with_alpha(0.5)
     }))
 }
 ```
 
-The closure runs on each emission, so when `Accent` changes the derived value changes with it. `Map` implements `Resolvable` (its `resolve` is `self.resolvable.resolve(env).map(func)`), which is how `Color::lighten`, `Color::darken` and `Color::saturate` are built. Reach for `Map` when you want a derived token; reach for those methods, or `Color::with_opacity`, when you just want a lighter or fainter color.
+The closure runs on every emission of the underlying signal, so when `Accent` changes, the derived color updates with it. Built-in color methods such as `Color::lighten`, `Color::darken`, `Color::saturate`, and `Color::with_opacity` are implemented this way. Use those helpers for routine color adjustments, and reach for `Map` when you need a custom derivation over `WorkingColor` (paired with `waterui::color::working` helpers when working in Oklch).
 
-The closure receives `WorkingColor`, the concrete working-space value, not a `Color`. Convert with the helpers in `waterui::color::working` when you want to adjust it in a perceptual space.
+## Hooks: intercepting views on a subtree
 
-## Hooks: intercepting a component
+Resolvers supply reactive values through `Environment`. Hooks intercept native view payloads during dispatch, scoped to a view subtree through `ViewExt::hooks(...)`.
 
-Resolvers handle values. Hooks handle views.
-
-A view that implements `ConfigurableView` splits into a configuration and a renderer:
+The traits live in `waterui::view::hook`:
 
 ```rust,ignore
-pub trait ConfigurableView: View {
-    type Config: ViewConfiguration;
-    fn config(self) -> Self::Config;
+pub trait Hook: Clone + 'static {
+    type Target: NativeView + 'static;
+
+    fn apply(&self, target: Self::Target, env: &Environment) -> Result<impl View, Self::Target>;
 }
 
-pub trait ViewConfiguration: 'static {
-    type View: View;
-    fn render(self) -> Self::View;
+pub trait HookableView: NativeView + Sized + 'static {
+    fn compose(self, env: &Environment) -> impl View;
 }
 ```
 
-When such a view's body runs, it looks for a `Hook<Config>` in the environment. If one is present, the hook receives the environment and the configuration and returns a view; otherwise the configuration goes to the backend as usual. The environment a hook receives has **that hook removed**, which is what lets your closure end with `config.render()` without recursing forever.
+A `Hook` names one `NativeView` payload as its `Target`. When `ViewExt::hooks(hook_or_tuple)` wraps a subtree, the backend decorates itself with that `HookList` (either a single `Hook` or a tuple of up to eight hooks) via `Backend::scoped`. Every payload dispatched inside that subtree is offered to the hooks in scope (innermost scope first, and tuple elements left to right).
 
-### Installing one
+On statically dispatched trees, matching a payload against each hook's `Target` compares `TypeId`s and constant-folds away at monomorphization time, so untouched view types pay zero overhead. When a hook matches and returns `Ok(view)`, that replacement view is dispatched to the outer backend (outside that hook's scope), so returning a view containing the same payload type never causes infinite recursion. When a hook returns `Err(target)`, the payload continues unchanged to the next hook or to the backend's default realization.
 
-`Environment::insert_hook` takes a closure `Fn(&Environment, Config) -> impl View`:
+Putting two hooks for the same `Target` inside one tuple is a contract violation because order would be ambiguous; if you need layered interception, nest two `.hooks(...)` scopes or combine the logic in one hook.
+
+### Writing and scoping a hook
+
+`CodeConfig` (the payload behind fenced code blocks in Markdown and `code(...)` views) implements `HookableView`: if a hook claims it, the hook's view renders; if every hook declines, `CodeConfig::compose` draws the default syntax-highlighted code block. Here is a hook that turns `callout` fences into framed notices and leaves every other language untouched:
 
 ```rust
-use waterui::component::button::ButtonConfig;
 use waterui::prelude::*;
-use waterui::view::ViewConfiguration;
-use waterui::Plugin;
+use waterui::text::code::CodeConfig;
+use waterui::view::hook::Hook;
 
-pub struct BorderedButtonsPlugin;
+#[derive(Clone, Copy)]
+struct CalloutFenceHook;
 
-impl Plugin for BorderedButtonsPlugin {
-    fn install(self, env: &mut Environment) {
-        env.insert_hook(|_env, config: ButtonConfig| {
-            config.render().style(ButtonStyle::Bordered)
-        });
+impl Hook for CalloutFenceHook {
+    type Target = CodeConfig;
+
+    fn apply(&self, config: CodeConfig, _env: &Environment) -> Result<impl View, CodeConfig> {
+        if config.info().map(AsRef::<str>::as_ref) == Some("callout") {
+            let body = config.content().clone();
+            Ok(vstack((
+                text("Note").headline(),
+                text!("{body}"),
+            ))
+            .padding()
+            .background(theme::color::Surface))
+        } else {
+            Err(config)
+        }
     }
+}
+
+fn article(content: impl View) -> impl View {
+    content.hooks(CalloutFenceHook)
 }
 ```
 
-Install it with `env.install(BorderedButtonsPlugin)` for the app or `.install(BorderedButtonsPlugin)` on a subtree, and every button underneath is drawn bordered without a single call site changing, including buttons that asked for another style.
+This is the exact pattern `waterui-mermaid`'s `MermaidFences` uses to render `mermaid` and `mmd` fences as vector diagrams while declining every other code fence.
 
-`ButtonConfig` keeps its fields private and is `#[non_exhaustive]`, so a hook reads it through getters (`label()`, `action()`, `style()`, `size()`) or takes it apart with `into_parts()`. `render()` turns it back into a `Button`, on which you call the usual builder methods. The `Label` stays typed, so a hook can restyle or wrap the label but cannot strip the semantic text that assistive technology reads.
+### Styled parents and `HookableParent`
 
-Hooks are the right tool for consistent styling, experiment flags and instrumentation. They are the wrong tool for anything a modifier, a theme token or an ambient setting already expresses. If you only want a default, `.install(ButtonStyle::Bordered)` does it with no hook: a `ButtonStyle` installed as a plugin applies to the buttons that left their style `Automatic` and leaves explicit choices alone.
+Many controls are slotted parents: a `ButtonConfig<S>` or `ToggleConfig<S>` carries child views (its label) in the backend's typed child slot `S`, avoiding `AnyView` boxing. To let subtree style modifiers such as `.button_style(...)` and `.toggle_style(...)` intercept those controls without erasing their child slots in the common case, `waterui_core::backend` defines `HookableParent<S>`:
 
-## When a signal still needs Dynamic
+- When no active hook in scope targets the parent's `StyleTarget` (for example `ButtonStyleTarget`), or when the control already has an explicit `.style(...)` (`is_style_hookable() == false`), `offer_hookable_parent` short-circuits immediately and the control stays on the zero-cost typed path.
+- Only when an active hook actually targets `StyleTarget` does `into_style_pending` wrap child slots into `HookSlot` values and offer `StyleTarget` to the hook. If every hook declines, `restore_pending` restores the original typed payload unchanged.
 
-This section applies the same rule the framework's authoring guidance gives for `watch`: it is not the reactive primitive, it is the escape hatch. Most of the time a resolved signal never touches `Dynamic`. A `Computed<T>` feeds directly into a signal-taking input, and `text!` maps over any signal in scope:
+In application code, you rarely implement `HookableParent` directly; you benefit from it every time you scope a style with `.button_style(ButtonStyle::Bordered)` or `.toggle_style(ToggleStyle::Checkbox)`. Reach for a custom `Hook` when you are replacing a native payload's realization (such as custom Markdown fences or a pluggable browser engine), and use theme tokens or ambient modifiers like `.button_style(...)` whenever they already express what you need.
+
+## When a signal still needs `Dynamic`
+
+Like `watch`, `Dynamic` is an escape hatch rather than the default reactive tool. Most resolved signals never touch `Dynamic`: a `Computed<T>` passes straight into signal-taking modifiers, and `text!` subscribes directly to any signal in scope:
 
 ```rust
 use waterui::env::use_env;
@@ -302,21 +323,20 @@ impl Resolvable for AppTitle {
 
 fn title_bar() -> impl View {
     use_env(|env: Environment| {
-        let title = AppTitle.resolve(&env).computed(); // Computed<Str>
+        let title = AppTitle.resolve(&env).computed();
         text!("{title}").font(Headline)
     })
 }
 ```
 
-Store the value with `env.store::<AppTitle, _>(Computed::constant(Str::from("WaterUI")))`, which takes the environment by value and returns the extended one. When the stored signal emits, the update is precise: the text node re-renders and nothing else does. A reactive color works the same way: hand the token or the signal to the modifier and the modifier subscribes.
+Store the signal with `env.store::<AppTitle, _>(Computed::constant(Str::from("WaterUI")))`. When it emits, only the text node updates.
 
-Three things replace nearly every use of `watch` or `Dynamic`:
+Before reaching for `watch` or `Dynamic`, check whether a narrower tool fits:
+- Reactive text belongs in `text!("{signal}")`, not `watch` plus `format!`.
+- Reactive scalar or style values pass directly to modifiers or components accepting `impl IntoSignal<T>`.
+- Changing sets of views belong in `ForEach`, `Lazy::for_each`, or `List`, which diff by identity rather than tearing down the whole container.
 
-- a reactive **text** is `text!("{signal}")`, not `watch` plus `format!`;
-- a reactive **value** is the signal itself, passed to a modifier or component that takes `impl IntoComputed<T>` or similar;
-- a changing **set of views** is a collection (`ForEach`, `Lazy::for_each`, `List`), which diffs by id instead of replacing everything.
-
-Check those three first, every time. `Dynamic` is for the remaining case, where the *shape* of the subtree depends on the value and no signal-aware API or collection applies. `Dynamic::new()` gives you a handler and a view to drive manually; `watch` (in the prelude) wraps a signal:
+Use `Dynamic` only when the *structure* of the subtree changes depending on a value and none of those three apply. `Dynamic::new()` returns a `(DynamicHandler, Dynamic)` pair for imperative swaps, while `watch` (in the prelude) drives a `Dynamic` from a signal:
 
 ```rust
 use waterui::prelude::*;
@@ -326,14 +346,14 @@ fn swappable() -> impl View {
     handler.set(text("Initial content"));
     vstack((
         view,
-        // Each `set` replaces the whole subtree.
+        // Each `set` replaces the entire subtree.
         button("Swap").action(move || handler.set(text("Updated content"))),
     ))
 }
 ```
 
-Every replacement tears down the subtree and discards the state the previous one owned. A `Computed<V>` is *not* itself a view even when `V: View`: if you really do have a signal of views, hand it to `watch(signal, |view| view)` deliberately.
+Every replacement tears down the previous subtree and drops any state it owned. Because a `Computed<V>` is not itself a `View` even when `V: View`, pass a signal of views to `watch(signal, |view| view)` explicitly when you genuinely need structural replacement.
 
 ---
 
-That is the bottom of the stack: tokens resolve to signals, hooks rewrite configurations, and everything above is built from those two ideas. Good next steps are building a token set for your own design system, or reading [Plugins](07-plugins.md) again now that you know what `install` can register. For the signal rules behind `Dynamic`, see [Reactive state](../02-core/02-reactive.md); for how tokens reach styling, see [Styling](../03-ui/11-styling.md).
+Next, revisit [Plugins](07-plugins.md) to package your own design-system tokens, review [Reactive state](../02-core/02-reactive.md) for the signal rules behind `Dynamic`, or read [Styling](../03-ui/11-styling.md) for how built-in tokens wire into components.

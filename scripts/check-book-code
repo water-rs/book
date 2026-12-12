@@ -15,7 +15,7 @@ reject_matches() {
   fi
 }
 
-reject_matches "stale WaterUI API references" "water create --playground|nami::|WebView::new|Id::new\\(|\\.frame\\(|\\.padding\\([^\\)]|Font::(body|headline|caption)|Color::(white|surface|muted_foreground|foreground)|ios_simulators|crate-type = \\[\\\"staticlib\\\"|Slider::new\\(&|02-hot-reload|02-preview-iteration|02-ffi"
+reject_matches "stale WaterUI API references" "water create --playground|nami::|WebView::new|Id::new\\(|\\.frame\\(|\\.padding\\([^\\)]|Font::(body|headline|caption)|Color::(white|surface|muted_foreground|foreground)|ios_simulators|crate-type = \\[\\\"staticlib\\\"|Slider::new\\(&|02-hot-reload|02-preview-iteration|02-ffi|IntoComputed|StateList|SheetDismiss|SceneView|SceneContent|GpuContentView|theme_color::|system_icon|sccache|waterui/media|SimpleDate"
 # Facade-covered crates are imported through `waterui::…`. `waterui-map` has no
 # facade re-export, so its own path is the real one; the library-authoring
 # chapter teaches the crate topology and names inner crates on purpose.

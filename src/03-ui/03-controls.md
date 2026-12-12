@@ -1,25 +1,25 @@
 # Buttons and controls
 
 > **In this chapter, you will:**
-> - Give every control a semantic `Label`, and hide it visually when the design calls for it
-> - Wire button actions to reactive state with `.action()`, `.action_async()` and the `State<T>` extractor
-> - Use `Toggle`, `Slider`, `Stepper`, and `TextField` for primary user input
-> - Show determinate and indeterminate work with `progress` and `loading`
-> - Disable a single control or an entire subtree from a signal
+> - Give every control a semantic `Label`, customize its icon, and hide it visually without losing accessibility
+> - Wire button actions to reactive state, single-flight async work with `.pending()`, and keyboard shortcuts
+> - Scale controls individually with `.size()` or across a subtree with `.control_size()`, and attach `.tooltip()` hints
+> - Use `Toggle` (including mixed-state checkboxes), `Slider`, `Stepper`, `TextField`, `progress`, and `loading`
+> - Disable single controls or entire subtrees reactively with `.disabled()`
 
-Every WaterUI control has the same shape: a constructor that demands a semantic label, builder methods for configuration, and either a reactive binding carrying values in and out or an action closure fired on activation.
+Every WaterUI control starts with a semantic label, configures itself through builder methods, and connects to state through a reactive binding or an action handler.
 
 ![WaterUI controls preview with buttons toggle slider stepper and progress](../assets/visuals/03-ui/controls-input-sample.png)
 
 *A Hydrolysis preview of WaterUI controls rendered from real bindings. [Example source](https://github.com/water-rs/book/tree/main/examples/book-visuals).*
 
-All of the free functions in this chapter (`button`, `toggle`, `slider`, `stepper`, `field`, `label`, `progress`, `loading`) and the types behind them (`Button`, `ButtonStyle`, `Toggle`, `ToggleStyle`, `Slider`, `Stepper`, `TextField`, `Label`, `LabelDisplayMode`, `ControlSize`, `Progress`) are in `waterui::prelude`.
+All of the free functions in this chapter (`button`, `toggle`, `slider`, `stepper`, `field`, `label`, `progress`, `loading`) and their types (`Button`, `ButtonStyle`, `Toggle`, `ToggleStyle`, `Slider`, `Stepper`, `TextField`, `Label`, `LabelDisplayMode`, `ControlSize`, `Progress`, `Shortcut`) live in `waterui::prelude`.
 
 ## Labels come first
 
-A control's label is not decoration. Screen readers, voice control, and command palettes all read it to announce and activate the control, so the label sits in the constructor signature rather than in a builder method you might forget.
+A control's label is semantic data, not decoration. Screen readers, voice control, command palettes, and `waterui-testing` queries all identify controls by their label, so every constructor puts it first.
 
-Anything that converts into semantic text is a label: `&'static str`, `String`, `Str`, `Text`, `StyledStr`, a `Binding` or `Computed` of those, and a `Label` itself. That is the `IntoLabel` trait, and the free functions accept it directly:
+Anything implementing `IntoLabel` works: `&'static str`, `String`, `Str`, `Text`, `StyledStr`, a `Binding` or `Computed` of those, or a `Label`:
 
 ```rust
 use waterui::prelude::*;
@@ -29,7 +29,7 @@ fn save_button() -> impl View {
 }
 ```
 
-A `text!` value is a `Text`, so a button title can follow a signal without any `watch`:
+Because `text!` returns a `Text`, a reactive button title needs no `watch`:
 
 ```rust
 use waterui::prelude::*;
@@ -42,85 +42,110 @@ fn tap_counter(taps: &Binding<i32>) -> impl View {
 }
 ```
 
-For a label that carries an icon, build it with the `label(...)` free function and decorate it:
+To attach an icon to a label, call `label(...)` and chain `.icon(...)`. `.icon(...)` accepts any `View + Clone` (an icon glyph from a crate such as `waterui-icons-lucide` or `waterui-icons-material-icon`, an `SfSymbol` on Apple platforms, or any small composed view). `.trailing()` moves the icon after the text (`.leading()` is the default), and `.spacing(...)` and `.font(...)` adjust the layout:
 
 ```rust
 use waterui::prelude::*;
-use waterui::icon::system_icon;
 
 fn add_button() -> impl View {
-    button(label("Add item").icon(system_icon::plus())).action(|| {})
+    let glyph = text("+").bold(true);
+    button(label("Add item").icon(glyph)).action(|| {})
 }
 ```
 
-`.icon(...)` takes any `View + Clone`, and `.system_icon(...)` takes a `SystemIcon` directly. `.trailing()` moves the icon after the text (`.leading()` is the default), and `.spacing(...)` and `.font(...)` adjust the arrangement.
-
-`Label::new(spoken_text, content)` is the general constructor. It takes the text that assistive technology announces plus a *builder* for the visual content: a closure returning a view, because a control may realize its label more than once (a list row rebuilds it each time it scrolls back into view). Reach for it only when the visual content and the spoken text genuinely differ.
+`Label::new(spoken_text, content)` is the general constructor for cases where the spoken label and visual content differ. It takes the semantic text assistive technology reads, paired with a builder closure returning the visual view (a closure because controls in virtualized containers may realize their label more than once):
 
 ```rust
 use waterui::prelude::*;
-use waterui::icon::system_icon;
 
 fn account_button() -> impl View {
     button(Label::new("Verified account", || {
-        hstack((text("Account"), system_icon::checkmark()))
+        hstack((
+            text("Account"),
+            Circle.fill(Color::green()).size(8.0, 8.0),
+        ))
     }))
     .action(|| {})
 }
 ```
 
-The two label kinds are not interchangeable. `.icon()`, `.system_icon()`, `.leading()`, `.trailing()`, `.spacing()`, and `.font()` describe how a *semantic* label arranges its text and icon, so they **panic** on a `Label::new` label. Style arbitrary content inside the closure you pass to `Label::new` instead.
-
-> **Platform note:** `system_icon` renders SF Symbols on Apple platforms and is
-> intentionally unsupported where the platform has no system icon catalog, such
-> as Android. For portable icons, pass an icon-pack view to `.icon(...)` from a
-> crate such as `waterui-icons-lucide` or `waterui-icons-material-icon`. See
-> [the icons chapter](12-icons.md).
+`.icon()`, `.leading()`, `.trailing()`, `.spacing()`, and `.font()` apply only to semantic labels constructed with `label(...)`; calling them on a `Label::new` label panics. Style custom content inside the closure passed to `Label::new` instead. See [the icons chapter](12-icons.md) for icon packs and platform symbols.
 
 ### Hiding a label without losing it
 
-`.hide_label()` collapses the visible label to zero size while the semantic text stays in the accessibility tree. Use it for icon-only toolbars and for controls whose meaning is obvious from an adjacent icon. It exists on `Button`, `Toggle`, `Slider`, `Stepper`, and `TextField`:
+`.hide_label()` collapses the visible label while keeping the semantic text in the accessibility tree and test queries. Use it when adjacent layout or an icon already communicates the control's meaning. It is available on `Button`, `Toggle`, `Slider`, `Stepper`, `TextField`, `Picker`, and other labeled controls:
 
 ```rust
 use waterui::prelude::*;
-use waterui::icon::system_icon;
 
 fn rating_row(rating: &Binding<f64>) -> impl View {
     hstack((
-        system_icon::star(),
+        text("Rating"),
         slider("Rating", rating).hide_label(),
     ))
 }
 ```
 
-`LabelDisplayMode` names the presentations: `Automatic`, `TitleAndIcon`, `TitleOnly`, `IconOnly`, and `Hidden`. `.hide_label()` is the shorthand for `Hidden`. Set a mode per control with `.label_style(...)`, or install one on a whole subtree as a plugin:
+`LabelDisplayMode` names all five presentations: `Automatic`, `TitleAndIcon`, `TitleOnly`, `IconOnly`, and `Hidden` (`.hide_label()` is shorthand for `Hidden`). Set a mode on one control with `.label_style(...)`, or scope it across a subtree with `.install(LabelDisplayMode::...)`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::icon::system_icon;
 
 fn toolbar() -> impl View {
     hstack((
-        button(label("Search").icon(system_icon::search())).action(|| {}),
-        button(label("Settings").icon(system_icon::settings())).action(|| {}),
+        button(label("Search").icon(text("?"))).action(|| {}),
+        button(label("Add").icon(text("+"))).action(|| {}),
     ))
     .install(LabelDisplayMode::IconOnly)
 }
 ```
 
-A control's own `.label_style(...)` wins over an installed mode. `IconOnly` applies to labels that have an icon; a label without one keeps showing its title.
+An explicit `.label_style(...)` on a control overrides an enclosing scope. `IconOnly` hides the title only when the label has an icon; a text-only label keeps rendering its title.
 
 ### Two constructors per control
 
-`Button::new`, `Slider::new`, and `Stepper::new` take a fully built `Label`; the free functions `button(...)`, `slider(...)`, and `stepper(...)` take any `IntoLabel` and do the conversion for you. `Toggle::new(label, &binding)` and `TextField::new(label, &binding)` already take `impl IntoLabel`, so `toggle(...)` and `field(...)` are the same call under a shorter name. Prefer the free functions unless you already hold a `Label`.
+`Button::new`, `Slider::new`, and `Stepper::new` take a finished `Label`, while `button(...)`, `slider(...)`, and `stepper(...)` take any `IntoLabel`. `Toggle::new` and `TextField::new` accept `impl IntoLabel` directly, so `toggle(...)` and `field(...)` are shorter spellings of the same call. Prefer the lowercase free functions unless you already hold a `Label`.
 
 ### Control size
 
-`ControlSize` (`ExtraSmall`, `Small`, `Medium`, `Large`, `ExtraLarge`) is a semantic choice, like the style: a backend that scales a control through sizes changes its height, padding and icon size together. `Button`, `Toggle`, and `Slider` take `.size(...)`. When you pick none, a button and a toggle draw at `Small` and a slider at `ExtraSmall`; a backend with fewer sizes maps these onto its own.
+`ControlSize` (`ExtraSmall`, `Small`, `Medium`, `Large`, `ExtraLarge`) scales a control's height, padding, corner radius, and icon size together as one semantic choice. Eight controls accept `.size(ControlSize)`: `Button`, `Toggle`, `Menu`, `Slider`, `Picker`, `Stepper`, `TextField`, and `DatePicker`.
+
+Call `ViewExt::control_size(ControlSize)` on a container to set an ambient size for its subtree. Descendant controls inherit that size unless they pass an explicit `.size(...)`; when neither is set, `Slider` defaults to `ExtraSmall` and the other seven default to `Small`:
+
+```rust
+use waterui::prelude::*;
+
+fn compact_toolbar(enabled: &Binding<bool>, count: &Binding<i32>) -> impl View {
+    hstack((
+        button("Apply").action(|| {}),
+        toggle("Auto", enabled),
+        stepper("Count", count),
+        button("Publish").size(ControlSize::Large).action(|| {}),
+    ))
+    .control_size(ControlSize::Small)
+}
+```
+
+## Tooltips
+
+Attach `.tooltip(...)` (any `impl IntoText`) to any view to show a hover, focus, or long-press hint without affecting layout. Passing an empty string suppresses the tooltip, so a reactive signal can hide or update it in place:
+
+```rust
+use waterui::prelude::*;
+
+fn refresh_button() -> impl View {
+    button(label("Refresh").icon(text("R")))
+        .label_style(LabelDisplayMode::IconOnly)
+        .action(|| {})
+        .tooltip("Reload data from server")
+}
+```
 
 ## Button
 
 ### Simple action
+
+A freshly constructed `button("...")` has no action and does not implement `View` until you attach `.action(...)` or `.action_async(...)`:
 
 ```rust
 use waterui::prelude::*;
@@ -134,7 +159,7 @@ fn dismiss() -> impl View {
 
 ### Reactive state via `.state()` and `State<T>`
 
-An action closure receives its arguments through extraction, not capture. Inject the binding into the button's environment with `.state(&value)`, then pull it back out inside the action with the `State<T>` extractor:
+Action closures receive state by environment extraction rather than moving clones into every closure. Attach a binding with `.state(&value)` and extract it as `State<T>`:
 
 ```rust
 use waterui::prelude::*;
@@ -148,9 +173,9 @@ fn increment(counter: &Binding<i32>) -> impl View {
 }
 ```
 
-`get_mut()` returns a guard that writes back on drop, so read-modify-write takes one statement instead of a `get`/`set` pair.
+`get_mut()` returns a write-back guard that notifies watchers on drop, so read-modify-write fits in one statement.
 
-Chain `.state()` once per value the action needs. Parameters of the same state type bind positionally: the first `.state()` call feeds the first parameter of that type, the second feeds the second.
+Chain `.state()` once per value needed. Parameters of the same type bind positionally: the first `.state()` feeds the first parameter of that type, the second feeds the second:
 
 ```rust
 use waterui::prelude::*;
@@ -166,11 +191,11 @@ fn discard_button(draft: &Binding<Str>, is_dirty: &Binding<bool>) -> impl View {
 }
 ```
 
-`.state()` is a `ViewExt` method, so it wraps the button in a generic view that no longer has the button's builder methods: call it after `.action()`, `.style()` and the rest. A handler sees the environment its view resolves in, so the injected value still reaches the action. The same machinery drives every callback in the framework (`.on_tap`, gestures, drops, menu commands), and for the `ViewExt` handlers such as `.on_tap` the `.state()` call may sit before or after the handler in the chain.
+`.state()` is a `ViewExt` method, so it wraps the button in a generic view that no longer exposes button-specific builders: call it after `.action()`, `.style()`, `.size()`, and `.keyboard_shortcut()`.
 
 ### Owned state types with `#[state]`
 
-`State<T>` is the wrapper for a type your app does not own, such as `Binding` or a third-party value. A `Clone` type your app does own gets `#[state]` once and is then written bare in handler parameters:
+`State<T>` wraps foreign types such as `Binding<T>`. Mark your own `Clone` types with `#[state]` so handlers take them bare without `State<...>`:
 
 ```rust
 use waterui::prelude::*;
@@ -192,11 +217,11 @@ fn save_button(editor: &Editor) -> impl View {
 }
 ```
 
-Beyond two or three pieces of state, group them in one `#[state]` struct, inject it once, and write handlers as plain named functions.
+Once a handler needs more than two or three bindings, group them into a `#[state]` struct, inject it once, and pass named handler functions.
 
 ### Environment extraction
 
-A type marked as an environment extractor is read straight from the environment, with no `State` wrapper. The `NavigationController` that a navigation stack provides to its content is the common case:
+Types registered as environment extractors are read directly from the environment with no `.state()` call, such as `NavigationController` inside a navigation stack:
 
 ```rust
 use waterui::prelude::*;
@@ -207,11 +232,11 @@ fn back_button() -> impl View {
 }
 ```
 
-Your own `Clone` type becomes such an extractor with `waterui::impl_extractor!(MyType)`, and `Use<T>` reads any other `Clone` value installed in the environment. Environment extractors and `State<T>` parameters mix freely in one closure. See [the environment chapter](../02-core/03-environment.md) for how values get installed.
+Register your own `Clone` extractor with `waterui::impl_extractor!(MyType)`, or read any installed `Clone` value with `Use<T>`. Environment extractors and `State<T>` parameters mix freely in the same handler. See [the environment chapter](../02-core/03-environment.md).
 
-### Async actions
+### Single-flight async actions
 
-`action_async` spawns the returned future on the local executor, so the handler can await network or file I/O:
+`.action_async(...)` spawns the returned future on the local executor and enforces single-flight execution. While the future is running, extra clicks are ignored, the button's interaction state reports disabled, and assistive technology reports busy. Attach `.pending(&Binding<bool>)` (before or after `.action_async`) to mirror the in-flight state into your own binding until the future completes or drops:
 
 ```rust
 use waterui::prelude::*;
@@ -220,33 +245,48 @@ async fn fetch_from_server() -> Str {
     Str::from("payload")
 }
 
-fn fetch_button(result: &Binding<Str>) -> impl View {
+fn fetch_button(result: &Binding<Str>, saving: &Binding<bool>) -> impl View {
     button("Fetch data")
         .action_async(|State(result): State<Binding<Str>>| async move {
             result.set(fetch_from_server().await);
         })
+        .pending(saving)
         .state(result)
 }
 ```
 
+### Keyboard shortcuts
+
+`.keyboard_shortcut(Shortcut)` binds a key chord directly to a mounted button. The shortcut fires whenever the button is mounted and enabled, respects modal occlusion (such as open dialogs or sheets), and carries over automatically if the `Button` is converted into a menu `Command`:
+
+```rust
+use waterui::prelude::*;
+
+fn save_shortcut_button() -> impl View {
+    button("Save")
+        .keyboard_shortcut(Shortcut::new('s').command())
+        .action(|| waterui::log::debug!("saved"))
+}
+```
+
+`.command()` resolves to Command on Apple platforms and Control elsewhere. See [the menus chapter](09-menus.md) for `ShortcutNamedKey`, modifiers, and menu bar chords.
+
 ### Button styles
 
-`ButtonStyle` sets visual emphasis, and the backend decides how each style is drawn.
+`ButtonStyle` expresses visual emphasis; each backend renders the matching native or themed presentation:
 
-| Style               | Use for                                                        |
-|---------------------|----------------------------------------------------------------|
-| `Automatic`         | Platform default (the default)                                 |
-| `Plain`             | Low-emphasis actions, toolbar buttons                          |
-| `Link`              | Text-based links and URL navigation                            |
-| `Borderless`        | No border, but hover and press feedback                        |
-| `Bordered`          | Secondary actions                                              |
-| `BorderedProminent` | The one primary action on a screen                             |
-| `Glass`             | A Liquid Glass capsule floating over content                   |
-| `GlassProminent`    | A Liquid Glass capsule filled with the accent color            |
+| Style | Use for |
+|---|---|
+| `Automatic` | Platform default |
+| `Plain` | Low-emphasis actions |
+| `Link` | Text links and URL navigation (shows pointing-hand cursor on pointer platforms) |
+| `Borderless` | Toolbar buttons with hover and press feedback but no border |
+| `Bordered` | Secondary actions |
+| `BorderedProminent` | Primary screen action |
+| `Glass` | Liquid Glass capsule floating over content |
+| `GlassProminent` | Accent-filled Liquid Glass capsule |
 
-Glass is an Apple primitive. A backend without it draws `Glass` as its bordered style and `GlassProminent` as its bordered-prominent style.
-
-Apply a style with `.style(...)` or one of the shorthands `.plain()`, `.link()`, `.borderless()`, `.bordered()`, and `.bordered_prominent()`:
+On backends without Liquid Glass, `Glass` falls back to bordered and `GlassProminent` to bordered-prominent. Apply styles with `.style(...)` or the shorthands `.plain()`, `.link()`, `.borderless()`, `.bordered()`, and `.bordered_prominent()`:
 
 ```rust
 use waterui::prelude::*;
@@ -261,7 +301,7 @@ fn cta_row() -> impl View {
 }
 ```
 
-`ButtonStyle` is also a plugin. Installing one on a subtree makes it the default for every button below that did not pick a style itself:
+`ButtonStyle` is also a plugin. Installing one on a container sets the default for every button below that does not specify its own style:
 
 ```rust
 use waterui::prelude::*;
@@ -275,13 +315,11 @@ fn toolbar_buttons() -> impl View {
 }
 ```
 
-`.accessibility_label(...)` replaces only the spoken text of a button while its visible label stays as it is.
-
-Menus reuse buttons: a `Button` converts into a menu command, so one definition can serve a toolbar and a menu. [The menus chapter](09-menus.md) covers `Menu`, `Command`, shortcuts and context menus.
+To override only the spoken label while keeping the visual text unchanged, chain `.a11y_label(...)` from `ViewExt`. For a custom visual treatment that keeps tap activation, disabled gating, and accessibility intact, implement `CustomButtonStyle` (or `PrimitiveButtonStyle` when you also want to control activation via `ButtonTrigger`) and pass it to `Button::style` or `ViewExt::button_style`. Theme tokens, shapes, and materials used to build custom surfaces are in [the styling chapter](11-styling.md).
 
 ## Toggle
 
-`Toggle` is a boolean control backed by a `Binding<bool>`. `Toggle::new` and `toggle` both take the label first, then the binding:
+`Toggle` edits a `Binding<bool>`. `toggle(label, &binding)` and `Toggle::new(label, &binding)` accept any `IntoLabel`:
 
 ```rust
 use waterui::prelude::*;
@@ -294,11 +332,23 @@ fn settings(wifi: &Binding<bool>, dark_mode: &Binding<bool>) -> impl View {
 }
 ```
 
-`ToggleStyle` chooses the presentation: `Automatic`, `Switch` (sliding pill), or `Checkbox`. `.switch()` and `.checkbox()` are shorthands for `.style(...)`. `Automatic` resolves to a checkbox on macOS and a switch elsewhere, so state the style when the design depends on it. A switch with a visible label fills the width it is offered, with the label leading and the switch trailing; a checkbox, or a toggle whose label is hidden, sizes to its content.
+`ToggleStyle` selects `Automatic`, `Switch` (sliding pill), or `Checkbox`, with `.switch()` and `.checkbox()` shorthands. `Automatic` checks for an ambient `ToggleStyle` installed in the environment first, then uses the platform default (`Switch` on iOS and Hydrolysis, `Checkbox` on macOS AppKit). Switch and checkbox report distinct accessibility roles (`SWITCH` vs `CHECKBOX`), which also affects UI tests. A switch with a visible label fills the width offered (label leading, switch trailing); a checkbox or a hidden-label toggle sizes to its content.
+
+For "Select all" or parent checkboxes where only some child items are selected, chain `.mixed(impl IntoSignal<bool>)` on a checkbox. While the signal is `true`, the checkbox draws an indeterminate dash and reports `CheckedState::Mixed` to assistive technology; activating it writes `true` to the bound value:
+
+```rust
+use waterui::prelude::*;
+
+fn select_all(all_selected: &Binding<bool>, some_selected: &Binding<bool>) -> impl View {
+    toggle("Select all", all_selected)
+        .checkbox()
+        .mixed(some_selected.clone())
+}
+```
 
 ## Slider
 
-`Slider` selects an `f64` from a continuous range. The default range is `0.0..=1.0`; `.range(...)` overrides it with a `RangeInclusive<f64>`:
+`Slider` selects a numeric value from a range and is generic over `SliderValue` (`f32`, `f64`, and integer types). The default range for floats is `0.0..=1.0`; `.range(...)` and `.step(...)` both accept plain values or reactive signals:
 
 ```rust
 use waterui::prelude::*;
@@ -308,7 +358,7 @@ fn volume_slider(volume: &Binding<f64>) -> impl View {
 }
 ```
 
-`.step(n)` moves the value in increments of `n` anchored at the start of the range, and `.value_indicator(...)` formats the readout shown above the thumb while it is dragged. `.step` panics on a step that is not positive and finite.
+`.step(n)` snaps increments anchored at the start of the range, and `.value_formatter(...)` formats the live readout shown above the thumb while dragging:
 
 ```rust
 use waterui::prelude::*;
@@ -317,12 +367,12 @@ fn rating_slider(rating: &Binding<f64>) -> impl View {
     slider("Rating", rating)
         .range(0.0..=10.0)
         .step(0.5)
-        .value_indicator(|value| Str::from(format!("{value:.1}")))
+        .value_formatter(|value| Str::from(format!("{value:.1}")))
         .size(ControlSize::Large)
 }
 ```
 
-`.min_value_label(...)` and `.max_value_label(...)` add captions at the ends of the track; each takes an `IntoLabel`:
+`.min_value_label(...)` and `.max_value_label(...)` add captions at either end of the track:
 
 ```rust
 use waterui::prelude::*;
@@ -334,11 +384,11 @@ fn brightness_slider(brightness: &Binding<f64>) -> impl View {
 }
 ```
 
-A slider stretches horizontally to fill the space it is offered.
+A slider stretches horizontally to fill its offered width.
 
 ## Stepper
 
-`Stepper` drives an `i32` with +/- buttons, suited to quantities, seat counts, and small numeric adjustments:
+`Stepper` adjusts any `StepperValue` (`i32`, `u32`, `i64`, `usize`, and other integer types) with increment and decrement buttons:
 
 ```rust
 use waterui::prelude::*;
@@ -348,7 +398,7 @@ fn item_stepper(count: &Binding<i32>) -> impl View {
 }
 ```
 
-A stepper shows its label and its +/- buttons but not the value until you add `.value_formatter(...)`, which renders the formatted current value next to the buttons. The formatter returns anything convertible to `StyledStr` (`String` and `Str` both are) and never affects the semantic label:
+By default a stepper shows its label and +/- buttons without printing the number inline. Add `.value_formatter(...)` (returning anything convertible to `StyledStr`, including `String` and `Str`) to render the current value next to the buttons without altering the semantic label:
 
 ```rust
 use waterui::prelude::*;
@@ -361,11 +411,11 @@ fn temperature_stepper(temperature: &Binding<i32>) -> impl View {
 }
 ```
 
-`.range(...)` accepts any `RangeBounds<i32>`, so `1..=10`, `1..11`, and `1..` all work. `.step(...)` takes a signal (`impl IntoComputed<i32>`), so the increment can itself change with state; a plain `5` works too.
+Both `.range(...)` (`impl IntoSignal<RangeInclusive<T>>`) and `.step(...)` (`impl IntoSignal<T>`) accept plain values or signals.
 
 ## TextField
 
-`TextField` is a text input backed by a `Binding<Str>`. `field(label, &binding)` is the short form of `TextField::new`. `.prompt(...)` sets the placeholder shown while the field is empty, which is not the label: the label names the field for assistive technology, the prompt only hints at what to type.
+`TextField` edits text through either `&Binding<Str>` or `&Binding<StyledStr>` (via the `TextFieldValue` trait). `field(label, &binding)` is shorthand for `TextField::new(label, &binding)`. `.prompt(...)` sets placeholder text shown when empty; keep the label distinct from the prompt because assistive technology announces the label:
 
 ```rust
 use waterui::prelude::*;
@@ -375,50 +425,64 @@ fn username_field(username: &Binding<Str>) -> impl View {
 }
 ```
 
-### Styled text
-
-For rich text editing, bind a `StyledStr` and construct the field with `TextField::styled(label, &binding)`. `TextField::new` maps a plain `Binding<Str>` internally and panics if a backend writes styled text back into it, so use `styled` whenever styling is possible:
+Because `TextField::new` and `field` accept both plain and styled bindings directly, rich text editing uses the same constructor:
 
 ```rust
 use waterui::prelude::*;
 use waterui::text::styled::StyledStr;
 
 fn rich_field(value: &Binding<StyledStr>) -> impl View {
-    TextField::styled("Notes", value)
+    field("Notes", value)
 }
 ```
 
-### Lines, submit, and keyboards
+### Lines, keyboards, capitalization, and submission
 
-`.line_limit(n)` caps the field at `n` lines; it takes a `NonZeroUsize`, so zero lines is rejected by the type. `.disable_line_limit()` removes the cap, and the default is a single line. A capped field refuses an edit that would push it past the limit rather than truncating what is already there, and a multi-line field reports the multi-line text-input role to assistive technology.
+`.line_limit(...)` accepts `impl IntoSignal<Option<NonZeroUsize>>`. Fields default to a single line; pass `NonZeroUsize::new(n)` to cap at `n` lines, `None::<NonZeroUsize>` for unlimited multi-line input, or a signal to toggle limits dynamically. A line-limited field rejects edits that would exceed the cap rather than truncating existing text.
 
-`.on_submit(handler)` runs a handler, with the same extraction as a button action, when the user presses Return or Enter. In a field without a line limit Return inserts a line break and never submits. A field with no `on_submit` leaves Return unconsumed, so it bubbles to ancestors like any other unused key.
+`.on_submit(handler)` runs when the user presses Return or Enter in a line-limited field (in an unlimited multi-line field, Return inserts a newline instead). Without `on_submit`, Return bubbles to ancestors.
 
-`.keyboard(KeyboardType)` picks the on-screen keyboard (`Text`, `Email`, `URL`, `Number`, `PhoneNumber`); platforms without a software keyboard ignore the hint. `.content_type(ContentType)` declares what the field means for autofill and password services, such as `Username`, `Password`, `NewPassword`, `EmailAddress`, or `OneTimeCode`. It is a semantic attribute and not a keyboard layout, so a one-time-code field typically pairs both:
+Input behavior enums live in `waterui::component::text_field` (outside the prelude):
+
+- `.keyboard(KeyboardType)` requests `Text`, `Email`, `URL`, `Number`, `Decimal`, or `PhoneNumber` on platforms with software keyboards.
+- `.content_type(ContentType)` declares autofill meaning (`Username`, `Password`, `NewPassword`, `EmailAddress`, `PhoneNumber`, `OneTimeCode`, `PersonName`, `PostalAddress`, `PostalCode`, `CreditCardNumber`) and automatically sets matching defaults for keyboard, capitalization, and autocorrection unless you override them.
+- `.autocapitalization(Capitalization)` overrides capitalization with `None`, `Words`, `Sentences`, or `Characters`.
+- `.autocorrect(bool)` toggles system autocorrection.
+- `.submit_label(SubmitLabel)` sets the software keyboard's Return key label (`Return`, `Done`, `Go`, `Next`, `Search`, `Send`, `Join`, `Continue`).
 
 ```rust
 use std::num::NonZeroUsize;
 
-use waterui::component::text_field::{ContentType, KeyboardType};
+use waterui::component::text_field::{Capitalization, ContentType, KeyboardType, SubmitLabel};
 use waterui::prelude::*;
 
-fn code_field(code: &Binding<Str>) -> impl View {
-    field("Verification code", code)
-        .keyboard(KeyboardType::Number)
-        .content_type(ContentType::OneTimeCode)
-        .on_submit(|| waterui::log::debug!("code submitted"))
-}
-
-fn notes_field(notes: &Binding<Str>) -> impl View {
-    field("Notes", notes)
-        .prompt("Anything worth remembering")
-        .line_limit(NonZeroUsize::new(6).expect("six is non-zero"))
+fn checkout_fields(
+    code: &Binding<Str>,
+    recipient: &Binding<Str>,
+    price: &Binding<Str>,
+    notes: &Binding<Str>,
+) -> impl View {
+    vstack((
+        field("Verification code", code)
+            .keyboard(KeyboardType::Number)
+            .content_type(ContentType::OneTimeCode)
+            .submit_label(SubmitLabel::Done)
+            .on_submit(|| waterui::log::debug!("code submitted")),
+        field("Recipient", recipient)
+            .autocapitalization(Capitalization::Words)
+            .autocorrect(false)
+            .submit_label(SubmitLabel::Next),
+        field("Price", price).keyboard(KeyboardType::Decimal),
+        field("Notes", notes)
+            .prompt("Delivery instructions")
+            .line_limit(None::<NonZeroUsize>),
+    ))
 }
 ```
 
 ### Selection menu
 
-`.selection_menu(...)` adds custom entries to the text-selection menu. It accepts any `MenuView`: a `Button`, `Command`, `Menu` or `Divider`, or a tuple, array, `Vec` or `Option` of them. The entries run with the field's live selection installed in their environment, so a handler declares a `TextSelection` parameter and edits the field through it:
+`.selection_menu(...)` appends custom items (`MenuView`: `Button`, `Command`, `Menu`, `Divider`, or collections of them) to the selected-text menu. Handlers extract `TextSelection` to inspect or edit the live selection at invocation time:
 
 ```rust
 use waterui::prelude::*;
@@ -433,13 +497,13 @@ fn field_with_menu(value: &Binding<Str>) -> impl View {
 }
 ```
 
-`TextSelection` answers at call time, so a command never works on a snapshot the user has already moved past. Its `text()`, `range()` and `selected_text()` read the field (ranges are byte offsets on UTF-8 boundaries), `replace(&str)` swaps the selection and collapses the caret after the inserted text, `select(range)` moves it, and `styled_value()` returns the field's styled binding, when it has one, for commands that restyle a span instead of replacing text. Declare the parameter as `Option<TextSelection>` to tolerate a backend that installs none.
+`TextSelection` exposes `text()`, `range()` (UTF-8 byte offsets), `selected_text()`, `replace(&str)`, `select(range)`, and `styled_value()` for commands that restyle spans. Declare `Option<TextSelection>` when a handler should tolerate backends that do not provide one.
 
 Password entry (`SecureField`), pickers, and validation live in [the forms chapter](04-forms.md).
 
 ## Progress and loading
 
-`progress(value)` shows how far an operation has come. The value is a fraction from `0.0` to `1.0`, and it accepts any signal (`impl IntoComputed<f64>`), so the bar follows a `Binding<f64>` with no `watch`. The default style is a linear bar with a localized label and a percentage readout:
+`progress(value)` displays progress from `0.0` to `1.0` and accepts any `impl IntoSignal<f64>`. Its default presentation is a linear bar with a localized label and percentage readout:
 
 ```rust
 use waterui::prelude::*;
@@ -449,7 +513,7 @@ fn download_bar(fraction: &Binding<f64>) -> impl View {
 }
 ```
 
-`.circular()` and `.linear()` switch the shape, and `.total(...)` treats the value as a count measured against a total instead of a fraction:
+`.circular()` and `.linear()` switch geometry, and `.total(...)` interprets `value` as a count against a total instead of a `0.0..=1.0` fraction:
 
 ```rust
 use waterui::prelude::*;
@@ -462,7 +526,7 @@ fn upload_ring(sent: &Binding<f64>, size: &Binding<f64>) -> impl View {
 }
 ```
 
-When there is no way to say how far along the work is, use `loading()`. It draws the platform's indeterminate indicator, such as a spinner, or Material's morphing shape under the Material theme:
+For work with unknown duration, call `loading()` to render the platform's indeterminate spinner:
 
 ```rust
 use waterui::prelude::*;
@@ -472,11 +536,11 @@ fn waiting() -> impl View {
 }
 ```
 
-Unlike the other controls, `Progress` takes its label through the `.label(...)` modifier and not at construction, because it ships with a default one. A linear progress stretches horizontally; the circular and loading styles size to themselves. The loading style draws no determinate value even when the progress carries one (`progress(value).loading()`), since it has no track to fill; the value still reaches assistive technology. `.four_color()` switches an indeterminate indicator to the Material four-color cycle.
+Unlike other controls, `Progress` takes its label via `.label(...)` because it ships with a default one. Linear progress stretches horizontally; circular and loading indicators size to themselves. `.four_color()` switches an indeterminate indicator to the Material four-color cycle.
 
 ## Disabling controls
 
-Disabled state is a property of the surrounding context, not of an individual control. `.disabled(...)` from `ViewExt` works on *any* view. There is no per-control `disabled` builder to learn, and no control can forget to honor it:
+Disabled state is a scoped environment property via `ViewExt::disabled(impl IntoSignal<bool>)`, not a per-control builder:
 
 ```rust
 use waterui::prelude::*;
@@ -486,7 +550,7 @@ fn save_button(is_saving: &Binding<bool>) -> impl View {
 }
 ```
 
-The modifier installs a `Disabled` scope in the environment, stops the subtree from hit-testing, and reports the disabled state to assistive technology. Every control reads the state in force at its own position, the same way it reads a theme color. Nested scopes OR-combine: a control is disabled while *any* enclosing scope is `true`.
+`.disabled(...)` installs a `Disabled` scope, blocks hit-testing across the subtree, and reports disabled state to assistive technology. Nested scopes OR-combine so any `true` ancestor keeps descendants disabled, and flipping the signal re-enables controls in place without rebuilding the tree:
 
 ```rust
 use waterui::prelude::*;
@@ -500,23 +564,21 @@ fn audio_panel(locked: &Binding<bool>, muted: &Binding<bool>, volume: &Binding<f
 }
 ```
 
-Flipping `locked` re-enables the panel without rebuilding it, because the combined signal is tracked reactively.
-
-A menu `Command` is the one place the state travels as data rather than as context: a menu is a list of command records handed to the platform's menu API, not a rendered subtree, so there is no leaf environment to read from. `Command::disabled(...)` still combines with an enclosing scope when the command resolves. See [the menus chapter](09-menus.md).
+Menu `Command` values are the one exception because they are data records passed to platform menus rather than mounted subtrees; `Command::disabled(...)` still combines with enclosing disabled scopes when resolved. See [the menus chapter](09-menus.md).
 
 ## Reference
 
-| Control     | Constructor                                              | Value                                  | Stretch axis                                         |
-|-------------|----------------------------------------------------------|----------------------------------------|------------------------------------------------------|
-| `Button`    | `button(label)` / `Button::new(Label)`                   | action closure                         | None                                                 |
-| `Toggle`    | `toggle(label, &b)` / `Toggle::new(label, &b)`           | `Binding<bool>`                        | Horizontal for a labeled switch, otherwise None      |
-| `Slider`    | `slider(label, &b)` / `Slider::new(Label, &b)`           | `Binding<f64>`                         | Horizontal                                           |
-| `Stepper`   | `stepper(label, &b)` / `Stepper::new(Label, &b)`         | `Binding<i32>`                         | Horizontal with a visible label, otherwise None      |
-| `TextField` | `field(label, &b)` / `TextField::new` / `::styled`       | `Binding<Str>` / `Binding<StyledStr>`  | Horizontal                                           |
-| `Progress`  | `progress(value)` / `loading()`                          | `impl IntoComputed<f64>`               | Horizontal when linear, otherwise None               |
+| Control | Constructor | Value | Stretch axis |
+|---|---|---|---|
+| `Button` | `button(label)` / `Button::new(Label)` | action handler | None |
+| `Toggle` | `toggle(label, &b)` / `Toggle::new(label, &b)` | `Binding<bool>` | Horizontal for a labeled switch, otherwise None |
+| `Slider` | `slider(label, &b)` / `Slider::new(Label, &b)` | `Binding<T: SliderValue>` | Horizontal |
+| `Stepper` | `stepper(label, &b)` / `Stepper::new(Label, &b)` | `Binding<T: StepperValue>` | Horizontal with a visible label, otherwise None |
+| `TextField` | `field(label, &b)` / `TextField::new(label, &b)` | `Binding<Str>` or `Binding<StyledStr>` | Horizontal |
+| `Progress` | `progress(value)` / `loading()` | `impl IntoSignal<f64>` | Horizontal when linear, otherwise None |
 
-A labeled switch and a labeled stepper place their label on the leading edge and the switch or buttons on the trailing edge, with flexible space between. `Button` sizes itself to its label. The stretch rules are part of the frozen layout contract described in [the layout chapter](02-layout.md).
+Labeled switches and steppers place their label on the leading edge and the control on the trailing edge with flexible space between. `Button` sizes to its label. These stretch rules are part of the layout specification covered in [the layout chapter](02-layout.md).
 
 ## Where next
 
-Selection controls such as `Picker`, `DatePicker`, `ColorPicker`, and `SecureField` live in the form crate. [The next chapter](04-forms.md) covers them, along with the `#[form]` derive that generates an entire editing UI from a Rust struct. To make these controls match a brand, see [the styling chapter](11-styling.md).
+Selection controls (`Picker`, `DatePicker`, `Calendar`, `ColorPicker`, `FilePicker`), `SecureField`, validation, and `#[form]` struct derivation live in [the forms chapter](04-forms.md). To customize control appearance across an app, see [the styling chapter](11-styling.md).

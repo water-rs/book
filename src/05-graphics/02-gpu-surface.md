@@ -1,48 +1,54 @@
-# GPU content with GpuContentView
+# GPU content with GpuView
 
 > **In this chapter, you will:**
-> - Implement `GpuContent` (`setup` and `render`) to draw with `wgpu` inside a view
-> - Host it with `GpuContentView` and wire input, a per-frame hook and accessibility
-> - Wake the host from other threads with `RedrawHandle`, and choose HDR or SDR output
-> - Present frames produced elsewhere (a decoder, a camera) with `ExternalFrameView`
-> - Capture pixels headlessly with `GpuRuntime::render_content` and `OffscreenRenderer`
+> - Implement `GpuContent` (`setup`, `update`, and `render`) to draw directly with `wgpu` inside a view
+> - Host GPU content with `GpuView`, pass reactive parameters via `.params(...)`, and wire input, frame hooks, and accessibility
+> - Wake the host with `RedrawHandle`, handle device loss with `DeviceLoss`, and choose HDR or SDR presentation
+> - Present externally produced GPU frames (video decoders, cameras, compositors) with `ExternalFrameView`
+> - Capture frames headlessly with `GpuRuntime::render_content` and `OffscreenRenderer::render_drawing`
 
-[Canvas](01-canvas.md) and [shaders](03-shaders.md) cover most custom drawing. When you need real `wgpu` access (your own render pipelines, compute passes, instanced draws, a 3D viewport), you implement `GpuContent` and hand it to a `GpuContentView`. The engine owns the device and composites your output like any other layer, so a GPU view sits in the tree next to text and buttons, takes modifiers, and clips and animates like they do.
+[Canvas](01-canvas.md) and [shaders](03-shaders.md) cover most custom drawing. When you need direct `wgpu` control (custom render pipelines, compute passes, instanced draws, or a 3D viewport), implement `GpuContent` and mount it inside a `GpuView`. The engine owns the device and composites your texture as an ordinary layer, so a GPU view sits beside text and buttons, accepts layout modifiers, and clips and animates like any other view.
 
-The `GpuContent` surface needs the `gpu` feature of `waterui`, which is on by default.
+`GpuView` and `GpuContent` require the `gpu` feature of `waterui`, which is enabled by default.
 
 ## Architecture
 
 ```text
-your code (impl GpuContent) <-> GpuContentView <-> backend
-                                                     |
-                                      engine device + queue (wgpu)
-                                                     |
-                                     texture composited as a layer
+your code (impl GpuContent) <-> GpuView <-> backend
+                                              |
+                               engine device + queue (wgpu 31)
+                                              |
+                              texture composited as a layer
 ```
 
-Your content does not own a swapchain. The engine gives you a texture each frame (`Frame::texture`), you draw into it, and the engine composites it. Two consequences follow from that:
+Your content never owns a swapchain. Each frame, the engine hands you an offscreen texture (`frame.texture()` / `frame.view()`), you encode commands into it, and the engine composites the result.
 
-- Content runs on the **render thread**, so `GpuContent` is `Send + 'static`. State you share with the UI (a pointer position, a simulation parameter) crosses through your own synchronized state, such as an `Arc` of atomics.
-- A `GpuContentView` owns exactly one content instance for its lifetime. When a parent rebuild tears the view down, the content goes with it and the rebuilt view starts a new one. Do not park content state in a global cache to survive that.
+Because `GpuContent` runs on the render thread, the trait requires `Send + 'static`. Reactive UI state crosses from the UI thread through `GpuView::params(...)` into `GpuContent::update(...)` over a lock-free single-slot mailbox. You do not need to rig up your own mutexes or atomics just to pass parameters.
+
+Each `GpuView` owns one `GpuContent` instance for its mounted lifetime. When a parent rebuild replaces the view, the old content drops and the new view constructs a fresh instance. Keep GPU resources inside the content struct rather than stashing them in process-global caches.
 
 ## wgpu and bytemuck come from the facade
 
-A crate implementing `GpuContent` must use exactly the `wgpu` WaterUI links, or the types will not match. Take it from the facade instead of adding a dependency of your own. The same goes for `bytemuck`, which you use to cast uniform and vertex data into buffers:
+WaterUI currently links `wgpu` 31. Any crate implementing `GpuContent` must use the exact `wgpu` and `bytemuck` versions the facade links, or the device and texture types will not unify. Import both through `waterui::graphics::gpu`:
 
 ```rust,ignore
-use waterui::graphics::gpu::wgpu;
 use waterui::graphics::gpu::bytemuck;
+use waterui::graphics::gpu::wgpu;
 ```
+
+The low-level `backend` module inside `waterui-graphics` (along with `cherenkov*` and `filtrate` internals) is deliberately omitted from `waterui::graphics` so engine upgrades stay decoupled from the top-level `waterui` API.
 
 ## The GpuContent trait
 
 ```rust,ignore
 pub trait GpuContent: Send + 'static {
+    type Params: Send + 'static;
+
     fn setup(&mut self, gpu: &Context<'_>);
     fn render(&mut self, frame: &mut Frame<'_>);
 
     // Everything below has a default.
+    fn update(&mut self, _params: Self::Params) {}
     fn is_opaque(&self) -> bool { false }
     fn intrinsic_size(&self) -> Option<Size> { None }
     fn measure(&self, proposal: ProposalSize) -> ViewDimensions { /* intrinsic size or fill */ }
@@ -50,73 +56,78 @@ pub trait GpuContent: Send + 'static {
 }
 ```
 
-Only `setup` and `render` are required.
+`Params`, `setup`, and `render` are the three required items:
 
-- **`setup`** runs on the render thread before the first `render`, and runs again on each new device after the runtime replaces a lost one. Each call replaces every device resource the previous call created, so build pipelines, buffers and textures here and never use handles from an earlier call.
-- **`render`** draws one frame into `frame.texture`. Call `frame.request_redraw()` when the content animates and needs the next frame too; a frame happens only when the view is dirty or a redraw was requested.
-- **`is_opaque`** lets the engine skip blending underneath the content when every pixel you draw is opaque.
-- **`intrinsic_size` and `measure`** control layout, in logical points. With no intrinsic size the view stretches to fill both axes; with one it takes that size and does not stretch. Override `measure` when the size resolves later (a decoder that learns its stream dimensions after setup). It runs on every layout pass and must not touch GPU state. `Size`, `ProposalSize` and `ViewDimensions` are the layout types from `waterui::layout`, which the prelude also brings in.
+- `type Params` declares the parameter value delivered from the UI thread to `update`. Set `type Params = ();` for content without reactive inputs; `GpuView::new(content)` then implements `View` directly. When `Params` is another type, `GpuView` does not implement `View` until you bind a signal with `.params(signal)`, so missing bindings fail at compile time.
+- `setup` runs on the render thread before the first `render`, and runs again on every replacement device after a device loss. Rebuild every pipeline, buffer, bind group, and texture here and replace anything created on an earlier device.
+- `update` receives the initial parameter snapshot after `setup` and before the first `render`, receives the latest value again after a device-loss re-setup, and runs before the next `render` whenever the bound signal changes. Multiple changes between frames coalesce to the latest value and wake an idle host automatically.
+- `render` draws one frame into `frame.texture()`. Call `frame.request_redraw()` (or `frame.request_redraw_at(rate)`) when your content animates and needs another frame. Without a redraw request or a parameter change, the view stays idle.
+- `is_opaque` tells the engine it can skip blending underneath the layer when every pixel you write has alpha `1.0`.
+- `intrinsic_size` and `measure` govern layout in logical points. With `intrinsic_size() == None`, the view stretches on both axes; with `Some(size)`, it takes that fixed size. Override `measure` when dimensions resolve asynchronously (such as a video decoder learning stream dimensions after startup). `measure` runs on every layout pass and must not touch GPU state.
 
-`GpuContentView::new` reads `is_opaque` and `intrinsic_size` once, when it builds the view. `measure` and `preferred_surface_hdr` are asked again on the live content each time they are needed.
+`GpuView::new` reads `is_opaque` and `intrinsic_size` once at construction. `measure` and `preferred_surface_hdr` are queried dynamically on the live content whenever needed.
 
 ### Context
 
-`setup` receives a `Context` with getters for the device-side handles:
+`setup` receives `&Context<'_>` with getters for the engine's device handles:
 
 | Getter | Returns |
 | --- | --- |
-| `instance()`, `adapter()` | the `wgpu` instance and the adapter the device came from |
-| `device()`, `queue()` | the device the engine renders with, and its queue |
-| `format()` | the `wgpu::TextureFormat` of the texture you render into (`Rgba16Float`) |
-| `redraw()` | a `&RedrawHandle` that wakes the host from any thread |
+| `instance()`, `adapter()` | The `wgpu::Instance` and `wgpu::Adapter` behind the device |
+| `device()`, `queue()` | The engine's `wgpu::Device` and `wgpu::Queue` |
+| `format()` | The `wgpu::TextureFormat` of the target texture (`Rgba16Float`) |
+| `redraw()` | A `&RedrawHandle` that wakes the host from any thread |
 
 ### Frame
 
-`render` receives a `Frame` with public fields:
+`render` receives `&mut Frame<'_>` with accessor methods:
 
-| Field | Meaning |
+| Method | Meaning |
 | --- | --- |
-| `device`, `queue` | the engine's device and queue |
-| `texture`, `view` | the texture to draw into and a view of all of it |
-| `format` | the texture's format |
-| `width`, `height` | the texture size in pixels |
-| `scale` | pixels per logical point |
-| `elapsed`, `delta` | time since setup and since the previous frame, as `Duration` |
-| `presentation_time` | when the platform will present this frame, where it reports one |
+| `device()`, `queue()` | The engine's device and queue |
+| `texture()`, `view()` | The render target texture and a full `TextureView` of it |
+| `format()` | The render target's `TextureFormat` |
+| `width()`, `height()`, `size()` | The texture extent in physical pixels |
+| `scale()` | Physical pixels per logical point |
+| `elapsed()`, `delta()` | `Duration` since the first rendered frame and since the previous frame |
+| `presentation_time()` | Target presentation instant when the platform reports one |
+| `request_redraw()`, `request_redraw_at(rate)` | Ask for another frame after this one (at `FrameRate::FAST` or a specific `FrameRate`) |
+| `set_source_rate(Option<FrameRate>)` | Declare or clear a latched non-redrawing source cadence |
 
-`elapsed` and `delta` are the animation clock. Drive motion from them rather than from wall-clock reads of your own.
+Drive animation from `frame.elapsed()` and `frame.delta()` rather than wall-clock reads of your own.
 
-The texture is always `Rgba16Float` and holds **premultiplied, extended linear Display P3**, the engine's working space, where 1.0 is reference white. Write colors in that space: premultiply by alpha, and do not gamma-encode.
+The target texture is always `Rgba16Float` in premultiplied, extended linear Display P3, where `1.0` is reference white. Write linear colors premultiplied by alpha; do not apply sRGB gamma encoding yourself.
 
 ## A first view
 
-This content clears the texture to a color that pulses over time and shifts with the pointer. It needs no pipeline, so the whole `GpuContent` contract fits on one screen:
+This example clears the target to a color that pulses over time and shifts horizontally with the pointer. The pointer's x coordinate flows from `on_input` into a `Binding<f32>`, which `GpuView::params` delivers to `Pulse::update`:
 
 ```rust
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use waterui::graphics::gpu::{Context, Frame};
 use waterui::graphics::gpu::wgpu;
-use waterui::graphics::{GpuContent, GpuContentView, SurfaceInputEvent};
+use waterui::graphics::gpu::{Context, Frame};
+use waterui::graphics::{GpuContent, GpuView, SurfaceInputEvent};
 use waterui::prelude::*;
 
 struct Pulse {
-    // The pointer's logical x position, as f32 bits, written by the UI thread.
-    pointer_x: Arc<AtomicU32>,
+    pointer_x: f32,
 }
 
 impl GpuContent for Pulse {
+    type Params = f32;
+
     fn setup(&mut self, _gpu: &Context<'_>) {}
 
+    fn update(&mut self, pointer_x: f32) {
+        self.pointer_x = pointer_x;
+    }
+
     fn render(&mut self, frame: &mut Frame<'_>) {
-        let x = f32::from_bits(self.pointer_x.load(Ordering::Relaxed));
-        let logical_width = frame.width as f32 / frame.scale;
-        let hue = (x / logical_width).clamp(0.0, 1.0);
-        let wave = (frame.elapsed.as_secs_f32() * 2.0).sin() * 0.5 + 0.5;
+        let logical_width = frame.width() as f32 / frame.scale();
+        let hue = (self.pointer_x / logical_width).clamp(0.0, 1.0);
+        let wave = (frame.elapsed().as_secs_f32() * 2.0).sin() * 0.5 + 0.5;
 
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pulse"),
             });
@@ -124,7 +135,7 @@ impl GpuContent for Pulse {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pulse"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -140,7 +151,7 @@ impl GpuContent for Pulse {
                 ..Default::default()
             });
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
         frame.request_redraw();
     }
 
@@ -150,26 +161,27 @@ impl GpuContent for Pulse {
 }
 
 pub fn pulse_view() -> impl View {
-    let pointer_x = Arc::new(AtomicU32::new(0));
-    let writer = Arc::clone(&pointer_x);
+    let pointer_x = Binding::f32(0.0);
+    let writer = pointer_x.clone();
 
-    GpuContentView::new(Pulse { pointer_x })
+    GpuView::new(Pulse { pointer_x: 0.0 })
+        .params(pointer_x)
         .on_input(move |event| {
             if let SurfaceInputEvent::PointerMove { position } = event {
-                writer.store((position.x as f32).to_bits(), Ordering::Relaxed);
+                writer.set(position.x as f32);
             }
         })
-        .labeled("Pulse")
-        .described("A color field that follows the pointer")
+        .offered_label(Str::from("Pulse"))
+        .offered_value(Str::from("A color field that follows the pointer"))
         .size(400.0, 300.0)
 }
 ```
 
-`Frame` here is `waterui::graphics::gpu::Frame`, also exported as `waterui::graphics::Frame`. The `.size(...)` modifier returns an unrelated layout type, `waterui::layout::frame::Frame`, which you never need to name.
+`Frame` here is `waterui::graphics::gpu::Frame` (also re-exported as `waterui::graphics::Frame`). The `.size(...)` modifier returns the layout type `waterui::layout::frame::Frame`, which you do not need to import.
 
 ### A real pipeline
 
-Most content builds pipelines in `setup`, keeps them in fields, and draws with them in `render`. Keep the WGSL in its own file and pull it in with `include_str!`; a shader does not belong in a string literal. Build the color target against the format the context reports:
+Most GPU views build pipelines in `setup`, store them in struct fields, and draw with them in `render`. Keep WGSL in a separate `.wgsl` file and load it with `include_str!`. Configure the color target against `gpu.format()`:
 
 ```wgsl
 // triangle.wgsl
@@ -190,9 +202,9 @@ fn fs_main() -> @location(0) vec4<f32> {
 ```
 
 ```rust,ignore
-use waterui::graphics::gpu::{Context, Frame};
-use waterui::graphics::gpu::wgpu;
 use waterui::graphics::GpuContent;
+use waterui::graphics::gpu::wgpu;
+use waterui::graphics::gpu::{Context, Frame};
 
 #[derive(Default)]
 struct Triangle {
@@ -200,6 +212,8 @@ struct Triangle {
 }
 
 impl GpuContent for Triangle {
+    type Params = ();
+
     fn setup(&mut self, gpu: &Context<'_>) {
         let device = gpu.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -238,13 +252,15 @@ impl GpuContent for Triangle {
             return;
         };
         let mut encoder = frame
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("triangle") });
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("triangle"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("triangle"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -257,71 +273,72 @@ impl GpuContent for Triangle {
             pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 ```
 
-The `Option` field exists only because `setup` runs after construction. Uniform data goes into buffers with `frame.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&values))`, where `values` is a slice of plain-old-data such as `[f32; 4]`.
+The `Option` field is only there because `setup` runs after construction. Upload uniforms with `frame.queue().write_buffer(&buffer, 0, bytemuck::cast_slice(&values))` using plain-old-data types like `[f32; 4]` or structs deriving `bytemuck::Pod` and `bytemuck::Zeroable`.
 
-The engine renders through its own device, so the descriptor fields above follow the `wgpu` version WaterUI links. Read them from `waterui::graphics::gpu::wgpu`, not from another crate's copy.
+## GpuView
 
-## GpuContentView
-
-`GpuContentView::new(content)` builds the view. It is a native view: layout asks the content, and the backend installs it on an engine layer.
+`GpuView::new(content)` constructs the view, which lowers to a native backend leaf mounted on an engine layer:
 
 | Method | Purpose |
 | --- | --- |
-| `on_input(handler)` | receive pointer, keyboard, IME and scroll events as `SurfaceInputEvent` |
-| `on_frame(hook)` | run a UI-thread closure once per frame, before the content renders |
-| `on_ime_caret(query)` | answer where the text caret is, as `Option<Rect>` (`waterui::graphics::gpu::Rect`) in logical, view-local points, so the host can place its input-method panel |
-| `labeled(text)` | the accessibility name |
-| `described(text)` | the accessibility value |
-| `prefer_hdr_surface()` / `prefer_sdr_surface()` | override the dynamic-range preference for this view |
+| `params(signal)` | Bind a reactive signal of `T::Params` delivered to `GpuContent::update` |
+| `on_input(handler)` | Receive pointer, keyboard, IME, and scroll events as `&SurfaceInputEvent` |
+| `on_frame(hook)` | Run a UI-thread closure once per visible frame before content renders |
+| `on_ime_caret(query)` | Return `Option<waterui::graphics::gpu::Rect>` in logical view-local points for IME panels |
+| `offered_label(text)` | Default accessibility name (overridden by `.a11y_label(...)`) |
+| `offered_value(text)` | Default accessibility value (overridden by `.a11y_value(...)`) |
+| `prefer_hdr_surface()` / `prefer_sdr_surface()` | Override the dynamic-range preference for this view |
 
-Give every GPU view a `labeled` name. A texture carries no semantics of its own: the label and value you set are what the backend publishes to assistive technology, so without `labeled` the view has no accessible name.
+Set `offered_label` (or an outer `.a11y_label`) on every GPU view. A raw texture carries no semantic structure for screen readers on its own.
 
-Installing `on_input` is also what makes the view take input events at all. `on_input`, `on_frame` and `on_ime_caret` take plain `Fn` closures (no `Send` bound) that run on the UI thread, while the content runs on the render thread. Anything they share goes through your own thread-safe state, as `Pulse` does with its atomic. `on_frame` suits producers that must be pumped from the UI thread; hand their results to the content through a channel.
+Calling `on_input` is what opts the view into raw input routing. `on_input`, `on_frame`, and `on_ime_caret` accept plain `Fn` closures (no `Send` bound) that run on the UI thread, while `GpuContent` runs on the render thread. `on_frame` pauses automatically while the host reports the view hidden, which fits UI-thread producers that only need to tick while visible.
 
 ### Layout
 
-With no `intrinsic_size`, a `GpuContentView` stretches on both axes. Size it with the usual modifiers:
+Without an `intrinsic_size`, a `GpuView` stretches on both axes. Constrain it with standard layout modifiers:
 
 ```rust
-use waterui::graphics::{GpuContent, GpuContentView};
+use waterui::graphics::{GpuContent, GpuView};
 use waterui::prelude::*;
 
-fn fixed(content: impl GpuContent) -> impl View {
-    GpuContentView::new(content).size(400.0, 300.0)
+fn fixed(content: impl GpuContent<Params = ()>) -> impl View {
+    GpuView::new(content).size(400.0, 300.0)
 }
 ```
 
 ## Input
 
-`on_input` receives a `SurfaceInputEvent`. Every position is **logical and surface-local**: the view's own top-left is `(0, 0)`, in points, regardless of display scale or where the view sits in the window.
+`on_input` receives `&SurfaceInputEvent` and returns either `()` (treated as `SurfaceInputHandling::Ignored`) or `SurfaceInputHandling` (`waterui::graphics::input::SurfaceInputHandling`). Returning `SurfaceInputHandling::Handled` tells the host backend to skip default platform menu and shortcut dispatch (such as `Cmd+W` on macOS) so the surface receives the shortcut exclusively.
+
+Every position is logical and surface-local: `(0, 0)` is the view's top-left corner in logical points, independent of display scale or window placement.
 
 | Variant | When |
 | --- | --- |
-| `Resize { size, scale }` | before the first frame, and whenever the logical size or scale changes |
-| `Focus(bool)` | keyboard focus entered or left; key and text events arrive only while focused |
-| `Modifiers(Modifiers)` | the modifier chord changed without a key event |
-| `PointerMove { position }` | the pointer moved over the view, or anywhere while it holds the press capture |
-| `PointerButton { pressed, button, position, click_count }` | a button went down or up; `click_count` counts a multi-click run |
-| `Scroll { position, delta_x, delta_y, unit, phase }` | a wheel or trackpad scroll, with `ScrollUnit` and `ScrollPhase` |
-| `Key { pressed, key, code, modifiers, repeat }` | a raw key press or release |
-| `TextInput(Str)` | committed text to insert |
-| `Paste(Str)` | the platform's paste command, carrying the clipboard text |
-| `CompositionStart`, `CompositionUpdate { text, caret }`, `CompositionCommit(text)`, `CompositionCancel` | an input-method session |
+| `Resize { size, scale }` | Before the first frame, and whenever logical size or scale changes |
+| `Focus(bool)` | Keyboard focus entered or left; key, text, and composition events arrive only while focused |
+| `Modifiers(Modifiers)` | The modifier chord changed without a key event |
+| `PointerMove { position }` | The pointer moved over the view, or anywhere while it holds press capture |
+| `PointerButton { pressed, button, position, click_count }` | A button went down or up; `click_count` is a `NonZeroU32` multi-click count |
+| `Scroll { position, delta_x, delta_y, unit, phase }` | Wheel or trackpad scroll, with `ScrollUnit` and `ScrollPhase` |
+| `Key { pressed, key, code, modifiers, repeat }` | Raw key press or release |
+| `TextInput(Str)` | Committed text to insert |
+| `Paste(Str)` | The platform paste command with clipboard text |
+| `CompositionStart`, `CompositionUpdate { text, caret }`, `CompositionCommit(text)`, `CompositionCancel` | Input-method composition lifecycle |
 
-Key events follow the W3C UI Events model through the `keyboard_types` vocabulary: `Key` is the logical value, `Code` the physical key, `Modifiers` the chord. All of them, with `NamedKey`, `GesturePhase`, `ScrollUnit`, `ScrollPhase` and `SurfacePointerButton`, live under `waterui::graphics` (the key types also under `waterui::graphics::input`).
+Key events follow the W3C UI Events model through `keyboard-types`: `Key` is the logical value, `Code` is the physical key, and `Modifiers` is the held chord. All of these, along with `NamedKey`, `GesturePhase`, `ScrollUnit`, `ScrollPhase`, `SurfacePointerButton`, and `SurfaceInputHandling`, are exported under `waterui::graphics::input` (and most directly under `waterui::graphics`).
 
-Text typed through an input method is not a key event. It arrives as a composition session or as `TextInput`, so a view that edits text handles both.
+Text entered through an IME arrives via composition events or `TextInput`, not `Key`, so text-editing surfaces handle both. If you only need taps or drags, prefer the gesture modifiers in [gestures](../06-advanced/02-gestures.md); reserve `on_input` for raw interactive surfaces such as editors, terminals, or games.
 
-When taps and drags are all you need, the modifiers in [gestures](../06-advanced/02-gestures.md) cover them. `on_input` is for content that interprets raw input itself, such as an editor, a terminal or a game.
+## Waking the host and device loss
 
-## Waking the host with RedrawHandle
+### RedrawHandle
 
-A frame happens when the view is dirty, when `render` asks for another one, or when a `RedrawHandle` fires. The handle is cheap to clone and safe to use from any thread, so a decoder thread, a network task or a compositor callback can wake the view the moment new data exists:
+A frame renders when the view is dirty, when `render` calls `frame.request_redraw()`, when a bound `.params(...)` signal updates, or when a `RedrawHandle` fires. `RedrawHandle` is cheap to clone and `Send + Sync`, so a decoder thread, network task, or simulation worker can wake the view as soon as new data arrives:
 
 ```rust,ignore
 use waterui::graphics::RedrawHandle;
@@ -333,24 +350,28 @@ fn setup(&mut self, gpu: &Context<'_>) {
 }
 ```
 
-Requesting a redraw while a frame is already scheduled is a no-op. The handle wakes the same view instance only: after a parent rebuild tears the view down, a request through an old handle redraws nothing.
+Requesting a redraw while one is already scheduled is a no-op. A handle only wakes the mounted view instance that created it; once the view unmounts, old handles become no-ops. `RedrawHandle::new(wake)` constructs a handle from a closure for hosts and tests.
 
-`RedrawHandle::new(wake)` builds a handle from a closure, which is how a host or a test supplies one.
+### DeviceLoss
+
+Drivers can reset or lose a GPU device at runtime. `GpuRuntime` tracks device lifetimes by generation (`SharedGpuContext::generation()`) and attaches a `DeviceLoss` handle (`waterui::graphics::DeviceLoss`) to every device it opens via `DeviceLoss::observe(&device)`.
+
+For ordinary `GpuContent`, recovery is automatic: the runtime rebuilds the shared device, calls `GpuContent::setup` on the new device, re-delivers the latest `.params(...)` snapshot to `update`, and resumes rendering. If you run background worker threads that hold their own `wgpu` buffers or import textures off the frame path, clone `SharedGpuContext::device_loss()` and check `loss.is_lost()` (or inspect `loss.reason()`) so those threads stop submitting to a dead device immediately instead of waiting for the next frame.
 
 ## HDR and SDR
 
-Content can state which dynamic range it prefers its presentation target to carry, and the view can override it:
+Content and views can express a dynamic-range preference for their presentation surface:
 
-- `GpuContent::preferred_surface_hdr` returns `Some(true)` to prefer an HDR target, `Some(false)` for SDR, or `None` (the default) to follow the host's surrounding policy.
-- `GpuContentView::prefer_hdr_surface()` and `prefer_sdr_surface()` override the content's answer for that one view.
+- `GpuContent::preferred_surface_hdr` returns `Some(true)` for HDR, `Some(false)` for SDR, or `None` (default) to follow the host's policy.
+- `GpuView::prefer_hdr_surface()` and `prefer_sdr_surface()` override the content's preference for that view.
 
-The preference chooses the presentation target, not the texture you draw into. That texture stays `Rgba16Float` in extended linear Display P3 either way, where 1.0 is reference white; values above 1.0 are highlights brighter than reference white, which an HDR target with headroom can show.
+This choice affects the presentation target, not the `Frame` texture you draw into. Your render texture stays `Rgba16Float` in extended linear Display P3 either way, where values above `1.0` represent HDR highlights above reference white.
 
 ## Frames produced elsewhere
 
-A video decoder, a camera or a compositor-backed web view already holds its pixels in GPU memory. `ExternalFrameView` presents those frames in place, without a copy and without a draw pass of your own: the engine samples the frame's planes where they are, converts YCbCr to its working space from the color description each frame carries, and orders its reads behind the frame's own GPU synchronization.
+Video decoders, cameras, and compositor-backed web views already hold pixels in GPU memory (`IOSurface`, `AHardwareBuffer`, dmabuf, or shared textures via `wgpu-external-frame`). `ExternalFrameView` presents those frames in place with zero copy and no custom draw pass: the engine samples the frame's planes directly, converts `Y'CbCr` into the working space from the frame's color metadata, and orders reads behind the frame's GPU sync primitives.
 
-You implement `ExternalFrameSource`, the producer. The source itself lives on the UI thread with its view (the trait asks only for `'static`); the thread that produces frames keeps the `FrameOutput` the host hands to `start` and publishes through it:
+Implement `ExternalFrameSource` on the UI-thread producer. When the host creates (or rebuilds) the layer, it calls `start(&mut self, output: FrameOutput)` with a cloneable, native-`Send` `FrameOutput` handle that your background producing thread publishes through:
 
 ```rust
 use std::sync::mpsc::{Receiver, Sender};
@@ -366,11 +387,9 @@ struct Stream {
 }
 
 impl ExternalFrameSource for Stream {
-    // Called on the UI thread once the host has built the layer, and again
-    // with a new output on the replacement device after a device loss.
+    // Called on the UI thread once the host builds the layer, and again
+    // with a fresh output on the replacement device after a device loss.
     fn start(&mut self, output: FrameOutput) {
-        // A send fails only when the producing thread has already exited,
-        // and then there is nothing left to start.
         let _ = self.outputs.send(output);
     }
 
@@ -380,7 +399,7 @@ impl ExternalFrameSource for Stream {
 }
 
 // The producing thread's loop. `next_frame` imports the next frame's planes
-// onto the device it is given, and returns `None` when the stream ends.
+// onto the given device and returns `None` when the stream ends.
 fn produce(
     outputs: Receiver<FrameOutput>,
     mut next_frame: impl FnMut(&Device) -> Option<ExternalFrame>,
@@ -399,27 +418,28 @@ fn produce(
 }
 
 pub fn stream_view(outputs: Sender<FrameOutput>) -> impl View {
-    ExternalFrameView::new(Stream { outputs }).labeled("Live stream")
+    ExternalFrameView::new(Stream { outputs })
+        .offered_label(Str::from("Live stream"))
 }
 ```
 
-Points to know:
+How `ExternalFrameSource` and `FrameOutput` behave:
 
-- Frames flow through a **single-slot mailbox**. `FrameOutput::present` replaces a frame the host has not drained yet, and dropping that frame releases its planes; a producer that pools its planes learns when the host is done with a frame through `ExternalFrame::on_release`. `FrameOutput` is `Clone`, every clone publishes into the same mailbox, and on native targets it is `Send`.
-- Import planes onto `FrameOutput::device()`. An output whose host is gone refuses frames with `RetiredOutput` (`waterui::graphics::gpu::RetiredOutput`), which means stop producing for it.
-- A source whose frames have no natural size (a web view) renders at `FrameOutput::presented_size()`, the layer's pixel extent and scale, so the engine never resamples its pixels. It is `None` until the host has run its first pass.
-- `ExternalFrameView` carries the same hooks as `GpuContentView`: `on_input`, `on_frame`, `on_ime_caret`, `labeled`, `described`, `prefer_hdr_surface` and `prefer_sdr_surface`. `ExternalFrameSource` has the same `is_opaque`, `intrinsic_size`, `measure` and `preferred_surface_hdr` defaults.
-- Frames are stretched to the view's bounds, so a source that must keep an aspect ratio answers `measure` with a size of that ratio.
+- Frames pass through a single-slot mailbox. `FrameOutput::present` replaces any undrained frame and drops it immediately so its planes return to your pool; register a callback with `ExternalFrame::on_release` to recycle pooled buffers when the host finishes reading them.
+- Always import planes onto `output.device()` (or `output.shared_device()` for low-level importers). Once a layer tears down or loses its device, `present` returns `Err(RetiredOutput)` (`waterui::graphics::gpu::RetiredOutput`) so your producer stops using that output.
+- Sources without an inherent resolution (such as a browser compositor) query `output.presented_size()` to render at the exact physical pixel extent and scale of the layer. It returns `None` until the first host pass runs.
+- Video streams can declare their natural frame cadence with `output.set_source_rate(Some(FrameRate::fixed(24.0)))` (and `None` when paused) so the host scheduler matches the stream cadence without extra wakes.
+- `ExternalFrameView` provides the same view hooks as `GpuView`: `on_input`, `on_frame`, `on_ime_caret`, `offered_label`, `offered_value`, `prefer_hdr_surface`, and `prefer_sdr_surface`. Because frames stretch to the view's bounds, override `ExternalFrameSource::measure` if you need to preserve aspect ratio.
 
-You will rarely write a source by hand. The media components build on it; see [media](../04-rich/01-media.md).
+In most applications you will not implement `ExternalFrameSource` by hand; media and camera views build on it directly (see [media](../04-rich/01-media.md)).
 
 ## Capturing pixels headlessly
 
-Runtime render paths never read GPU textures back to CPU memory: a frame goes from your texture to the compositor and no further. Reading pixels back exists for verification (visual tests, previews, exports), and it is a separate path you invoke yourself.
+Live rendering paths never read GPU textures back to CPU memory. Pixel readback is a separate, explicit API meant for visual tests, previews, and exports.
 
 ### GPU content
 
-`GpuRuntime::render_content` renders owned `GpuContent` for one frame into an offscreen target and returns an `OffscreenImage`:
+`GpuRuntime::render_content` renders an owned parameterless `GpuContent` (`Params = ()`) for one frame into an offscreen target and returns `Result<OffscreenImage, HostedLayerError>`:
 
 ```rust
 use waterui::graphics::gpu::GpuRuntime;
@@ -427,49 +447,47 @@ use waterui::graphics::{GpuContent, OffscreenSize};
 
 fn capture(
     runtime: &GpuRuntime,
-    content: impl GpuContent,
+    content: impl GpuContent<Params = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let size = OffscreenSize::try_from_pixels(800, 600).ok_or("zero-sized capture")?;
-    let image = runtime.render_content(content, size, 2.0);
+    let image = runtime.render_content(content, size, 2.0)?;
     image.save_png("capture.png")?;
     Ok(())
 }
 ```
 
-`GpuRuntime::new()` is an async constructor that opens a device and fails with a `GpuRuntimeError` when no adapter is available. `render_content` takes the size in pixels and the display scale (pixels per logical point), and panics when engine creation, rendering or readback fails; it is a test and tooling API, not an app path. On the web (`wasm32`) `render_content` is `async` as well. The fence above shows the native signature.
+`GpuRuntime::new()` is an async constructor that opens a device and returns `Err(GpuRuntimeError)` when no supported adapter exists. On native targets `render_content` blocks on the frame (with `render_content_async` available when you want a future); on `wasm32`, `render_content` is `async`.
 
-### Scenes and canvases
+### Drawings
 
-`OffscreenRenderer` does the same for scene content such as [Canvas](01-canvas.md), and reports failure as `OffscreenError`:
+`OffscreenRenderer` renders reusable [`Drawing`](01-canvas.md#reusable-drawings) recordings offscreen and reports failures as `OffscreenError`:
 
 ```rust
-use waterui::graphics::backend::SceneContent;
+use waterui::canvas::Drawing;
 use waterui::graphics::{OffscreenImage, OffscreenRenderer, OffscreenSize};
 
-fn capture_scene(
-    content: &mut dyn SceneContent,
-) -> Result<OffscreenImage, Box<dyn std::error::Error>> {
+fn capture_drawing(drawing: &Drawing) -> Result<OffscreenImage, Box<dyn std::error::Error>> {
     let renderer = OffscreenRenderer::new()?;
     let size = OffscreenSize::try_from_pixels(512, 512).ok_or("zero-sized capture")?;
-    Ok(renderer.render(content, size, 1.0)?)
+    Ok(renderer.render_drawing(drawing, size)?)
 }
 ```
 
-`render` lays the content out at `size / scale` points and renders it at `size` pixels. On the web, `OffscreenRenderer::new` and `render` are `async`.
+`render_drawing` scales `drawing.size()` points to fill `size` physical pixels. On `wasm32`, both `OffscreenRenderer::new` and `render_drawing` are `async`.
 
-`OffscreenRenderer::cpu()` builds the CPU raster variant for hosts without a GPU. It needs the `cpu` feature of the `waterui-graphics` crate, which the `waterui` facade does not expose, so enable it on a direct `waterui-graphics` dependency of the same version.
+For hosts without a GPU, enable the `cpu` feature on `waterui` (`features = ["cpu"]`) and build a CPU rasterizer with `OffscreenRenderer::cpu()`.
 
 ### OffscreenImage
 
-`OffscreenImage` is straight-alpha sRGB8 in row-major order. The engine reads back premultiplied linear Display P3 floats, and `OffscreenImage` unpremultiplies them and encodes sRGB, clipping what falls outside the sRGB gamut. You read it with `width()`, `height()`, `rgba8()` and `pixel(x, y)`, or write it with `save_png`. Judge a render by looking at the saved image, not by counting pixels; see [testing](../07-tools/03-testing.md) for the project's snapshot workflow.
+`OffscreenImage` stores straight-alpha sRGB8 pixels in row-major order. The engine reads back premultiplied linear Display P3 floats, and `OffscreenImage::from_readback` unpremultiplies them, converts to sRGB, and clips out-of-gamut values. Inspect pixels with `width()`, `height()`, `rgba8()`, `premultiplied_rgba8()`, and `pixel(x, y)`, or write PNG files with `save_png` (enabled with the `image` feature). Judge renders visually rather than by counting pixels; see [testing](../07-tools/03-testing.md) for the snapshot workflow.
 
 ## Platforms
 
-GPU rendering on Linux and Android is Vulkan-only and on Windows DX12-only: no other backend is selected or fallen back to there, and a device without that backend fails with a clear unsupported-device error. See [platforms](../01-getting-started/05-platforms.md) for the tiers.
+GPU rendering on Linux and Android is Vulkan-only, on Windows Direct3D 12-only, and on Apple platforms Metal-only. There is no silent fallback to another GPU API: if a host lacks the required backend (or lacks `Features::PASSTHROUGH_SHADERS`), `GpuRuntime::new()` returns a clear `GpuRuntimeError`. See [platforms](../01-getting-started/05-platforms.md) for platform support tiers.
 
 ## What next
 
-- Wrap a simple fragment shader without writing a `GpuContent`: [Shaders](03-shaders.md).
-- Apply GPU effects to any view, native widgets included: [Filters](04-filters.md).
-- See `ParticleSystem`, built on the same machinery: [Particles](05-particles.md).
-- How the engine composites layers: [Rendering](../08-internals/01-rendering.md).
+- Wrap a fragment shader without implementing `GpuContent`: [Shaders](03-shaders.md).
+- Apply GPU effects and built-in filters to any view: [Filters](04-filters.md).
+- Explore `ParticleSystem`, built on `GpuView`: [Particles](05-particles.md).
+- Read how the engine composites layers: [Rendering](../08-internals/01-rendering.md).

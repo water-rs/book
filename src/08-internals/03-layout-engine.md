@@ -8,7 +8,7 @@
 > - Write a custom layout that obeys those contracts
 > - Learn what a backend does with the result, and where safe areas fit
 
-A parent proposes a size, the child answers with the size it chooses, and the parent places the child. Everything in this chapter is a consequence of that negotiation. The rules are written down in [`docs/layout-spec.md`](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md), which is normative and frozen: a difference between that document and the code is a bug in the code. This chapter explains the contract; the [layout chapter](../03-ui/02-layout.md) shows how to use the containers.
+A parent proposes a size, the child answers with the size it chooses, and the parent places the child. Everything in this chapter follows from that negotiation. The rules live in [`docs/layout-spec.md`](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md), frozen as of 0.5.0 and amended once at 0.6.0 to add response geometry. That specification is normative (and guarded mechanically by `.github/workflows/layout-decision.yml`): any disagreement between the spec and the code is a bug in the code. This chapter explains the contract; the [layout chapter](../03-ui/02-layout.md) covers day-to-day container usage.
 
 ## Logical pixels
 
@@ -60,11 +60,13 @@ pub trait SubView {
 }
 ```
 
-- **`measure`** is pure for a given proposal within one layout pass, and may be called many times with different proposals.
-- **`resolve_extent`** answers where the view's answer to a proposal sits when it is assigned `bounds`. It is a pure query with the same rules as `measure`: it places nothing, installs no frame and emits nothing. [Response geometry](#response-geometry) below explains what it is for.
-- **`stretch_axis`** declares which axes the view fills when offered more than it measures. It is read before `body` runs and without an environment, so a view with a filling leaf inside declares it here.
-- **`priority`** orders the compression bands of a stack. Ties share.
-- **`is_empty`** is a semantic question, not a size: it is `true` only when the whole subtree renders nothing. A zero-size `Color` or `Spacer` still renders and answers `false`.
+| Method | Contract |
+|--------|----------|
+| `measure` | Pure for a given proposal within one layout pass; may be called many times with different proposals. |
+| `resolve_extent` | Reports where the view's answer to a proposal sits when assigned `bounds`. Pure like `measure`: places nothing, installs no frame, emits nothing (see [Response geometry](#response-geometry)). |
+| `stretch_axis` | Declares which axes the view fills when offered more than it measures. Read after realization with the environment available: a leaf answers from its resolved payload, a container from `Layout::stretch_axis` over its children, and a layout-transparent wrapper from its content. |
+| `priority` | Orders the compression bands of a stack; ties share. |
+| `is_empty` | Semantic, not geometric: `true` only when the whole subtree renders nothing. A zero-size `Color` or `Spacer` still renders and answers `false`. |
 
 Measurement is single-threaded and runs on the thread that drives layout. A `SubView` is neither `Send` nor `Sync`.
 
@@ -109,11 +111,11 @@ pub trait Layout: Debug + Any {
 }
 ```
 
-Three methods are required.
+Three methods are required:
 
-- **`size_that_fits(proposal, children)`** is the container's answer to a proposal. It may probe children freely.
-- **`place(bounds, proposal, children)`** returns one `SubviewPlacement` per child, in order, in the coordinate system of `bounds`: a frame includes the bounds' origin, it is not offset from it. `bounds` is the frame the parent resolved for this container; `proposal` is the proposal the container was measured with, for layouts whose rule needs it. A `SubviewPlacement` carries the child's `frame` and the `proposal` the child is placed with, and the child's own layout pass receives that proposal verbatim.
-- **`resolve_extent(input, children)`** positions the container's own response rectangle. `input` is a `PlacementInput`: the assigned `bounds`, the incoming `proposal` (never reconstructed from the bounds) and the container's `answer` to it. The rule is yours and there is no default. A container whose rule derives from a child asks that child's `resolve_extent`, never its placement.
+- `size_that_fits(proposal, children)` returns the container's answer to a proposal and may probe children freely.
+- `place(bounds, proposal, children)` returns one `SubviewPlacement` per child, in order, in the coordinate system of `bounds` (frames include `bounds`'s origin rather than offsetting from it). `bounds` is the frame the parent resolved for this container, and `proposal` is the proposal the container was measured with. Each `SubviewPlacement` carries the child's `frame` and the `proposal` its own layout pass receives verbatim.
+- `resolve_extent(input, children)` positions the container's own response rectangle. `input` (`PlacementInput`) supplies the assigned `bounds`, the incoming `proposal` (never reconstructed from `bounds`), and the container's `answer`. There is no default implementation; a container whose rule derives from a child asks that child's `resolve_extent`, never its placement.
 
 You do not call these three in sequence yourself. The driver owns the pairing: `place_layout(layout, bounds, proposal, children)` measures the answer once, resolves the response and places the children from the same snapshot, and returns a `LayoutPlacement` (the answer, the response rectangle, the child placements). `resolve_layout_extent` is the query alone, and is what a container's `SubView::resolve_extent` returns. Both reject a response whose extent is not the concretized answer.
 
@@ -127,7 +129,7 @@ A container never places a child under a proposal it did not derive from `bounds
 
 ### Response geometry
 
-Every placed view has two rectangles. Its *allocation* is the frame its parent assigned; children, drawing and hit testing use it. Its *response rectangle* is its answer to its placement proposal, positioned inside the allocation by its layout's own rule. Accessibility uses the response.
+Every placed view has two rectangles (added in the 0.6.0 amendment). Its *allocation* is the frame its parent assigned; children, drawing, and hit testing use it. Its *response rectangle* is its answer to its placement proposal, positioned inside the allocation by its layout's own rule. Accessibility uses the response.
 
 The response obeys a few rules:
 
@@ -135,7 +137,7 @@ The response obeys a few rules:
 - It is the answer, not the content. It does not promise to enclose children or their drawing, and it may extend outside the allocation. Neither implies clipping.
 - The rule belongs to the layout or leaf contract. A backend never reconstructs the rectangle from descendants.
 
-A leaf without an explicit content-placement policy answers with `ResolvedExtent::centred(bounds, answer)`: its answer centered in its allocation. A text that is the whole content of a page therefore sits in the middle of the page at its own size. Stacks center their response on the main axis and anchor it by their alignment on the cross axis, a `ZStack` anchors it by its alignment on both axes, `Frame` and `AspectRatio` center theirs, `Absolute` puts it at its bounds' origin and `Grid` at their top-leading corner, `Padding` out-sets its child's response by the insets, and `Background`, `Overlay` and metadata wrappers take their content's (or base's) response. The container's own section of the spec lists each rule.
+A leaf without an explicit content-placement policy answers with `ResolvedExtent::centred(bounds, answer)`, centering its answer in its allocation; a text that is the whole content of a page therefore sits in the middle of the page at its own size. Stacks center their response on the main axis and anchor it by their alignment on the cross axis, while a `ZStack` anchors on both axes. `Frame` and `AspectRatio` center their response, `Absolute` puts it at `bounds`'s origin, `Grid` puts it at the top-leading corner, `Padding` out-sets its child's response by the insets, and `Background`, `Overlay`, and metadata wrappers forward their content's (or base's) response. The container's section of `docs/layout-spec.md` lists each rule.
 
 ## Stretch
 
@@ -210,9 +212,11 @@ fn toolbar() -> impl View {
 
 The title's band negotiates first, so it is offered everything except the `min` that `Edit` reserves, and only then does `Edit` take its offer. Priority decides the order in which bands receive their offers; higher bands go first, while every unprocessed child keeps its `min` reserved. It decides sizing opportunity only. It does not force a child to accept an offer, and space a child declines stays available to later children, including those in lower bands. A `Spacer`'s default priority is `i32::MIN`, below every ordinary child, so it absorbs only what remains. An explicit `layout_priority` replaces that default outright: a `Spacer` raised to `0` negotiates as an ordinary stretching child.
 
-### Spacing and membership
+### Spacing, membership, and transition retention
 
 Spacing is reactive. A child that renders nothing (`is_empty()`) is not a stack member: it takes no slot and no spacing, and contributes to neither the envelope, nor the exported guides, nor the container's stretch. A conditional that flips between nothing and a view is a membership change and invalidates the stack. `Grid` is the exception: every child it is built with keeps a cell.
+
+A view leaving with a removal transition exits semantic membership immediately (disappearing from accessibility, hit testing, focus traversal, and `waterui-testing` queries) and becomes a non-interactive ghost. In a collection (`ForEach`, `List`, or a lazy stack), an exiting row keeps a layout-only fixed-size slot with `StretchAxis::None` and its original `layout_priority` until the transition completes, then releases the slot so siblings animate together. Conditionals (`when`, `watch`), scroll roots, pages, and overlays own their ghosts without reserving an extra slot in the enclosing layout: the ghost paints at its last placed frame beneath the live content while following scrolling and ancestor movement.
 
 ## Other containers
 
@@ -373,36 +377,36 @@ A custom layout stays within the same freeze as the built-in ones. If you find a
 
 ## Leaf contracts
 
-A backend hosts native leaves inside Rust-driven containers, and a leaf's `measure` is the platform's answer under the same protocol.
+A backend hosts native leaves inside Rust-driven containers, and each leaf's `measure` is the platform's answer under the same protocol:
 
-- **Text.** The answer's width is the widest laid-out line, never the proposal. A finite width wraps, `0` answers the narrowest wrap, `None` answers the unwrapped line. Height is the line count times the platform line box, snapped to the display scale.
-- **Controls.** The platform control's intrinsic size, with the platform's own chrome padding for the selected style. A text field answers the proposal width and its intrinsic height. A switch-style toggle or a stepper with a visible label answers the proposal width and places the label at the leading edge and the control at the trailing edge; with a hidden label, or as a checkbox-style toggle, it answers its intrinsic size. A segmented picker answers the proposal width and divides it into equal segments; an unbounded width proposal gets its intrinsic width. The automatic toggle style resolves to the platform's default (switch on iOS and Android, checkbox on macOS) before this rule applies.
-- **`ScrollView`.** On the scrolling axis it claims the whole offer: a finite proposal is answered with the proposal, `None` with the content's intrinsic extent, `0` with `0`. On the other axis it answers the content's own answer, clamped to a finite offer, so a scroll hugs non-filling content. Content is measured with the viewport extent on the non-scrolling axis and `None` on the scrolling axis, and is centered on the non-scrolling axis whether it is narrower or wider than the viewport.
-- **Images.** A non-resizable image answers its intrinsic size to an unspecified proposal, scales down (preserving its aspect ratio) under a smaller finite proposal and never scales up. `.resizable()` fills the proposal per `content_mode`.
-- **GPU surfaces, shapes, colors.** `Both`.
-- **Video.** A `Fit` video answers a finite width with that width and the height its source's aspect ratio gives, and stretches horizontally. `Fill` and `Stretch` answer the proposal on both axes.
+| Leaf | Measurement contract |
+|------|----------------------|
+| Text | Width is the widest laid-out line, never the proposal: a finite width wraps, `0` answers the narrowest wrap, `None` answers the unwrapped line. Height is line count times the platform line box, snapped to the display scale. |
+| Controls | Intrinsic platform size plus chrome padding for the selected style. Text fields answer the proposal width and intrinsic height. A switch-style toggle or a stepper with a visible label answers the proposal width with the label leading and control trailing; with a hidden label, or as a checkbox-style toggle, it answers intrinsic size. A segmented picker answers the proposal width divided into equal segments, or intrinsic width under an unbounded proposal. Automatic toggle style resolves to the platform default (switch on iOS and Android, checkbox on macOS) first. |
+| `ScrollView` | Claims the full offer on the scrolling axis (finite proposal answers the proposal, `None` answers content intrinsic extent, `0` answers `0`). On the other axis it answers the content's answer clamped to a finite offer, hugging non-filling content. Content is measured with `(viewport, None)` on the non-scrolling and scrolling axes and centered on the non-scrolling axis. |
+| Images | A non-resizable image answers intrinsic size to an unspecified proposal, scales down preserving aspect ratio under a smaller finite proposal, and never scales up. `.resizable()` fills the proposal per `content_mode`. |
+| GPU surfaces, shapes, colors | `StretchAxis::Both`. |
+| Video | `Fit` answers a finite width with that width and aspect-ratio height, stretching horizontally. `Fill` and `Stretch` answer the proposal on both axes. |
 
 A leaf that answers a probe with the proposal instead of its content, on an axis it does not stretch, is a backend bug. It makes every container above it report the proposal, and the failure appears as a stretched card or a leading-parked column far from the leaf.
 
 ## Layout on the backends
 
-A backend applies the Rust placement verbatim. The child's frame is the placement rectangle, and its layout pass receives the placement proposal. Backends do not hand container layout to the platform's layout system: both mainline backends drive containers through `place_layout`. Apple does it from its AppKit and UIKit bridge, Hydrolysis from its renderer tree, and a custom backend built on `waterui-backend-core` follows the same contract.
+A backend applies the Rust placement verbatim. The child's frame is the placement rectangle, and its layout pass receives the placement proposal. Backends do not hand container layout to the platform's layout system: both mainline backends drive containers through `place_layout` (Apple from its AppKit and UIKit bridge, Hydrolysis from its renderer tree), and any custom backend on `waterui-backend-core` follows the same contract. Layout is strictly single-threaded; measuring on another thread is outside the contract.
 
-- **Retained geometry.** With each committed node a backend retains its `PlacedGeometry`: the placement `proposal`, the raw `answer`, the `allocation` and the allocation-local `response_rect`. A node's geometry becomes visible atomically with its placement.
-- **Bridge wrappers.** A wrapper standing in a child's slot (a metadata wrapper, a clip host) lays its content over the whole slot. It never re-centers, re-measures or gravity-packs the content, and it forwards the response query with the same bounds and proposal however many host views the backend builds for it.
-- **The root.** The root proposal is the window's (or scene's) content size, both axes finite. The root is placed at its answer to that proposal and stretched to the window on the axes it declares.
-- **Native leaves.** A backend draws a leaf's intrinsic content in its response rectangle, so drawing and accessibility agree. It never shrinks or moves a platform view to make its accessibility frame come out right; it reports the projected rectangle through the platform's accessibility-frame API and leaves the Rust-assigned allocation in place.
-- **Threading.** Layout is single-threaded. A backend that measures on another thread is outside the contract.
+With each committed node, a backend retains its `PlacedGeometry` (placement `proposal`, raw `answer`, `allocation`, and allocation-local `response_rect`), which becomes visible atomically with the placement. At the root, the proposal is the window's or scene's content size with both axes finite; the root is placed at its answer and stretched to the window on the axes it declares. Bridge wrappers standing in a child slot (metadata wrappers, clip hosts) lay their content over the whole slot without re-centering, re-measuring, or gravity-packing it, and forward response queries with the same bounds and proposal regardless of how many host views they create. Native leaves draw their intrinsic content inside their response rectangle so drawing and accessibility agree: the backend reports that projected rectangle through the platform's accessibility-frame API instead of shrinking or moving the Rust-assigned allocation.
 
 ### Safe area
 
 Safe-area insets are a backend concern applied outside the protocol; they never change a proposal a Rust container sees. The safe area has two regions on each edge: *container* (system bars, display cutouts, the home indicator, window chrome) and *keyboard* (software keyboard and other input-method surfaces).
 
-- **Layout avoids.** A view is laid out clear of every region it does not ignore. `ignore_safe_area` names the regions and edges it ignores, and a stack lays its children out inside what remains.
-- **Paint extends for fills.** A background whose content is a fill (a solid color, a gradient or a material) extends past its frame to the window edge on every edge it touches, through both regions, without moving the content it backs. An `ignore_safe_area` on the fill replaces that default with the regions and edges it names. Any other background, and a fill that is not a background, extends only where it ignores the safe area.
-- **Scroll surfaces.** A scroll surface touching an edge extends under that edge's regions and insets its content by them. When a text field inside it gains focus, it scrolls the minimum distance that brings the field clear of the keyboard.
-- **Chrome.** A navigation, tool or tab bar host extends each bar under the regions of the edge the bar touches. A bar stays docked, so the keyboard covers it rather than lifting it, while the content the host contains is laid out clear of both regions.
-- **Keyboard motion.** A change of the keyboard inset follows the platform's keyboard animation frame by frame. A backend never avoids the keyboard by resizing the window or its rendering surface.
+| Surface | Safe-area rule |
+|---------|----------------|
+| Ordinary layout | Laid out clear of every region it does not ignore. `ignore_safe_area` names ignored regions and edges, and stacks lay children out inside what remains. |
+| Background fills | A fill background (solid color, gradient, or material) extends past its frame to every window edge it touches through both regions without moving its content, unless overridden by `ignore_safe_area`. Other backgrounds, and fills not used as backgrounds, extend only where they ignore the safe area. |
+| Scroll surfaces | A scroll surface touching an edge extends under that edge's regions and insets its content by them. When a text field inside gains focus, it scrolls the minimum distance needed to clear the keyboard. |
+| Navigation, tool, and tab bars | Each bar extends under the regions of the edge it touches and stays docked (the keyboard covers it rather than lifting it), while hosted content lays out clear of both regions. |
+| Keyboard motion | Inset changes follow the platform keyboard animation frame by frame; a backend never avoids the keyboard by resizing the window or rendering surface. |
 
 To opt out on specific edges:
 

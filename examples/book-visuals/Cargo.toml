@@ -7,8 +7,5 @@ publish = false
 [lib]
 crate-type = ["lib"]
 
-[features]
-dev = ["waterui/dynamic_linking"]
-
 [dependencies]
-waterui = { path = "../../waterui", default-features = false, features = ["std", "gpu", "barcode"] }
+waterui = { path = "../../waterui", features = ["std", "gpu", "barcode"] }

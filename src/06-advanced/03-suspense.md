@@ -1,23 +1,26 @@
 # Suspense and async views
 
 > **In this chapter, you will:**
-> - Show a placeholder while a future runs, then swap in the view it produces
-> - Customize the loading view per instance and app-wide
-> - Implement `SuspendedView` to reach the environment from inside the future
-> - Choose between `Suspense`, `ViewExt::task`, `action_async` and `spawn_local` by what should cancel the work
-> - Reload suspended content when its input changes, and know how `water preview` waits for it
+> - Show a loading indicator while a future runs, then swap in the resolved view with `Suspense`
+> - Customize the loading view per instance or via a reusable app helper
+> - Implement `SuspendedView` to read services from `Environment` inside async loaders
+> - Choose between `Suspense`, `.task()`, `.task_for()`, `action_async`, and `spawn_local`
+> - Understand `native-executor` and the opt-in `tokio` runtime feature, plus how `water preview` waits for suspended content
 
-A view body is synchronous, but data usually is not. `Suspense` bridges the two: it renders a loading view immediately, spawns your future on the local executor, and replaces the placeholder with the resolved view when the future completes.
+A view's `body` is synchronous, while network calls, disk reads, and database
+queries are async. `Suspense` handles that boundary: it displays a loading
+placeholder immediately, runs your future on the local UI executor once mounted,
+and swaps in the resolved view when the future finishes.
 
-## The Suspense component
+## The `Suspense` component
 
-`Suspense` lives in `waterui::widget::suspense`. The prelude exports the `suspense()` shorthand but not the struct, so import `Suspense` when you want to call `.loading()` on it.
+`Suspense`, `SuspendedView`, and the `suspense(...)` helper are all in the
+prelude (and also reachable at `waterui::widget::suspense`):
 
 ```rust
-use std::time::Duration;
+use core::time::Duration;
 use waterui::prelude::*;
 use waterui::task::sleep;
-use waterui::widget::suspense::Suspense;
 
 async fn fetch_greeting() -> impl View {
     sleep(Duration::from_millis(800)).await;
@@ -29,26 +32,32 @@ fn greeting() -> impl View {
 }
 
 fn greeting_shorthand() -> impl View {
-    // `suspense` is `Suspense::new`.
+    // `suspense(...)` is identical to `Suspense::new(...)`.
     suspense(fetch_greeting())
 }
 ```
 
-Any `Future<Output = V>` with `V: View` and `'static` implements `SuspendedView`, so a plain `async fn` needs no glue. `waterui::task::sleep` is the executor's async timer; never use `std::thread::sleep` in a future, because futures run on the UI thread.
+Any `'static` `Future<Output = V>` where `V: View` implements `SuspendedView`,
+so plain `async fn` calls work without wrapper code. Use `waterui::task::sleep`
+for delays inside async UI code; never call `std::thread::sleep`, which blocks
+the UI thread and freezes rendering.
 
-Internally `Suspense` creates a `Dynamic` node, sets the loading view into it, spawns the future with `spawn_local`, and sets the resolved view when it completes. The swap replaces that subtree on purpose: the placeholder and the content are different views.
+Under the hood, `Suspense` mounts a `Dynamic` view initialized with the loading
+placeholder and attaches a `TaskHook` that runs the future when the view
+appears. If the view unmounts before the future resolves, the task is cancelled
+instead of running to completion in the background.
 
-## Loading views
+## Customizing the loading view
 
-### Per instance
+`Suspense::new(content)` displays `loading()` (the platform's indeterminate
+progress spinner) by default, so an async screen is never blank out of the box.
 
-`.loading(view)` overrides the placeholder for one `Suspense`. It is declared as `loading<Loading2: View>(self, loading: Loading2) -> Suspense<V, Loading2>`, so any view works and no type annotation is needed:
+Call `.loading(view)` to replace the placeholder with any `View`:
 
 ```rust
-use std::time::Duration;
+use core::time::Duration;
 use waterui::prelude::*;
 use waterui::task::sleep;
-use waterui::widget::suspense::Suspense;
 
 async fn fetch_data() -> impl View {
     sleep(Duration::from_millis(800)).await;
@@ -56,44 +65,22 @@ async fn fetch_data() -> impl View {
 }
 
 fn data_panel() -> impl View {
-    Suspense::new(fetch_data()).loading(text("Loading data..."))
+    Suspense::new(fetch_data()).loading(vstack((loading(), text("Loading data..."))))
 }
 ```
 
-### App-wide
-
-Install a `DefaultLoadingView` in the environment and every `Suspense` without an explicit `.loading()` renders it. `DefaultLoadingView::new` takes any `ViewBuilder`, which includes a `Fn() -> impl View` closure:
+If your application uses a shared branded placeholder everywhere, wrap
+`Suspense::new` in a small helper function:
 
 ```rust
 use waterui::prelude::*;
-use waterui::widget::suspense::DefaultLoadingView;
 
-fn install_loading_view(env: &mut Environment) {
-    env.insert(DefaultLoadingView::new(|| {
-        vstack((loading(), text("Please wait...")))
-    }));
+fn app_suspense<V: SuspendedView>(content: V) -> impl View {
+    Suspense::new(content).loading(vstack((loading(), text("Please wait..."))))
 }
 ```
 
-`loading()` is the platform's indeterminate loading indicator, a `Progress` in its `Loading` style. The framework installs no `DefaultLoadingView` of its own: without one in scope, `Suspense::new` renders an empty view while loading, so install one at the root and no async screen is ever blank. `DefaultLoadingView::from_builder` accepts an already-erased `AnyViewBuilder`. See [the Environment chapter](../02-core/03-environment.md) for where an app builds its `Environment`, and for `.with(...)`, which scopes a different default to one subtree.
-
-`UseDefaultLoadingView` is the sentinel that performs the lookup. `Suspense::new` already uses it; name it only when you need to write the type out:
-
-```rust
-use waterui::prelude::*;
-use waterui::widget::suspense::{Suspense, UseDefaultLoadingView};
-
-async fn content() -> impl View {
-    text("Content")
-}
-
-fn explicit_default() -> impl View {
-    // Identical to `Suspense::new(content())`.
-    Suspense::new(content()).loading(UseDefaultLoadingView)
-}
-```
-
-## Implementing SuspendedView
+## Implementing `SuspendedView`
 
 ```rust,ignore
 pub trait SuspendedView: 'static {
@@ -101,14 +88,15 @@ pub trait SuspendedView: 'static {
 }
 ```
 
-Implement it directly when the future needs environment services: an API client, configuration, a locale. `Suspense` clones the environment when it mounts and hands the clone to `body`, so everything installed above it is reachable:
+Implement `SuspendedView` directly when an async loader needs services from the
+environment, such as an API client, configuration struct, or locale. `Suspense`
+clones the environment at mount time and passes it to `body`:
 
 ```rust
 use waterui::log::warn;
 use waterui::prelude::*;
-use waterui::widget::suspense::{SuspendedView, Suspense};
 
-/// An environment entry the app installs at its root.
+/// An environment entry installed at the app root.
 struct Endpoint(Str);
 
 struct UserLoader {
@@ -119,10 +107,10 @@ impl SuspendedView for UserLoader {
     async fn body(self, env: Environment) -> impl View {
         let Some(endpoint) = env.get::<Endpoint>() else {
             warn!(user_id = self.user_id, "no Endpoint in the environment");
-            return text("Service unavailable").anyview();
+            return AnyView::new(text("Service unavailable"));
         };
-        // A real loader would await an HTTP call against the endpoint here.
-        text(format!("User {} from {}", self.user_id, endpoint.0)).anyview()
+        // A real loader would await an HTTP call against `endpoint.0` here.
+        AnyView::new(text(format!("User {} from {}", self.user_id, endpoint.0)))
     }
 }
 
@@ -131,24 +119,31 @@ fn profile() -> impl View {
 }
 ```
 
-A future that needs no environment does not need the trait at all; the blanket implementation covers it.
+When two return branches produce different view types, wrap them in `AnyView::new`
+(or `OneOf2::A` / `OneOf2::B` when you want to avoid boxing). If a loader does
+not read from `Environment`, skip the trait and pass an `async fn` or `async`
+block directly.
 
 ## Failures are views too
 
-`Result<V, E>` implements `View` when both sides do, so a fallible load can resolve to the `Result` itself. `waterui::widget::error::Error` wraps any `std::error::Error + 'static` and renders through the `DefaultErrorView` in the environment:
+`Result<V, E>` implements `View` whenever both `V` and `E` implement `View`.
+Because `waterui::Error` (re-exported from `anyhow::Error`) and `std::io::Error`
+implement `Display`, wrap them in `ErrorView` via `ResultExt::default_error_view`
+or `ResultExt::error_view` so a failed future resolves straight to a view:
 
 ```rust
+use waterui::Error;
 use waterui::prelude::*;
-use waterui::widget::error::Error;
-use waterui::widget::suspense::Suspense;
 
-async fn fetch_status() -> Result<String, std::io::Error> {
-    Err(std::io::Error::other("server unreachable"))
+async fn fetch_status() -> Result<String, Error> {
+    Err(Error::msg("server unreachable"))
 }
 
-async fn status_view() -> Result<Text, Error> {
-    let status = fetch_status().await.map_err(Error::new)?;
-    Ok(text(status))
+async fn status_view() -> impl View {
+    fetch_status()
+        .await
+        .map(text)
+        .error_view(|err| text(format!("Could not load status: {err}")))
 }
 
 fn status() -> impl View {
@@ -156,31 +151,56 @@ fn status() -> impl View {
 }
 ```
 
-A failed load then looks like every other failure in the app. Like the loading view, the error view is yours to install: with no `DefaultErrorView` in scope, an `Error` renders as an empty view. [Error handling](04-error-handling.md) covers how to shape it.
+See [Error handling](04-error-handling.md) for `ErrorView`, `error_view`, and
+`ResultExt`.
 
-## Suspense, `.task()`, `action_async` or `spawn_local`?
+## Choosing between `Suspense`, `.task()`, `.task_for()`, `action_async`, and `spawn_local`
 
-They differ in what ends the work.
+Each async entry point ties work to a different lifetime:
 
-- **`Suspense` detaches its task.** The future runs to completion even if the user navigates away before it resolves. That is fine for a read and wrong for anything with side effects.
-- **`ViewExt::task(future)`** takes a `Future<Output = ()>`, spawns it on the local executor at once and retains the handle on the view (`Metadata<Retain>`). Dropping the view drops the handle, and dropping the handle cancels the future. Use it when the view already exists and the async work only fills in reactive state.
-- **`Button::action_async(handler)`** takes a handler that returns a future, with the same extractors as `.action()`. Each press spawns the future on the local executor and detaches it, so it outlives the button.
-- **`waterui::task::spawn_local`** is the free-standing form, for a handler that has no async variant. The returned handle cancels the future when dropped, so a fire-and-forget task must end in `.detach()` or it dies immediately. That pair is exactly what `action_async` does for you.
+| API | When it starts | When it cancels | Typical use |
+|---|---|---|---|
+| `Suspense::new(fut)` | When the view mounts | When the view unmounts | Placeholder view swapped for a loaded view |
+| `.task(handler)` | When the view appears | When the view disappears | Filling reactive bindings for an already-mounted view |
+| `.task_for(&key, handler)` | When the view appears, and on every distinct change to `key` | On the next change to `key`, or when the view disappears | Keyed live search or detail fetches tied to a signal |
+| `Button::action_async(handler)` | When the button is pressed | Never (detached) | Mutations that should finish even if the user navigates away |
+| `waterui::task::spawn_local(fut)` | Immediately when called | When its returned task handle is dropped (unless `.detach()` is called) | Ad-hoc async work inside a sync handler |
+
+Both `.task(...)` and `.task_for(&key, ...)` take extractor handlers (not bare
+futures) and only run once the view mounts, so building and discarding a view
+never starts background work:
 
 ```rust
-use std::time::Duration;
+use core::time::Duration;
 use waterui::prelude::*;
 use waterui::task::sleep;
 
 fn status_view() -> impl View {
     let status: Binding<Str> = binding("Loading...");
-    let sink = status.clone();
 
-    // Cancelled when this view is dropped.
-    text!("{status}").task(async move {
-        sleep(Duration::from_millis(500)).await;
-        sink.set(Str::from("Ready"));
-    })
+    // Runs when mounted; cancelled automatically on unmount.
+    text!("{status}")
+        .task(|State(status): State<Binding<Str>>| async move {
+            sleep(Duration::from_millis(500)).await;
+            status.set(Str::from("Ready"));
+        })
+        .state(&status)
+}
+
+fn keyed_loader(user_id: &Binding<u32>) -> impl View {
+    let summary: Binding<Str> = binding("Waiting...");
+
+    // Cancels the previous fetch and starts a new one whenever `user_id` changes.
+    text!("{summary}")
+        .task_for(
+            user_id,
+            |id: u32, State(summary): State<Binding<Str>>| async move {
+                summary.set(Str::from(format!("Loading user {id}...")));
+                sleep(Duration::from_millis(200)).await;
+                summary.set(Str::from(format!("Loaded user {id}")));
+            },
+        )
+        .state(&summary)
 }
 
 fn refresh_button() -> impl View {
@@ -189,7 +209,7 @@ fn refresh_button() -> impl View {
     vstack((
         text!("{status}"),
         button("Refresh")
-            // Detached: keeps running if the button goes away.
+            // Detached: keeps running even if this button leaves the screen.
             .action_async(|State(status): State<Binding<Str>>| async move {
                 status.set(Str::from("Refreshing..."));
                 sleep(Duration::from_millis(500)).await;
@@ -200,19 +220,54 @@ fn refresh_button() -> impl View {
 }
 ```
 
-Reach for `Suspense` when the placeholder is a different view from the result, `.task()` when the work belongs to a view that is already on screen, and `action_async`, or `spawn_local(..).detach()` from another handler, when a user action starts work that should outlive the view that started it.
+## Executors and the opt-in `tokio` feature
 
-Two limits apply to all of them. Futures run on the UI thread's local executor, so they may hold non-`Send` state such as a `Binding` but must never block. CPU-bound work goes to `waterui::task::spawn`, which runs a `Send` future on a background executor; a `Binding` is not `Send`, so await the handle `spawn` returns from a local task and write the result there. And the local executor is installed only when the backend mounts the app's view, so calling `spawn_local` from `main` or while building a store panics with "Local executor not set"; because `.task()` spawns the moment it is called, the same holds for `.task()` called outside a view function. `Suspense` spawns from its body, `.task()` from the view function that calls it, and handlers when an event fires, all after mount, which is why they are the right places to start async work. [The reactive chapter](../02-core/02-reactive.md) covers the bindings these tasks write to.
+Local tasks (`Suspense`, `.task`, `.task_for`, `action_async`, `spawn_local`)
+run on the UI thread's `LocalExecutor`, so they can capture non-`Send` handles
+like `Binding<T>` directly without locking, and they must never block. Heavy
+CPU work belongs on `waterui::task::spawn`, which runs a `Send` future on the
+global background executor; await its handle from a local task and write the
+result into your `Binding` there.
 
-## Reloading when the input changes
+Backends install the local executor when mounting your app's view tree, after
+`main` and initial store construction have run. Calling `spawn_local` earlier
+panics with `"Local executor not set"`. Because `Suspense`, `.task`,
+`.task_for`, and event handlers all run after mount, starting async work there
+always sees a live executor.
 
-`Suspense` resolves once. When the input identity changes, a different user id or a different document, the correct result is a new `Suspense` instance, placeholder included. That is one of the few cases where `watch` is the right tool:
+By default, WaterUI uses `native-executor` 0.8, which bridges directly to OS
+event loops (Grand Central Dispatch on Apple platforms, the main looper on
+Android, microtasks on WebAssembly, and a thread-pool polyfill on desktop
+targets without a built-in system executor). Structured concurrency applies to
+every spawn: dropping a task handle cancels it unless you await it or call
+`.detach()`.
+
+If your dependencies require a Tokio runtime (for example `reqwest`, `sqlx`, or
+`tonic`), enable the opt-in `tokio` feature on `waterui` (unsupported on
+`wasm32`):
+
+```toml
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+waterui = { version = "0.6", features = ["tokio"] }
+```
+
+With `tokio` enabled, WaterUI installs a multi-thread Tokio runtime (with I/O
+and timer drivers) as the global executor and enters its context on each
+backend's main thread so Tokio APIs work inside local UI tasks too. If your
+binary already creates its own Tokio runtime, register its handle before
+launching the backend via `waterui::task::set_tokio_handle(handle)`, or fetch
+WaterUI's active handle with `waterui::task::tokio_handle()`.
+
+## Reloading when input identity changes
+
+A single `Suspense` resolves once. When the input identity changes (a different
+user ID or document) and you want to show the loading placeholder again while
+re-fetching, wrap `Suspense` inside `watch`:
 
 ```rust
-use std::time::Duration;
+use core::time::Duration;
 use waterui::prelude::*;
 use waterui::task::sleep;
-use waterui::widget::suspense::Suspense;
 
 async fn load_name(id: u32) -> String {
     sleep(Duration::from_millis(300)).await;
@@ -226,17 +281,19 @@ fn user_profile(user_id: Binding<u32>) -> impl View {
 }
 ```
 
-`watch` replaces its whole child subtree and discards any state the subtree owned. That is what you want here and rarely elsewhere: for a changing scalar use `text!` or a signal-taking input, and for a changing set of rows use `ForEach` or `List`. If the screen owns editable fields, create those bindings above the `watch` so they survive a reload.
+When you want to keep the existing view on screen and only update bindings as
+the key changes, prefer `.task_for(&user_id, ...)` over `watch` + `Suspense`,
+since `watch` rebuilds its entire child subtree.
 
 ## Nesting
 
-Inner content can suspend again, so each region appears as soon as its own data lands:
+Suspended views can resolve to views containing nested `Suspense` boundaries so
+each region renders as soon as its own data arrives:
 
 ```rust
-use std::time::Duration;
+use core::time::Duration;
 use waterui::prelude::*;
 use waterui::task::sleep;
-use waterui::widget::suspense::Suspense;
 
 fn feed() -> impl View {
     Suspense::new(async {
@@ -257,14 +314,22 @@ fn feed() -> impl View {
 
 ## Suspense in `water preview`
 
-A preview capture would otherwise photograph the loading view. Each `Suspense` therefore records that it owes content from the moment it mounts, and clears the entry after the resolved view has been swapped in. `water preview` waits for every owed entry before capturing, up to a deadline of 10 seconds by default. If a future never resolves, the preview fails rather than hanging, naming each entry as `Suspense` followed by the full type name of its content in parentheses, so you can tell which loader is late. Raise the deadline with `--content-timeout <SECONDS>`, which takes any positive number of seconds:
+Without coordination, a preview screenshot would capture the loading spinner.
+Each `Suspense` registers an entry in the environment's `ContentLedger` on
+mount and fulfills it right after swapping in the resolved view. `water preview`
+waits until every owed entry completes, with a default deadline of 10 seconds.
+If a future never finishes, the preview fails loudly and reports the waiting
+`Suspense` type name. Pass `--content-timeout <SECONDS>` to extend the deadline
+when needed:
 
 ```bash
 water preview my_view --platform macos --path ./app --output preview.png --content-timeout 30
 ```
 
-The deadline exists to catch a load that never lands. When a future is slow only because it does real network work, give the preview a deterministic input instead of raising the number. [The preview chapter](../07-tools/01-preview.md) covers the rest of the command.
+Prefer feeding deterministic mock data to `#[preview]` functions rather than
+waiting on live network endpoints. See [the preview chapter](../07-tools/01-preview.md).
 
 ---
 
-Next: [Error handling](04-error-handling.md), where the `Error` you just rendered inside a suspended view gets its presentation layer.
+Next: [Error handling](04-error-handling.md), covering `waterui::Error`,
+`ErrorView`, `ResultExt`, and contract violations.

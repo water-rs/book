@@ -2,19 +2,21 @@
 
 > **In this chapter, you will:**
 > - Record fills, strokes, shadows, images, and text on a `Canvas`
-> - Bind any operand to a signal so a change updates one command, not the whole drawing
-> - Scope state with `clip`, `transform`, and `layer` closures instead of save and restore
-> - Re-record part of a canvas with `scope` and `each`, and reuse constant artwork as a `Drawing`
-> - Size a canvas and give it an accessible name, then build a live clock
+> - Bind operands to reactive signals so changes update a single command in place
+> - Scope clips, transforms, and layers with closures, and re-record subregions with `scope` and `each`
+> - Wire raw input, IME caret queries, and child accessibility elements on a canvas
+> - Reuse static artwork as a `Drawing`, then build a live clock
 
-`Canvas` is WaterUI's 2D vector drawing view. It is not an immediate-mode surface: the closure you hand to `Canvas::new` records a retained list of commands, and whichever renderer draws the screen around it draws that recording (a Core Animation layer tree on Apple platforms, Hydrolysis's own engine elsewhere). The canvas itself has no engine, no `wgpu` handle, and no per-frame callback. If you need your own pipeline, use [`GpuContentView`](02-gpu-surface.md) instead.
+`Canvas` is WaterUI's retained 2D vector drawing view. Rather than calling a paint callback on every frame, the closure you pass to `Canvas::new` records a command list once. Whichever renderer draws the screen around the canvas draws that recording (Core Animation layers on Apple platforms, the Cherenkov engine elsewhere). The canvas carries no `wgpu` handle and no per-frame draw callback. When you need custom pipelines or compute passes, use [`GpuView`](02-gpu-surface.md) instead.
 
-The canvas lives in `waterui::canvas`, which requires the `canvas` feature of the `waterui` crate (it is not on by default):
+The retained canvas lives in `waterui::canvas`, enabled by default through the `canvas` feature of `waterui`. If you turn default features off, add `canvas` back in `Cargo.toml`:
 
 ```toml
 [dependencies]
-waterui = { version = "0.5", features = ["canvas"] }
+waterui = { version = "0.6", default-features = false, features = ["canvas"] }
 ```
+
+This built-in `waterui::canvas` module is part of `waterui-graphics` and records Cherenkov commands directly. Do not confuse it with the separate `waterui-canvas` crate (`water-rs/canvas`), which is a standalone immediate-mode 2D canvas wrapper.
 
 ## A first canvas
 
@@ -38,19 +40,15 @@ fn badge() -> impl View {
 }
 ```
 
-`Canvas::new` takes a `'static` `FnOnce(&mut Cx)`. `Cx` is the recording context: each method (`fill`, `stroke`, `shadow`, `image`, `text`, `draw`, and the scoping closures) appends one retained command. Coordinates are points, with the origin at the top-left corner of the canvas box.
+`Canvas::new` accepts a `'static` `FnOnce(&mut Cx)`. Each method on `Cx` (`fill`, `stroke`, `shadow`, `image`, `image_sampled`, `text`, `glyphs`, `draw`, and the scoping closures) appends one retained command. Coordinates are logical points with `(0, 0)` at the top-left corner of the canvas box.
 
-Three properties define the model:
+Your closure runs once per mounted canvas instance and the recording stays alive until unmount. Every command operand accepts either a plain value or a signal via `Operand<T>`, so a `Rect`, a `Color`, a `Binding<Circle>`, and `binding.map(...)` all fit the same slot. When a bound signal changes, only that operand of that command updates in place (animating if the change carries an animation). Nothing re-records and your closure never runs again.
 
-- **The closure runs once** per mounted instance. What it records lives until the canvas unmounts.
-- **Every operand takes a value or a signal.** A `Rect`, a `Color`, a `StrokeStyle`, a `Binding<Circle>`, and `binding.map(...)` are all accepted in the same position (the operand type is `Operand<T>`).
-- **A signal stays bound.** When it changes, that one operand of that one command updates in place, animated if the change carries an animation. Nothing re-records and your closure does not run again.
-
-Because the closure runs once, never read a signal with `.get()` to feed a command. Pass the signal, or `signal.map(...)`, and let the recording bind to it. The [reactive chapter](../02-core/02-reactive.md) covers `Binding`, `Computed`, and `map`.
+Because the closure runs once, do not call `.snapshot()` on a signal inside it. Pass the signal itself, or derive a new signal with `.map(...)`, so the recording stays subscribed. See [the reactive chapter](../02-core/02-reactive.md) for `Binding`, `Computed`, and `map`.
 
 ## Shapes
 
-`fill` and `stroke` take a shape. The shapes live in `waterui::canvas`:
+`fill` and `stroke` take any shape from `waterui::canvas` (plus `Rect` from `waterui::layout`):
 
 | Type | Constructor |
 |------|-------------|
@@ -61,7 +59,7 @@ Because the closure runs once, never read a signal with `.get()` to feed a comma
 | `Line` | `Line::new(start, end)` |
 | `Path` | `Path::builder()` ... `.build()` |
 
-A `Path` is built by chaining `PathBuilder` calls: `move_to`, `line_to`, `quad_to(control, to)`, `cubic_to(c1, c2, to)`, `arc(center, (rx, ry), start, sweep)`, `close`, and `fill_rule(FillRule::EvenOdd)`. Angles are radians and `sweep` is clockwise; an arc sweeps at most one full turn. A finished `Path` is immutable and cheap to clone.
+Build a `Path` by chaining `PathBuilder` methods: `move_to`, `line_to`, `quad_to(control, to)`, `cubic_to(c1, c2, to)`, `arc(center, (rx, ry), start, sweep)`, `close`, and `fill_rule(FillRule::EvenOdd)`. `arc` takes `Angle` values for `start` and `sweep` (clockwise in canvas space, at most one full turn). A finished `Path` is immutable and cheap to clone.
 
 ```rust
 use waterui::canvas::{Canvas, Path, StrokeStyle};
@@ -83,11 +81,11 @@ fn triangle() -> impl View {
 }
 ```
 
-`Path::contains(point)` and `Path::bounds()` answer hit-testing and layout questions without a canvas.
+`Path::contains(point)` and `Path::bounds()` answer hit-testing and bounding-box queries directly, without mounting a canvas.
 
 ## Strokes
 
-`stroke(shape, style, paint)` takes a `StrokeStyle`. `StrokeStyle::new(width)` is a solid stroke with butt caps and miter joins; chain methods to change that.
+`stroke(shape, style, paint)` takes a `StrokeStyle`. `StrokeStyle::new(width)` starts as a solid stroke with butt caps and miter joins; chain methods to customize it.
 
 ```rust
 use waterui::canvas::{Cap, Canvas, Join, Line, StrokeStyle};
@@ -108,16 +106,22 @@ fn dashed_rule() -> impl View {
 }
 ```
 
-`Cap` is `Butt`, `Round`, or `Square`; `Join` is `Miter`, `Round`, or `Bevel`; `miter_limit(limit)` bounds a miter join, and `dash(pattern, offset)` takes alternating dash and gap lengths.
+`Cap` has `Butt`, `Round`, and `Square`; `Join` has `Miter`, `Round`, and `Bevel`; `miter_limit(limit)` caps miter length; and `dash(pattern, offset)` takes alternating dash and gap lengths in points.
 
 ## Paints
 
 The paint operand of `fill` and `stroke` accepts a theme `Color`, a `WorkingColor`, a gradient, or an `ImagePattern`.
 
-- A theme `Color` resolves in the canvas's environment and stays bound to it, so a canvas filled with a theme color follows light and dark mode without any code of yours. `cx.resolve(color)` gives you the same resolution as a `Computed<WorkingColor>` when you need to derive something from it.
-- `WorkingColor` is the renderer's own space: linear Display P3 with straight alpha. `WorkingColor::BLACK`, `WHITE`, and `TRANSPARENT` are constants, and `.with_alpha(a)` replaces the alpha. A color such as `Srgb` converts into one with `.into()`.
-- `LinearGradient::new(start, end)`, `RadialGradient::new(center, radius)` (or `two_point`), and `ConicGradient::new(center, start_angle, end_angle)` take their geometry in the constructor and their stops from `.stop(offset, color)`, where `color` is anything that converts into a `WorkingColor`; `.extend(Extend)` and `.interpolation(Interpolation)` choose edge and blending behavior. `MeshGradient::new(columns, rows, points, colors)` takes every vertex and its color at once; import it from `waterui::canvas`, because the prelude's `MeshGradient` is the gradient view.
-- `Paint::transformed(transform)` places any paint through an `Affine2` without moving the shape it fills. Convert the paint first, for example `Paint::from(gradient).transformed(...)`.
+A theme `Color` resolves against the canvas's environment and stays subscribed to it, so light and dark mode updates happen automatically. Call `cx.resolve(color)` when you want that resolution as a `Computed<WorkingColor>` to build a derived gradient or tint.
+
+`WorkingColor` is the renderer's native color space: linear Display P3 with straight alpha. `WorkingColor::BLACK`, `WorkingColor::WHITE`, and `WorkingColor::TRANSPARENT` are constants, `.with_alpha(a)` replaces alpha, and types like `Srgb` convert with `.into()`.
+
+The canvas gradient types live in `waterui::canvas`:
+
+- `LinearGradient::new(start, end)`, `RadialGradient::new(center, radius)` (or `RadialGradient::two_point`), and `ConicGradient::new(center, start_angle, end_angle)` (with `Angle` values) take stops via `.stop(offset, color)`, where `color` converts into `WorkingColor`. Chain `.extend(Extend)` and `.interpolation(Interpolation)` for edge and blending behavior.
+- `MeshGradient::new(columns, rows, points, colors)` paints a `columns` by `rows` grid of bilinear patches over `(columns + 1) * (rows + 1)` vertices, listed row by row. Call `.smooths_colors(true)` to ease colors across patch boundaries with smoothstep instead of linear interpolation. Import it explicitly from `waterui::canvas`, because the prelude's `MeshGradient` is the standalone gradient view.
+
+Any paint can also transform its own coordinate space through an `Affine2` without moving the shape it fills: `Paint::from(gradient).transformed(transform)`.
 
 ```rust
 use waterui::canvas::{Canvas, LinearGradient, RoundedRect, Shadow};
@@ -143,11 +147,11 @@ fn card_background() -> impl View {
 }
 ```
 
-`cx.shadow(shape, shadow)` is a command of its own: it casts a blurred shadow from a shape, and the shape's own fill is a separate `fill`. `Shadow::new(blur, color)` takes the blur's standard deviation in points and a `WorkingColor`; `.offset(dx, dy)` and `.spread(amount)` displace and grow it. Gradients as views, such as a background, are in [the gradients chapter](06-gradients.md).
+`cx.shadow(shape, shadow)` casts a blurred shadow as its own command, independent of the shape's fill. `Shadow::new(blur, color)` takes the blur standard deviation in points and a `WorkingColor`, with `.offset(dx, dy)` and `.spread(amount)` to displace or expand it. For gradients used directly as views, see [the gradients chapter](06-gradients.md).
 
 ## Clips, transforms, and layers
 
-A canvas has no `save` or `restore`. State is scoped by a closure, and it ends where the closure ends.
+`Canvas` has no `save` or `restore` stack. State is scoped by closures and unwinds automatically when the closure returns.
 
 ```rust
 use waterui::canvas::{Canvas, Circle, Layer, Line, StrokeStyle};
@@ -166,7 +170,7 @@ fn scoped_state() -> impl View {
 
         // Everything inside is moved and rotated together.
         cx.transform(Affine2::translate(160.0, 60.0), |cx| {
-            cx.transform(Affine2::rotate(0.5), |cx| {
+            cx.transform(Affine2::rotate(Angle::radians(0.5)), |cx| {
                 cx.stroke(
                     Line::new(Point::new(-30.0, 0.0), Point::new(30.0, 0.0)),
                     StrokeStyle::new(4.0),
@@ -185,24 +189,23 @@ fn scoped_state() -> impl View {
 }
 ```
 
-- `clip(shape, body)` draws `body` clipped to any shape, including a `Path`.
-- `transform(affine, body)` takes an `Affine2`: `translate(tx, ty)`, `scale(sx, sy)`, `rotate(radians)`, or a hand-built matrix. Nested transforms compose.
-- `layer(layer, body)` isolates `body`, then composites it as one image. `Layer::opacity(o)` sets the opacity; `.blend(BlendMode)` and `.blend_space(BlendSpace)` change how it blends onto what lies beneath. In the overlapping circles above, the layer fades the pair as a unit, so the overlap does not show through.
+- `clip(shape, body)` restricts drawing inside `body` to any shape, including a `Path`.
+- `transform(affine, body)` applies an `Affine2`: `translate(tx, ty)`, `scale(sx, sy)`, `rotate(angle)`, or raw matrix coefficients. Nested transforms compose.
+- `layer(layer, body)` isolates `body` and composites it as a single image. `Layer::opacity(o)` sets opacity, while `.blend(BlendMode)` and `.blend_space(BlendSpace)` control blending against the backdrop. In the overlapping circles above, the layer fades the pair together so the overlap does not double-darken.
 
-A scope's own operand (the clip shape, the transform, the layer) takes a signal too, so `cx.transform(angle.map(Affine2::rotate), |cx| ...)` rotates its whole body when `angle` changes, without re-recording a single command inside it.
+Each scope's own operand also accepts a signal. Writing `cx.transform(angle.map(Affine2::rotate), |cx| ...)` rotates the entire subtree whenever `angle` changes without re-recording any inner command.
 
 ## Images
 
-An image is described, never registered. You build an `ImageSource` from pixels; the target that draws the canvas registers it on first use, holds it while the canvas draws it, and registers it again if its engine is replaced. Cloning an `ImageSource` shares the pixels, and every clone is the same image to the target.
+Images are described declaratively and never manually registered. You build an `ImageSource` from pixels (or decode encoded bytes with `ImageSource::decode` when the `image` feature is enabled). The render target uploads it on first use, keeps it alive while a canvas references it, and re-registers it automatically if the engine restarts. Cloning an `ImageSource` shares the underlying pixel allocation.
 
 ```rust
 use waterui::canvas::{Canvas, ImageSource, PixelBuffer, PixelFormat, Sampling};
-use waterui::graphics::backend::ResourceError;
 use waterui::layout::{Rect, Size};
 use waterui::prelude::*;
 
 /// A 4x4 checkerboard of straight-alpha sRGB pixels.
-fn checkerboard() -> Result<ImageSource, ResourceError> {
+fn checkerboard() -> Result<ImageSource, waterui::Error> {
     let pixels: Vec<u8> = (0..16u32)
         .flat_map(|i| {
             let light = (i % 4 + i / 4) % 2 == 0;
@@ -210,12 +213,12 @@ fn checkerboard() -> Result<ImageSource, ResourceError> {
             [value, value, value, 255]
         })
         .collect();
-    ImageSource::new(PixelBuffer::new(4, 4, PixelFormat::Rgba8, pixels))
+    Ok(ImageSource::new(PixelBuffer::new(4, 4, PixelFormat::Rgba8, pixels))?)
 }
 
 fn pixel_art(image: ImageSource) -> impl View {
     Canvas::new(move |cx| {
-        cx.image(
+        cx.image_sampled(
             image,
             Rect::from_size(Size::new(128.0, 128.0)),
             Sampling::Nearest,
@@ -225,21 +228,23 @@ fn pixel_art(image: ImageSource) -> impl View {
 }
 ```
 
-`ImageSource::new` fails with a `ResourceError` when a dimension is zero or the buffer length does not match. `PixelBuffer::new` assumes straight-alpha sRGB; its public fields (`color_space`, `premultiplied`) cover the other cases, and `PixelFormat::Rgba16F` carries wide-gamut and HDR data. `Sampling::Nearest` keeps hard pixel edges; `Sampling::Linear` is the default.
+`ImageSource::new` returns an error if either dimension is zero or the byte length does not match the format. `PixelBuffer::new` assumes straight-alpha sRGB; set its `color_space` and `premultiplied` fields for other encodings, or use `PixelFormat::Rgba16F` for wide-gamut and HDR pixels.
 
-The image operand is a signal like any other, and passing a signal of images swaps the picture. What the target made of an image is `ImageSource::status()`, a `Computed<ImageStatus>` that reads `Pending` until a target first draws it, then `Ready`, or `Refused` when the image is too large for the device, over the target's image budget, or unreadable. A refused image draws nothing. An `ImagePattern::new(image)` tiles an image as a paint, with `.transform(...)`, `.extend(x, y)`, and `.sampling(...)` to place it.
+`cx.image(image, rect)` draws with bilinear filtering (`Sampling::Linear`). Use `cx.image_sampled(image, rect, Sampling::Nearest)` when you want sharp pixel edges.
 
-`ImageSource` is for pixels you already hold or compute. For bundled files, see [the assets chapter](../04-rich/05-assets.md).
+Because the image operand is a signal, passing a `Binding<ImageSource>` or `Computed<ImageSource>` swaps the image in place. `ImageSource::status()` returns a `Computed<ImageStatus>` that starts as `Pending`, transitions to `Ready` once a target uploads it, or reports `Refused` if the image exceeds device limits or the target's image budget (a refused image draws nothing). To tile an image as a fill or stroke paint, wrap it in `ImagePattern::new(image)` and configure `.transform(...)`, `.extend(x, y)`, and `.sampling(...)`.
+
+`ImageSource` is meant for pixels you compute or decode directly. For bundled app assets, see [the assets chapter](../04-rich/05-assets.md).
 
 ## Text
 
-`cx.text(styled, placement)` draws text that the target lays out with the same text stack every other `Text` view uses, in the canvas's environment: the same fonts, locale, and theme colors. The canvas never measures it. A `TextPlacement` names where the text goes instead:
+`cx.text(styled, placement)` draws text laid out by the host's text stack in the canvas's environment, using the same fonts, locale, and theme colors as every `Text` view. The canvas does not measure text; instead, `TextPlacement` specifies its anchor and wrapping:
 
-- `TextPlacement::at(origin)` anchors the text, leading-aligned and unwrapped.
-- `.aligned(HorizontalAlignment::Center)` aligns the lines and also decides which edge of the text box sits at the origin: leading, center, or trailing.
-- `.width(points)` breaks lines at that width.
+- `TextPlacement::at(origin)` anchors leading-aligned, unwrapped text at `origin`.
+- `.aligned(HorizontalAlignment::Center)` aligns lines and picks which edge of the text box sits on `origin` (leading, center, or trailing).
+- `.width(points)` wraps lines at `points`.
 
-The box is `width` wide, or as wide as its longest line when you give no width, and its top is at the origin's `y`.
+The text box is `width` wide (or as wide as its longest line when unwrapped), with its top edge at `origin.y`.
 
 ```rust
 use waterui::canvas::{Canvas, TextPlacement};
@@ -261,13 +266,15 @@ fn captions() -> impl View {
 }
 ```
 
-Both operands take signals. A new text, or a placement whose alignment or width changed, lays out again; a placement whose origin alone changed just moves the laid-out text, animated when the change carries an animation. Text whose box layout must know before it runs, such as a label that sizes a button, stays a `Text` view placed over the canvas; see [the Text chapter](../03-ui/01-text.md).
+Both operands accept signals. Changing the text, alignment, or width triggers a fresh text layout; changing only the anchor origin moves the existing laid-out text (and animates if the signal change carries an animation). If surrounding layout needs to know the text's dimensions ahead of time, place a normal `Text` view over the canvas instead (see [the Text chapter](../03-ui/01-text.md)).
 
-For glyphs you position yourself, `cx.glyphs(GlyphRun::new(font, size, glyphs), paint)` draws a run exactly as given, in a `Font::system(family)` or a `Font::from_bytes(data, index)`.
+When you position glyphs yourself (for example, in a math typesetter or map renderer), call `cx.glyphs(GlyphRun::new(font, size, glyphs), paint)` with `Font::system(family)` or `Font::from_bytes(data, index)`.
 
 ## Reusable drawings
 
-A `Drawing` is a recording of constants that a canvas draws any number of times. It is `Send` and `Sync`, so a large document can be parsed and recorded off the main thread, and cloning shares the recording. You record it through a `DrawingCx`, whose commands mirror the shape, paint and scope commands of `Cx` but take constants: a shape, any paint that converts into a `Paint` (a `WorkingColor`, a gradient, an `ImagePattern`, but not a theme `Color`), a `&StrokeStyle`, a `&ImageSource` and a `&GlyphRun`. A `DrawingCx` has no `text`, `scope`, `each`, `keep`, clock or size.
+A `Drawing` is an immutable recording of constant commands that any canvas can stamp repeatedly. It is `Send` and `Sync`, so you can parse and record large vector assets on a worker thread, and cloning shares the recording.
+
+`Drawing::record(size, |cx| ...)` hands you a `DrawingCx`, which mirrors `Cx`'s shape, paint, image, glyph, and scope methods for plain constant values (`Paint` values such as `WorkingColor`, gradients, or `ImagePattern`, `&StrokeStyle`, `&ImageSource`, and `&GlyphRun`). Because a `Drawing` is target- and environment-independent, `DrawingCx` omits theme `Color`, `text`, `scope`, `each`, `keep`, clocks, and `size`.
 
 ```rust
 use waterui::canvas::{Canvas, Circle, Drawing, StrokeStyle};
@@ -300,13 +307,13 @@ fn row_of_marks() -> impl View {
 }
 ```
 
-`Drawing::record` panics on a size that is not finite and positive. `Canvas::from(drawing)` shows a drawing as a view of its own size, scaled to fill whatever box layout gives it.
+Passing a non-finite or non-positive size to `Drawing::record` is a contract violation (panicking in debug builds and clamping bad sides to 1 point in release). `Canvas::from(drawing)` turns a `Drawing` directly into a view with its natural `intrinsic_size` and scales it to fill whatever box layout assigns.
 
 ## Changing structure: scope and each
 
-Operand signals cover values that change. When the structure itself depends on a value, a command appears or disappears, two tools re-record locally and nothing else records again.
+Operand signals handle changing values. When the set of commands itself changes (items appear, disappear, or reorder), use `scope` or `each` to re-record only that region.
 
-`cx.scope(signal, body)` records `body` for the current value and records it again, that region only, whenever the signal changes.
+`cx.scope(signal, body)` records `body` for the current value and re-records that subregion on the next frame whenever `signal` changes; multiple updates between frames coalesce into one re-record:
 
 ```rust
 use waterui::canvas::{Canvas, Line, StrokeStyle};
@@ -332,7 +339,7 @@ fn optional_grid(show_grid: Binding<bool>) -> impl View {
 }
 ```
 
-`cx.each(items, key, body)` records `body` once per item of a `Vec`, keyed by `key`. When the collection changes, a new key records, a removed key drops, and moved items reorder, without re-recording the rest. An item whose value changes under the same key updates through the `Computed<T>` its body received. Two items with the same key panic.
+`cx.each(items, key, body)` records `body` once per element of a `Vec`, keyed by `key`. When the list updates, new keys record, removed keys drop, and moved keys reorder without re-recording unchanged entries. Changes to an existing item's value arrive through the `Computed<T>` passed to `body`. Duplicate keys are a contract violation.
 
 ```rust
 use waterui::canvas::Canvas;
@@ -365,32 +372,80 @@ fn bar_chart(bars: Binding<Vec<Bar>>) -> impl View {
 }
 ```
 
-Use `cx.keep(value)` to tie a value to the recording's lifetime. It is dropped when the canvas unmounts, when the enclosing `scope` re-records, or when the `each` item is removed. A hardware source opened for a drawing closes then.
+Call `cx.keep(value)` to tie an arbitrary resource (such as a watcher guard or handle) to the current recording's lifetime. It drops when the canvas unmounts, when its enclosing `scope` re-records, or when its `each` item is removed.
 
-## Time
+## Time and animation
 
-`cx.time()` is a `Computed<Duration>`: the time since the canvas mounted. It advances once per presented frame, and only while something observes it. A live operand derived from it counts, as does a `scope` over it. A canvas that never reads the clock presents no extra frames. `cx.time_until(end)` is the same clock held at `end`. A clock that has reached its end no longer counts as observed, so a canvas whose only clock readers have all reached their ends presents no more frames.
+`Cx` provides four clock signals so you never need a manual `request_next_frame` loop:
 
-There is no `request_next_frame`. To animate, derive an operand from `cx.time()` or from a `Binding` you update.
+- `cx.time()` is a `Computed<Duration>` counting time since mount. It advances once per presented frame while observed and requests no frames when nothing reads it.
+- `cx.time_until(end)` stops at `end` and releases its frame subscription once reached so the host can go idle.
+- `cx.every(interval)` steps on multiples of `interval` (`0`, `interval`, `2 * interval`, ...) and wakes the host only at each step rather than every display refresh.
+- `cx.after(delay)` is a one-shot `Computed<bool>` that flips from `false` to `true` after `delay` and then stops waking the host.
 
-## Size, layout, and accessibility
+`cx.reduce_motion()` exposes the environment's reduced-motion setting as a `Computed<bool>`, and `cx.redraw_handle()` returns a thread-safe `RedrawHandle` when background work needs to wake the canvas.
 
-A canvas with no `intrinsic_size` stretches on both axes and draws into whatever box layout gives it. `cx.size()` returns that box as a `Computed<Size>`, which follows layout, so draw against it with `map`. The closure runs at mount, before the first layout pass, so the size signal reads zero until layout places the canvas and then updates.
+## Input and IME
 
-`intrinsic_size(size)` says what the drawing naturally is: an image's pixel size, a typeset formula's box. With a size, the canvas is content-sized and keeps its aspect ratio when a container names only one axis. The size is itself a signal (`impl IntoComputed<Option<Size>>`), and layout measures again when it changes. Layout panics on a size that is not finite and positive on both axes.
-
-To share the box with code outside the drawing, create a `CanvasSize` first, read its `signal()`, and hand it to the canvas with `Canvas::sized_by(size)`. One `CanvasSize` belongs to one mounted canvas at a time.
-
-A drawing says nothing to a screen reader by itself. Name it:
+For custom interactive surfaces such as a diagram editor or terminal, `Canvas` accepts the same raw input callbacks as [`GpuView`](02-gpu-surface.md):
 
 ```rust
 use waterui::canvas::{Canvas, Circle};
-use waterui::layout::{Point, Size};
+use waterui::graphics::input::{SurfaceInputEvent, SurfaceInputHandling};
+use waterui::layout::{Point, Rect, Size};
+use waterui::prelude::*;
+
+fn interactive_pad() -> impl View {
+    let cursor = Binding::container(Point::new(100.0, 60.0));
+    let writer = cursor.clone();
+
+    Canvas::new(move |cx| {
+        cx.fill(
+            cursor.map(|p: Point| Circle::new(p, 10.0)),
+            Color::srgb(59, 130, 246),
+        );
+    })
+    .intrinsic_size(Size::new(200.0, 120.0))
+    .on_input(move |event| match event {
+        SurfaceInputEvent::PointerMove { position } => {
+            writer.set(Point::new(position.x as f32, position.y as f32));
+            SurfaceInputHandling::Handled
+        }
+        _ => SurfaceInputHandling::Ignored,
+    })
+    .on_ime_caret(|| Some(Rect::new(Point::new(12.0, 12.0), Size::new(2.0, 18.0))))
+}
+```
+
+`Canvas::on_input` receives `&SurfaceInputEvent` in canvas-local logical points. Return `SurfaceInputHandling::Handled` to consume platform shortcuts (such as `Cmd+W` on macOS) instead of letting the host menu process them, or return `()` / `SurfaceInputHandling::Ignored` to keep default platform dispatch. `Canvas::on_ime_caret` returns `Option<Rect>` in canvas-local points so the host positions IME candidate panels beside your text caret. See the [Input section of GPU content](02-gpu-surface.md#input) for the full list of `SurfaceInputEvent` variants.
+
+## Size, layout, and accessibility
+
+Without `intrinsic_size`, a `Canvas` stretches on both axes and fills whatever box layout gives it. `cx.size()` returns that box as a `Computed<Size>`. Because the closure runs at mount before the first layout pass, `cx.size()` reads zero initially and updates as soon as layout places the view.
+
+`intrinsic_size(size)` declares the drawing's natural size in points (an image's pixel dimensions, a typeset formula's box). With an intrinsic size, the canvas becomes content-sized and preserves its aspect ratio when constrained on only one axis. The parameter accepts a signal (`impl IntoSignal<Option<Size>>`), so layout re-measures whenever it changes. Non-finite or non-positive dimensions panic during layout.
+
+To share the laid-out box with code outside the drawing closure, construct a `CanvasSize` first, read its `.signal()`, and pass it to `Canvas::sized_by(size)`. Bind one `CanvasSize` to at most one mounted canvas at a time.
+
+Because vector commands carry no inherent semantics for screen readers, give the canvas accessible names and, where appropriate, child accessibility elements:
+
+```rust
+use waterui::accessibility::AccessibilityRole;
+use waterui::canvas::{AccessibilityElement, Canvas, Circle};
+use waterui::layout::{Point, Rect, Size};
 use waterui::prelude::*;
 
 fn labelled_dot() -> impl View {
     Canvas::new(|cx| {
         cx.fill(Circle::new(Point::new(20.0, 20.0), 16.0), Color::srgb(239, 68, 68));
+        cx.accessibility(
+            AccessibilityElement::new(
+                1,
+                Rect::new(Point::new(4.0, 4.0), Size::new(32.0, 32.0)),
+                AccessibilityRole::Image,
+            )
+            .label("Recording dot"),
+        );
     })
     .intrinsic_size(Size::new(40.0, 40.0))
     .offered_label(Str::from("Recording indicator"))
@@ -398,14 +453,13 @@ fn labelled_dot() -> impl View {
 }
 ```
 
-`offered_label` and `offered_value` are what the drawing itself offers, such as an SVG's title or a formula's spoken mathematics. An `.a11y_label(...)` or `.a11y_value(...)` that the app puts on the view overrides them. See [the accessibility chapter](../06-advanced/05-accessibility.md).
+`offered_label` and `offered_value` supply default accessibility metadata from the drawing itself (like an SVG title or spoken math). An outer `.a11y_label(...)` or `.a11y_value(...)` modifier overrides them. `cx.accessibility(element)` publishes structured child nodes inside the canvas; their bounds automatically follow enclosing `cx.transform` scopes, and their lifetimes follow `scope` and `each`. See [the accessibility chapter](../06-advanced/05-accessibility.md).
 
 ## A clock face
 
-The face and the ticks are recorded once, inside a transform bound to `cx.size()` that keeps them at the center of the box. The two hands are recorded once too, each under a transform bound to `cx.time()`.
+This clock records its face, tick marks, and hands once. A transform bound to `cx.size()` centers the dial on resize, and two transforms bound to `cx.time()` rotate the hands every frame:
 
 ```rust
-use core::f32::consts::TAU;
 use core::time::Duration;
 
 use waterui::canvas::{Cap, Canvas, Circle, Line, StrokeStyle};
@@ -425,7 +479,7 @@ fn clock() -> impl View {
             cx.stroke(face, StrokeStyle::new(3.0), Color::srgb(200, 200, 210));
 
             for tick in 0..12 {
-                cx.transform(Affine2::rotate(tick as f32 * TAU / 12.0), |cx| {
+                cx.transform(Affine2::rotate(Angle::turns(tick as f32 / 12.0)), |cx| {
                     cx.stroke(
                         Line::new(Point::new(0.0, -80.0), Point::new(0.0, -88.0)),
                         StrokeStyle::new(2.0).cap(Cap::Round),
@@ -434,9 +488,9 @@ fn clock() -> impl View {
                 });
             }
 
-            // One turn a minute, advancing every presented frame.
+            // One turn per minute, advancing every presented frame.
             let second =
-                elapsed.map(|time: Duration| Affine2::rotate(time.as_secs_f32() / 60.0 * TAU));
+                elapsed.map(|time: Duration| Affine2::rotate(Angle::turns(time.as_secs_f32() / 60.0)));
             cx.transform(second, |cx| {
                 cx.stroke(
                     Line::new(Point::new(0.0, 8.0), Point::new(0.0, -78.0)),
@@ -445,9 +499,9 @@ fn clock() -> impl View {
                 );
             });
 
-            // One turn an hour.
+            // One turn per hour.
             let minute =
-                elapsed.map(|time: Duration| Affine2::rotate(time.as_secs_f32() / 3600.0 * TAU));
+                elapsed.map(|time: Duration| Affine2::rotate(Angle::turns(time.as_secs_f32() / 3600.0)));
             cx.transform(minute, |cx| {
                 cx.stroke(
                     Line::new(Point::new(0.0, 0.0), Point::new(0.0, -60.0)),
@@ -462,10 +516,8 @@ fn clock() -> impl View {
 }
 ```
 
-The clock counts from the moment it mounts. To show wall-clock time, add the current offset into the day to `time` inside the `map`.
-
-The closure ran once. Three operands change after that: the centering transform when layout resizes the box, and the two hands' transforms every frame.
+The clock starts at zero on mount; to display wall-clock time, add the current time-of-day offset inside each `.map(...)`. Only three operands change after mount: the centering transform on resize and the two hand rotations each frame.
 
 ## Next
 
-When a canvas is not enough, such as when you need custom render pipelines, compute shaders, or instanced draws, continue to [GPU content with `GpuContentView`](02-gpu-surface.md). Shapes as views, filled and used as clips rather than drawn, are in [the styling chapter](../03-ui/11-styling.md).
+When 2D vector commands are not enough and you need custom render pipelines, compute shaders, or instanced draws, continue to [GPU content with `GpuView`](02-gpu-surface.md). For shape views used as fills and clips in regular UI layouts, see [the styling chapter](../03-ui/11-styling.md).

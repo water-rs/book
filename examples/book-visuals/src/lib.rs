@@ -1,14 +1,13 @@
-use waterui::app::App;
-use waterui::barcode::Barcode;
-use waterui::color::Srgb;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::color::working::from_linear_srgb;
+use waterui::color::{Srgb, Working};
+use waterui::component::list::row;
 use waterui::prelude::*;
-use waterui::preview;
 use waterui::theme::{install_color_signal, installed_color_signal};
 use waterui::{Plugin, Resolvable, contract_violation};
 
-fn working_color(red: f32, green: f32, blue: f32) -> WorkingColor {
-    from_linear_srgb([red, green, blue], 1.0)
+fn working_color(red: f32, green: f32, blue: f32) -> Color {
+    Color::new(Working(from_linear_srgb([red, green, blue], 1.0)))
 }
 
 /// The signal installed for a book-defined color token.
@@ -94,7 +93,7 @@ fn swatch(color: impl Into<Color>, label: &'static str) -> impl View {
 #[preview]
 fn barcode_qr_book_waterui_dev() -> impl View {
     centered_panel(
-        Barcode::qr("https://book.waterui.dev")
+        Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
             .dark_color(Color::srgb(12, 26, 45))
             .light_color(Color::srgb(255, 255, 255))
             .size(300.0, 300.0),
@@ -105,7 +104,7 @@ fn barcode_qr_book_waterui_dev() -> impl View {
 fn barcode_custom_colors() -> impl View {
     centered_panel(
         hstack((
-            Barcode::qr("https://book.waterui.dev")
+            Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
                 .linear_gradient(
                     Color::srgb(0, 108, 255),
                     Color::srgb(255, 62, 122),
@@ -118,7 +117,7 @@ fn barcode_custom_colors() -> impl View {
                 text("Custom colors").headline().foreground(dark_text()),
                 text("Solid, gradient, and quiet-zone colors stay crisp on the GPU.")
                     .foreground(muted_text()),
-                Barcode::code128("WATERUI-BOOK")
+                Barcode::new(BarcodeSymbology::Code128, "WATERUI-BOOK")
                     .dark_color(Color::srgb(22, 103, 82))
                     .light_color(Color::srgb(241, 252, 246))
                     .size(250.0, 92.0),
@@ -135,7 +134,7 @@ fn modifiers_visual_stack() -> impl View {
     centered_panel(
         hstack((
             vstack((
-                text("Modifiers").size(28.0).foreground(dark_text()),
+                text("Modifiers").font_size(28.0).foreground(dark_text()),
                 text("padding -> background -> border -> filter").foreground(muted_text()),
                 text("Order changes what the renderer sees")
                     .padding()
@@ -168,7 +167,9 @@ fn modifiers_visual_stack() -> impl View {
 fn text_typography_sample() -> impl View {
     centered_panel(
         vstack((
-            text("Text and typography").size(28.0).foreground(dark_text()),
+            text("Text and typography")
+                .font_size(28.0)
+                .foreground(dark_text()),
             text("Semantic fonts, explicit colors, and inline emphasis").foreground(muted_text()),
             hstack((
                 text("Title").title().foreground(Color::srgb(21, 76, 170)),
@@ -178,7 +179,9 @@ fn text_typography_sample() -> impl View {
             .spacing(24.0),
             vstack((
                 text("Readable defaults first").headline().foreground(dark_text()),
-                (text("Override only the pieces that ") + text("carry meaning").bold() + ".")
+                (text("Override only the pieces that ")
+                    + text("carry meaning").bold(true)
+                    + ".")
                     .foreground(muted_text())
                     .padding()
                     .background(Color::srgb(238, 243, 252)),
@@ -234,7 +237,7 @@ fn controls_input_sample() -> impl View {
 
     centered_panel(
         vstack((
-            text("Controls").size(28.0).foreground(dark_text()),
+            text("Controls").font_size(28.0).foreground(dark_text()),
             hstack((
                 button("Primary").bordered_prominent().action(|| {}),
                 button("Secondary").bordered().action(|| {}),
@@ -265,7 +268,7 @@ fn forms_data_entry_sample() -> impl View {
 
     centered_panel(
         vstack((
-            text("Form controls").size(28.0).foreground(dark_text()),
+            text("Form controls").font_size(28.0).foreground(dark_text()),
             field("Display name", &name).prompt("Required"),
             toggle("Send release notes", &marketing),
             stepper("Team seats", &seats).range(1..=10),
@@ -311,21 +314,24 @@ fn navigation_stack_sample() -> impl View {
             text("Project").headline().foreground(dark_text()),
             NavigationLink::new("Open details", || {
                 vstack((
-                    text("Details").size(28.0),
+                    text("Details").font_size(28.0),
                     text("This destination is built lazily."),
                 ))
-                .title("Details")
+                .navigation_title("Details")
                 .inline_title()
             }),
             NavigationLink::new("Settings", || {
-                vstack((text("Settings").size(28.0), text("Theme and preview options")))
-                    .title("Settings")
-                    .inline_title()
+                vstack((
+                    text("Settings").font_size(28.0),
+                    text("Theme and preview options"),
+                ))
+                .navigation_title("Settings")
+                .inline_title()
             }),
         ))
         .spacing(14.0)
         .padding()
-        .title("Navigation")
+        .navigation_title("Navigation")
         .large_title(),
     )
 }
@@ -334,14 +340,16 @@ fn navigation_stack_sample() -> impl View {
 fn theme_color_resolver_sample() -> impl View {
     centered_panel(
         vstack((
-            text("Custom color tokens").size(28.0).foreground(dark_text()),
+            text("Custom color tokens")
+                .font_size(28.0)
+                .foreground(dark_text()),
             text("Resolvers keep semantic colors reactive across a subtree.")
                 .foreground(muted_text()),
             hstack((
-                swatch(theme_color::Accent, "Accent"),
+                swatch(theme::color::Accent, "Accent"),
                 swatch(SuccessColor, "Success"),
                 swatch(HighlightColor, "Highlight"),
-                swatch(theme_color::Foreground, "Foreground"),
+                swatch(theme::color::Foreground, "Foreground"),
             ))
             .spacing(16.0),
             text("The view asks for tokens; the environment supplies pixels.")
@@ -364,11 +372,13 @@ fn filter_frosted_gradient() -> impl View {
                 (0.45, working_color(0.18, 0.82, 0.70)),
                 (1.0, working_color(0.98, 0.42, 0.55)),
             ],
-            [0.0, 0.0],
-            [1.0, 1.0],
+            UnitPoint::TOP_LEADING,
+            UnitPoint::BOTTOM_TRAILING,
         ),
         vstack((
-            text("Filtered View").size(44.0).foreground(Color::srgb(255, 255, 255)),
+            text("Filtered View")
+                .font_size(44.0)
+                .foreground(Color::srgb(255, 255, 255)),
             text("blur + brightness + contrast").foreground(Color::srgb(234, 242, 255)),
         ))
         .spacing(10.0)
@@ -381,22 +391,22 @@ fn filter_frosted_gradient() -> impl View {
 
 #[preview]
 fn gradient_mesh() -> impl View {
-    Gradient::mesh(
+    MeshGradient::new(
         3,
         3,
         vec![
-            ([0.0, 0.0], working_color(0.08, 0.23, 0.42)),
-            ([0.5, 0.0], working_color(0.10, 0.62, 0.72)),
-            ([1.0, 0.0], working_color(0.95, 0.43, 0.52)),
-            ([0.0, 0.5], working_color(0.29, 0.17, 0.58)),
-            ([0.5, 0.5], working_color(1.00, 0.86, 0.38)),
-            ([1.0, 0.5], working_color(0.22, 0.78, 0.52)),
-            ([0.0, 1.0], working_color(0.03, 0.08, 0.18)),
-            ([0.5, 1.0], working_color(0.20, 0.40, 0.88)),
-            ([1.0, 1.0], working_color(0.88, 0.20, 0.46)),
+            working_color(0.08, 0.23, 0.42),
+            working_color(0.10, 0.62, 0.72),
+            working_color(0.95, 0.43, 0.52),
+            working_color(0.29, 0.17, 0.58),
+            working_color(1.00, 0.86, 0.38),
+            working_color(0.22, 0.78, 0.52),
+            working_color(0.03, 0.08, 0.18),
+            working_color(0.20, 0.40, 0.88),
+            working_color(0.88, 0.20, 0.46),
         ],
-        true,
     )
+    .smooths_colors(true)
 }
 
 fn book_visual_catalog() -> impl View {
@@ -420,6 +430,6 @@ fn book_visual_catalog() -> impl View {
     ))
 }
 
-pub fn app(environment: Environment) -> App {
-    App::new(book_visual_catalog, environment)
+pub fn app(environment: Environment) -> App<impl Windows> {
+    App::new(environment).window(Window::new("Book Visuals", book_visual_catalog))
 }

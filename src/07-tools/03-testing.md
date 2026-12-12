@@ -3,30 +3,30 @@
 > **In this chapter, you will:**
 >
 > - Write a `#[waterui::test]` that mounts a view and drives it through the accessibility tree
-> - Find elements with `Query`, `Selector`, roles, labels and `a11y_id` identifiers
-> - Tap, type, drag and wait without ever sleeping
-> - Mount a rendered, styled session to sample animation phases and capture images you read by eye
+> - Query elements, run semantic actions, and wait on conditions with frame or wall-clock budgets
+> - Mount a rendered, styled session (`OffscreenApp`) for pointer gestures, animation sampling, FLIP perceptual diffs, and HTML gallery reports
+> - Catch silent reactivity, i18n, layout, and accessibility bugs at compile time with `waterui-lints`
 > - Run the suite with `cargo nextest`
 
-A preview tells you whether a view looks right. A test tells you whether it behaves right, and it does so on every commit without a simulator or a device. `waterui-testing` mounts your view on Hydrolysis's headless runtime and exposes the **accessibility tree** as the test surface: you find a control the way a screen reader would, by role and label, and you operate it with the same actions assistive technology uses.
+A preview shows whether a view looks right. A test verifies that it behaves right on every commit without a simulator or device. `waterui-testing` mounts your view on Hydrolysis's headless runtime and exposes the accessibility tree as the test surface: you locate controls the same way a screen reader does, by role and label, and trigger the same semantic actions assistive technology invokes.
 
-That choice has a consequence worth stating up front. A control you cannot find or operate through this tree is a control a VoiceOver or TalkBack user cannot reach either, so an untestable component is a bug in the component, not a gap in your coverage. See [Accessibility](../06-advanced/05-accessibility.md) for how labels reach the tree.
+That design makes every behavioral test an accessibility check at the same time. A control you cannot find or operate through this tree is unreachable for VoiceOver and TalkBack users as well, so an untestable component points to a defect in the component rather than a limitation of the harness. See [Accessibility](../06-advanced/05-accessibility.md) for how labels reach the tree.
 
-## Set up the dev-dependencies
+## Set up dev-dependencies
 
-Add the harness to the crate that owns the views:
+Add `waterui-testing` to the crate that owns the views:
 
 ```toml
 [dev-dependencies]
-waterui-testing = "0.5"   # the same release line as your `waterui` dependency
-hydrolysis-m3 = "0.3"     # only for rendered tests that need a style package
+waterui-testing = "0.6"   # match your `waterui` release line
+hydrolysis-m3 = "0.4"     # only for styled or offscreen-rendered tests (or `hydrolysis-glass`)
 ```
 
-A style-free semantic test needs no style package. The `#[waterui::test]` macro looks up `waterui-testing` in your `Cargo.toml`, under a renamed key too, and fails to compile with a message naming the crate when it is missing.
+A style-free semantic test needs no style package. The `#[waterui::test]` macro resolves `waterui-testing` from your `Cargo.toml` (including renamed keys) and produces a compile error naming the crate if it is missing.
 
 ## Your first test
 
-The mounting form names a function that takes no arguments and returns a view. The macro mounts it and hands you the session:
+The mounting form names a no-argument function that returns a view. The macro mounts it and passes the session into your test:
 
 ```rust
 use waterui::prelude::*;
@@ -47,15 +47,15 @@ fn greeting_shows_text_and_button(app: &mut SemanticApp) {
 # fn main() {}
 ```
 
-The macro expands to a plain `#[test]`, so do not add one yourself; combining the two is a compile error. The function takes exactly one parameter and returns `()`. The attribute accepts a view path first, then `viewport = (width, height)` in logical points, `theme = <style>` and the bare `offscreen` flag, covered below. Without `viewport` the session is 390 by 844. The session's environment also carries your crate's `i18n/` translation catalog, so localized strings resolve the way they do in the app.
+The macro expands to a standard `#[test]`, so do not stack `#[test]` on top of it. The test function takes one parameter and returns `()` or any `std::process::Termination` type (such as `Result<(), E>`). The attribute accepts an optional view path first, then `viewport = (width, height)` in logical points (default `390x844`), `theme = <style>`, and the bare `offscreen` flag. The macro also installs your crate's `ApplicationResources` and `i18n/` translation catalog so localized strings resolve just as they do in the app.
 
-In the prelude the same attribute is spelled `ui_test`, because a glob import of a macro named `test` would shadow the built-in `#[test]` in every file that imports the prelude. Write it qualified as `#[waterui::test(..)]`.
+In `waterui::prelude`, this macro is named `ui_test` so a glob import never shadows Rust's built-in `#[test]`. Write it qualified as `#[waterui::test(..)]`.
 
-The default session is the **semantic runtime**: a GPU-free pipeline whose accessibility tree comes from the view tree and the widgets' own semantics. It carries no style package, so it answers no geometry. That is enforced by the types: an element resolved from a `SemanticApp` has no `bounds()`, its queries have no pointer gestures, and the compiler tells you so before a test runs.
+The default mount runs on the semantic runtime (`SemanticApp`, an alias for `SessionApp<SemanticRuntime>`): a GPU-free pipeline whose accessibility tree comes from the view tree and widget semantics alone. It carries no style package and computes no layout geometry. The type system enforces this boundary: elements from a `SemanticApp` have no `bounds()` method and their queries have no pointer gestures.
 
 ## Own the state with the manual-mount form
 
-When a test must read or write a `Binding` the view closes over, omit the view path. The function receives the configured `UiBuilder` by value and mounts it in its own body:
+When a test needs to read or mutate a `Binding` that the view closes over, omit the view path. The function receives a configured `UiBuilder` by value and calls `mount` itself:
 
 ```rust
 use waterui::prelude::*;
@@ -63,7 +63,7 @@ use waterui_testing::UiBuilder;
 
 #[waterui::test(viewport = (360, 200))]
 fn stepper_updates_binding(ui: UiBuilder) {
-    let quantity: Binding<i32> = binding(2);
+    let quantity = Binding::i32(2);
     let for_view = quantity.clone();
     let mut app = ui.mount(move || stepper("Quantity", &for_view));
 
@@ -76,35 +76,37 @@ fn stepper_updates_binding(ui: UiBuilder) {
 # fn main() {}
 ```
 
-`UiBuilder::mount` takes an `Fn` closure that builds the view, because the runtime may rebuild it. Clone the bindings in and read the originals with `.snapshot()` afterwards; reading a binding's current value is fine in a test, just never in a view body. Use the mounting form when the view is self-contained and the manual form when the test needs the state.
+`UiBuilder::mount` takes an `Fn` closure because the runtime can rebuild the view tree. Clone bindings into the closure and inspect the originals with `.snapshot()` in test code (never inside a view body).
 
-The same builder is available outside the macro as `waterui_testing::ui()`, with `.viewport(w, h)`, `.scale_factor(f)` and `.environment(env)` to configure the session. It does not install the translation catalog the macro adds. Tests may be `async fn`; the macro blocks on them until they finish.
+You can also construct the builder directly outside the macro with `waterui_testing::ui()`, configuring `.viewport(w, h)`, `.scale_factor(f)`, `.hdr(bool)`, `.theme(style)`, `.with(service)`, and `.install(plugin)`. `.with` and `.install` layer services and plugins additively onto the session environment without discarding earlier entries. Direct `ui()` calls do not automatically install your crate's `catalog!()` unless you add `.install(waterui::catalog!())`. Test functions may be `async fn`; the macro runs them to completion via `waterui_testing::block_on`.
 
 ## Find elements
 
-`app.query()` returns a `Query`. Every method narrows it, and a terminal method resolves it:
+`app.query()` returns a `Query`. Chain narrowing filters, then finish with a terminal method:
 
 | Narrowing | Matches |
 |---|---|
-| `.role(Role::BUTTON)` | the accessibility role (`BUTTON`, `LABEL`, `TEXT_INPUT`, `SWITCH`, `SLIDER`, `LIST_ITEM`, `DIALOG` and more) |
-| `.label("Wi-Fi")` / `.label_contains("Wi-")` | the accessible label, exact or by substring |
-| `.identifier("settings.wifi")` | the identifier set by `.a11y_id(..)` |
-| `.value("42")` / `.value_contains("4")` | the node's value |
-| `.placeholder(..)` / `.placeholder_contains(..)` | a text field's placeholder |
-| `.enabled(bool)`, `.selected(bool)`, `.checked(bool)`, `.mixed()`, `.expanded(bool)`, `.busy(bool)` | state |
-| `.hidden(true)` | hidden nodes, which every query skips by default |
-| `.content_type(ContentType)` | a text field's content type (`waterui_testing::ContentType`) |
-| `.within(&element)` / `.children_of(&element)` | only inside a previously resolved element |
+| `.role(Role::BUTTON)` | Accessibility role (`BUTTON`, `LABEL`, `TEXT_INPUT`, `SWITCH`, `SLIDER`, `LIST_ITEM`, `DIALOG`, and more) |
+| `.label("Wi-Fi")` / `.label_contains("Wi-")` | Accessible label, exact or substring |
+| `.identifier("settings.wifi")` | Identifier attached with `.a11y_id(..)` |
+| `.value("42")` / `.value_contains("4")` | Node value, exact or substring |
+| `.placeholder(..)` / `.placeholder_contains(..)` | Text field placeholder |
+| `.enabled(bool)`, `.selected(bool)`, `.checked(bool)`, `.mixed()`, `.expanded(bool)`, `.busy(bool)` | Interaction state |
+| `.hidden(true)` | Hidden nodes (excluded by default) |
+| `.content_type(ContentType)` | Text field content type (`waterui_testing::ContentType`) |
+| `.within(&element)` / `.children_of(&element)` | Descendants or direct children of a resolved element |
 
 | Terminal | Result |
 |---|---|
-| `.assert_exists()`, `.assert_not_exists()`, `.assert_ui_focus()` | panics with a description of the selector and its candidates |
+| `.assert_exists()`, `.assert_not_exists()`, `.assert_ui_focus()` | Panics at your call site (`#[track_caller]`) with selector details and nearest candidates |
 | `.exists()` | `bool` |
-| `.single()` | the one `ElementRef`; panics when zero or several match |
-| `.optional()` | `Option<ElementRef>`; panics when several match |
-| `.all()` | an `ElementSet` with `len()`, `is_empty()`, `iter()` and indexing by position or `NodeId` |
+| `.single()` | The single matching `ElementRef`; panics on zero or multiple matches |
+| `.optional()` | `Option<ElementRef>`; panics on multiple matches |
+| `.all()` | An `ElementSet` with `len()`, `is_empty()`, `iter()`, and indexing by position or `NodeId` |
 
-Most controls are reachable by role and label, because the framework requires every control to carry one. When a view has no natural label, tag it. The identifier is also exposed to `XCUITest` and Android automation, so it is not test-only scaffolding:
+Every terminal, interaction, and wait method on `Query` carries `#[track_caller]`. When an assertion fails, the panic points directly to the line in your test file and prints the selector, the nearest candidate nodes in the accessibility tree, and (for waits) how many frames and how much time elapsed.
+
+Most controls are reachable by role and label because WaterUI requires labels on controls. Even a control whose label is visually hidden with `.hide_label()` still matches by label text. When a view has no natural label, tag it with `.a11y_id(..)`; the same identifier is exposed to `XCUITest` and Android automation:
 
 ```rust
 use waterui::prelude::*;
@@ -114,7 +116,7 @@ fn settings_row(enabled: &Binding<bool>) -> impl View {
 }
 ```
 
-A resolved `ElementRef` keeps a snapshot of its node. `element.node()` returns a `NodeSnapshot` with `role()`, the text accessors `label()`, `identifier()`, `value()` and `placeholder()` (each an `Option<&str>`), `enabled()`, `checked()`, `expanded()` and `children()`, so you can assert on state directly:
+A resolved `ElementRef` holds a snapshot of its node. `element.node()` returns a `NodeSnapshot` with `role()`, text accessors (`label()`, `identifier()`, `value()`, `placeholder()`), state accessors (`enabled()`, `checked()`, `expanded()`), and `children()`:
 
 ```rust
 use waterui::prelude::*;
@@ -132,11 +134,11 @@ fn submit_reports_disabled(app: &mut SemanticApp) {
 # fn main() {}
 ```
 
-An element handle is tied to the tree revision it came from. After an interaction rebuilds the tree, resolve it again: driving a stale handle panics with a message telling you to re-query. Chaining from `app.query()` each time, as the examples here do, always resolves against the current tree.
+Each `ElementRef` is pinned to the tree revision that produced it. If a subsequent interaction rebuilds the tree, driving a stale handle panics and tells you to re-query. Chaining from `app.query()` resolves against the latest tree every time.
 
 ## Interact
 
-Interactions return `()` and panic when the runtime reports the accessibility action unhandled, so the call itself is the assertion. A `tap()` on a disabled or missing element fails the test on the spot:
+Semantic interactions return `()` and panic immediately if the runtime reports the accessibility action unhandled, so calling `.tap()` on a disabled or missing control fails the test on the spot:
 
 ```rust
 use waterui::prelude::*;
@@ -152,7 +154,6 @@ fn name_form() -> impl View {
 
 #[waterui::test(name_form)]
 fn typing_updates_the_summary(app: &mut SemanticApp) {
-    // Test strings that include Chinese also include Japanese and Korean.
     for name in ["你好,世界", "こんにちは世界", "안녕하세요 세계"] {
         app.query().role(Role::TEXT_INPUT).label("Name").set_text(name);
         app.query().label(format!("Saved: {name}")).assert_exists();
@@ -161,30 +162,30 @@ fn typing_updates_the_summary(app: &mut SemanticApp) {
 # fn main() {}
 ```
 
-| Call | Dispatches |
+| Call | Accessibility action |
 |---|---|
-| `.tap()` | the click action |
-| `.focus()` | focus |
-| `.set_text("..")` | replaces a text field's contents |
-| `.increment()` / `.decrement()` | a stepper or slider step |
-| `.scroll_down()` | a scroll action |
-| `.expand()` / `.collapse()` | the expand and collapse actions; no Hydrolysis widget advertises them yet, so today these calls fail as unhandled |
+| `.tap()` | Click |
+| `.focus()` | Focus |
+| `.set_text("..")` | Replace text field contents |
+| `.increment()` / `.decrement()` | Step a stepper or slider |
+| `.scroll_down()` | Scroll |
+| `.expand()` / `.collapse()` | Expand or collapse (fails as unhandled until a widget advertises these actions) |
 
-For input with no element to address, the session offers `app.text_input("..")`, `app.press_named_key("Tab")` and `app.press_character_key("a")`, plus `press_named_key_with` and `press_character_key_with`, which take `Modifiers`. Each `press` call is a full key stroke, press then release. To hold a key across calls, use `key_down(KeyCode, Modifiers)` and `key_up(KeyCode, Modifiers)`. `KeyCode` and `Modifiers` are re-exported from `waterui_testing`.
+For session-level keyboard and text input without a specific element target, call `app.text_input("..")`, `app.press_named_key("Tab")`, or `app.press_character_key("a")` (plus `press_named_key_with` and `press_character_key_with` when passing `Modifiers`). Each `press_*` call dispatches a full press-and-release keystroke so behavior matches across semantic and rendered runtimes. To hold a key across calls, use `key_down(KeyCode, Modifiers)` and `key_up(KeyCode, Modifiers)`. Both `KeyCode` and `Modifiers` are re-exported from `waterui_testing`.
 
-After every interaction the session settles: it pumps until no input is queued, no spawned work is pending and no animation or patch is scheduled, for at most one second of virtual time. You do not wait for a tap to take effect. The flip side is that a tap which starts a transition returns after the transition has finished; [sampling animation phases](#sample-animation-phases-with-pump_for) covers how to land inside one.
+After every interaction, the session automatically settles: it pumps until no input is queued, no spawned work is pending, and no animation or tree patch is scheduled (up to one second of virtual time). You never sleep after a tap. If a tap starts a transition and you want to observe frames in the middle of that transition rather than after it completes, see [Sample animation phases with `pump_for`](#sample-animation-phases-with-pump_for).
 
 ### Pointer gestures
 
-Taps by accessibility action do not go through gesture recognizers. To test a drag, a hover or a magnify gesture you need real coordinates, which only the rendered runtime has (next section). On an `OffscreenApp` the query gains `hover()`, `hover_at(nx, ny)`, `tap_at(nx, ny)`, `drag_between(fx, fy, tx, ty)`, `drag_by(dx, dy)`, `drag_by_with(dx, dy, options)` and `magnify(factor)`. The coordinates of `hover_at`, `tap_at` and `drag_between` are normalized, from 0 to 1 inside the element; `drag_by` takes a delta in points from the element's center. `DragOptions` paces a drag:
+Accessibility actions bypass pointer gesture recognizers. To test drags, hover states, secondary clicks, file drops, or pinch-to-magnify, mount a rendered `OffscreenApp` (next section). On `OffscreenApp`, `Query` adds `hover()`, `hover_at(nx, ny)`, `tap_at(nx, ny)`, `drag_between(fx, fy, tx, ty)`, `drag_by(dx, dy)`, `drag_by_with(dx, dy, options)`, and `magnify(factor)`. Normalized coordinates run from `0.0` to `1.0` inside the element's bounds; `drag_by` takes a delta in logical points from the element's center:
 
 ```rust,ignore
 use waterui::prelude::*;
-use waterui_testing::{DragOptions, Role, Styled, UiBuilder};
+use waterui_testing::{DragOptions, Role, UiBuilder};
 
 #[waterui::test(theme = hydrolysis_m3::Material3::defaults(), viewport = (360, 200))]
-fn slider_follows_a_drag(ui: UiBuilder<Styled<hydrolysis_m3::Material3>>) {
-    let volume: Binding<f64> = binding(0.5);
+fn slider_follows_a_drag(ui: UiBuilder) {
+    let volume = Binding::f64(0.5);
     let for_view = volume.clone();
     let mut app = ui.mount_offscreen(move || slider("Volume", &for_view));
 
@@ -199,11 +200,20 @@ fn slider_follows_a_drag(ui: UiBuilder<Styled<hydrolysis_m3::Material3>>) {
 }
 ```
 
-`with_frame_per_step(true)` pumps one frame between samples so a recognizer sees a real motion timeline, with velocity, instead of every sample arriving at once. The default is six steps with a mouse pointer and no frame between samples. `.with_pointer(PointerKind::Touch)` dispatches the drag as a finger. Scroll views claim touch drags only once `app.set_touch_scroll_config(..)` has supplied the platform's touch parameters, such as Hydrolysis's `TouchScrollConfig::android_default()`. Without it, a touch drag still dispatches but no scroll view claims it.
+`with_frame_per_step(true)` pumps one frame between samples so gesture recognizers observe motion velocity instead of receiving every point in a single tick. The default is six steps with a mouse pointer and no intermediate frame pumps; `.with_pointer(PointerKind::Touch)` dispatches touch events instead. Scroll views claim touch drags only after `app.set_touch_scroll_config(..)` provides platform scroll parameters (such as Hydrolysis's `TouchScrollConfig::android_default()`).
+
+On `OffscreenApp` itself, you can also send viewport-coordinate input directly: `tap_at`, `scroll_at`, `hover_at`, `secondary_click_at`, `pointer_down_at`, `pointer_up_at`, `magnify_at`, `hover_files_at`, `drop_files_at`, and `cancel_files_hover`, along with `queue_*` twins that enqueue events without settling.
 
 ## Wait on conditions, never on the clock
 
-Work that finishes later, such as a spawned task, a transition or a rebuild, is awaited with a condition. `Query::wait_for_existence` returns a `bool` instead of panicking, so a bare call is a wait that cannot fail. Assert it:
+Asynchronous updates from spawned tasks, reactive changes made outside an interaction, or multi-frame rebuilds are checked with condition waits on `Query`.
+
+`Query` exposes two wait styles, each available with a wall-clock `Duration` timeout or a deterministic frame budget:
+
+| Family | Wall-clock timeout | Frame budget | Behavior |
+|---|---|---|---|
+| Asserting (`#[track_caller]`) | `assert_exists_within`, `assert_not_exists_within`, `assert_value_eq_within`, `assert_ui_focus_within` | `assert_*_within_frames(n)` | Panics at the call site with selector and candidate details on timeout |
+| Boolean | `wait_for_existence`, `wait_for_nonexistence`, `wait_for_value_eq`, `wait_for_ui_focus` | `wait_for_*_within_frames(n)` | Returns `bool`; always wrap the result in `assert!` |
 
 ```rust
 use core::time::Duration;
@@ -216,27 +226,31 @@ fn status_reaches_ready(ui: UiBuilder) {
     let for_view = status.clone();
     let mut app = ui.mount(move || text!("{for_view}"));
 
-    // A change made outside an interaction is not settled for you.
+    // Mutating a binding directly does not auto-settle the session.
     status.set(Str::from("Ready"));
+    app.query()
+        .label("Ready")
+        .assert_exists_within_frames(4);
+
     assert!(
         app.query()
             .label("Ready")
             .wait_for_existence(Duration::from_secs(2)),
-        "the status label should read Ready within two seconds"
+        "status label should read Ready within two seconds"
     );
 }
 # fn main() {}
 ```
 
-`wait_for_nonexistence` and `wait_for_value_eq(value, timeout)` work the same way. For several conditions at once, build `Expectation`s on the session with `expect_exists`, `expect_not_exists`, `expect_value_eq` or `expect_ui_focus`, and hand them to `wait_for`, which returns a `WaitResult` (`Completed`, `TimedOut`, `IncorrectOrder`, `InvertedFulfillment` or `Interrupted`):
+To wait on multiple conditions together, turn queries into `Expectation` values with `Query::expect_exists`, `expect_not_exists`, `expect_value_eq`, or `expect_ui_focus` (or build them from a detached `Selector` via `Expectation::exists(selector)`), then pass them to `app.wait_for`. It returns a `WaitResult` (`Completed`, `TimedOut`, `IncorrectOrder`, or `InvertedFulfillment`):
 
 ```rust
 use core::time::Duration;
-use waterui_testing::{Selector, SemanticApp, WaitOptions, WaitResult};
+use waterui_testing::{SemanticApp, WaitOptions, WaitResult};
 
 fn saved_then_idle(app: &mut SemanticApp) {
-    let saved = app.expect_exists(Selector::default().label("Saved"));
-    let spinner_gone = app.expect_not_exists(Selector::default().label("Saving"));
+    let saved = app.query().label("Saved").expect_exists();
+    let spinner_gone = app.query().label("Saving").expect_not_exists();
     let result = app.wait_for(
         &[saved, spinner_gone],
         WaitOptions::new(Duration::from_secs(2)).enforce_order(true),
@@ -245,39 +259,41 @@ fn saved_then_idle(app: &mut SemanticApp) {
 }
 ```
 
-`enforce_order(true)` requires the non-inverted expectations to be met in list order. `Expectation::inverted()` flips an expectation, so the wait fails if it ever becomes true. `WaitOptions::default()` uses a two-second timeout without ordering.
+`enforce_order(true)` requires non-inverted expectations to become true in slice order. `Expectation::inverted()` forbids a condition, failing with `WaitResult::InvertedFulfillment` if it ever holds. `WaitOptions::default()` uses a two-second timeout without order enforcement.
 
-Waits pump hot while the runtime has scheduled work and touch wall-clock time only for work outside it, such as a decoder thread or a network fetch.
+Waits pump immediately while the runtime has scheduled work and only touch wall-clock time while waiting on external work such as an image decoder thread or network I/O.
 
-> **Never call `std::thread::sleep` in a test.** The animation clock advances when frames are pumped, not when wall-clock time passes. A sleep freezes it, every deferred step lands at once on the next frame, and a capture meant to show a transition mid-flight silently shows its end state. The test still passes and the image still looks plausible, which is what makes it dangerous.
+> **Never call `std::thread::sleep` in a test.** The animation clock advances when frames are pumped, not when wall-clock time elapses. Sleeping freezes the clock, causes every deferred animation step to jump to completion on the next frame, and makes mid-transition captures silently show the final frame.
 
-## Rendered sessions with a style package
+## Rendered sessions, `OffscreenSession`, and style packages
 
-The semantic runtime has no pixels. To read geometry, dispatch pointer gestures or capture an image, carry a style into the builder with `theme =` and mount the rendered runtime with the `offscreen` flag. The style is any value implementing Hydrolysis's `Style` trait, re-exported as `waterui_testing::Style`, such as `hydrolysis_m3::Material3::defaults()`. The parameter becomes `&mut OffscreenApp`:
+The semantic runtime produces no pixels. To read element `bounds()`, dispatch pointer gestures, advance the virtual animation clock, or capture images, attach a style with `theme =` (any `hydrolysis::Style`, re-exported as `waterui_testing::Style`, such as `hydrolysis_m3::Material3::defaults()` or `hydrolysis_glass::Glass::defaults()`) and pass the `offscreen` flag so the test receives `&mut OffscreenApp`:
 
-| Session | Mounted by | Has |
+| Session | Mounted by | Capabilities |
 |---|---|---|
-| `SemanticApp` | default; `ui().mount(..)` | queries, accessibility actions, waits, key and text input |
-| `SemanticApp` with style tokens | `ui().theme(style).mount(..)` | the same, with the style's tokens in the view's environment |
-| `OffscreenApp` | `offscreen` flag; `ui().theme(style).mount_offscreen(..)` | all of the above, plus `bounds()`, pointer gestures, `pump_for`, `snapshot()` |
+| `SemanticApp` | default; `ui().mount(..)` | Queries, accessibility actions, waits, keyboard and text input |
+| `SemanticApp` with style tokens | `ui().theme(style).mount(..)` | Same semantic runtime, with the style's tokens installed in the environment |
+| `OffscreenApp` | `offscreen` flag; `ui().theme(style).mount_offscreen(..)` | Everything above, plus `bounds()`, pointer gestures, `pump_for`, `pump_until`, `snapshot()`, `capture_snapshot()` |
 
-`offscreen` requires `theme =`, because the rendered runtime is styled by construction, and requires a view path. In the manual form, pass `theme =` without a view path, name the style in the parameter type, for example `ui: UiBuilder<Styled<hydrolysis_m3::Material3>>`, and call `mount_offscreen` yourself, as the slider test above does. A whole `App` mounts through `waterui_testing::mount_app(app, style)`, which sizes the session from its first window's declared frame.
+`offscreen` requires both `theme =` and a view path. In manual-mount form, keep the plain `ui: UiBuilder` parameter type (no generic wrapper is needed) and call `ui.mount_offscreen(..)` directly, as in the slider drag example above. To mount an entire `App` factory (`impl FnOnce(Environment) -> App`), call `waterui_testing::mount_app(app, style)` (which sizes the viewport from the first window's frame) or `ui().theme(style).viewport(w, h).scale_factor(s).mount_app(app)`.
 
-A styled session resolves the font families its style package names strictly: against the fonts installed on the host plus the `local_path` font files that your package's dependency graph declares under `[[package.metadata.waterui.assets.font]]`. A family that is neither fails the test with its name. Fonts declared by registry name or `remote_path` are staged only by the `water` CLI, so install them on the machine that runs the tests.
+Under the hood, `SessionApp<R>` (aliased as `SemanticApp<R>`) wraps any runtime implementing `waterui_testing::OffscreenSession` (re-exported from `waterui_backend_core::offscreen`). That trait defines how an offscreen backend pumps virtual frames, delivers input, dispatches accessibility actions, and reports tree updates, which is the same contract `water preview test` uses across both Hydrolysis and Apple preview hosts.
+
+Styled sessions resolve font families strictly against fonts installed on the host plus `local_path` font files declared under `[[package.metadata.waterui.assets.font]]` in your dependency graph. Missing font families fail the test by name. Fonts declared only by registry name or `remote_path` are staged by the `water` CLI, so install them on the machine running `cargo nextest` if your theme depends on them.
 
 ### Sample animation phases with `pump_for`
 
-The clock is virtual: each pump advances it by one fixed frame of 16 ms. On an `OffscreenApp`, `pump_for` advances it by exactly the duration you ask for, so the result does not depend on how loaded the machine is. Because an interaction settles until animations finish, start the transition by changing state the test owns, then step through it:
+Each pumped frame advances the virtual clock by one fixed 16 ms step (`VIRTUAL_FRAME`). On an `OffscreenApp`, `pump_for(duration)` advances the clock deterministically without reading pixels back. Because normal interactions settle animations to completion, trigger the transition either by mutating a binding you own or by using a `queue_*` input method (`queue_pointer_down_at`, `queue_pointer_up_at`, `queue_key_press`, `queue_key_release`, `queue_text_input`), then step through the transition:
 
 ```rust,ignore
 use core::time::Duration;
 use waterui::animation::Animation;
 use waterui::prelude::*;
-use waterui_testing::{Styled, UiBuilder};
+use waterui_testing::UiBuilder;
 
 #[waterui::test(theme = hydrolysis_m3::Material3::defaults(), viewport = (390, 844))]
-fn fade_in_phases(ui: UiBuilder<Styled<hydrolysis_m3::Material3>>) {
-    let opacity: Binding<f32> = binding(0.0);
+fn fade_in_phases(ui: UiBuilder) {
+    let opacity = Binding::f32(0.0);
     let for_view = opacity.clone();
     let mut app = ui.mount_offscreen(move || {
         text("Hello").opacity(for_view.with(Animation::linear(Duration::from_millis(400))))
@@ -291,27 +307,73 @@ fn fade_in_phases(ui: UiBuilder<Styled<hydrolysis_m3::Material3>>) {
 }
 ```
 
-To start a transition from input instead, use the `queue` variants, which skip the settle: `queue_pointer_down(x, y)` and `queue_pointer_up(x, y)` on the `OffscreenApp`, and `queue_key_press`, `queue_key_release` and `queue_text_input` on the session. The next pump processes the event.
+`snapshot()` pumps one frame and returns a `Snapshot` with `width()`, `height()`, and `rgba8()`. For work backed by real external I/O, `pump_until(timeout, || ready)` pumps frames, yields to the local executor while idle, and returns whether the predicate became true before `timeout`.
 
-`pump_for` advances the clock without reading pixels back. `snapshot()` pumps one more frame and returns a `Snapshot` with `width()`, `height()` and `rgba8()`. For work that depends on real I/O, such as a remote image, `pump_until(timeout, || ready)` pumps frames, blocks on the local executor once the runtime is idle, and returns whether the condition became true before the timeout.
+### Snapshots, FLIP visual diffs, and HTML gallery reports
 
-### Snapshots are for your eyes
+`app.capture_snapshot(suite, case, stage)` saves a PNG to `<suite>/<case>/<stage>.png` under `WATERUI_TEST_ARTIFACTS_DIR` (or `waterui-testing-artifacts` inside the system temp directory when unset) and returns a `CapturedSnapshot`. To write a PNG to a specific location, call `shot.save_png(path)`, which creates parent directories automatically.
 
-`app.capture_snapshot(suite, case, stage)` writes a PNG to `<suite>/<case>/<stage>.png` under the directory named by the `WATERUI_TEST_ARTIFACTS_DIR` environment variable, and under `waterui-testing-artifacts` in the system temporary directory when it is unset. It returns a `CapturedSnapshot` whose `path()` is the file. When you need a file at a specific path, save the raw snapshot; `save_png` creates the missing parent directories:
+`waterui-testing` also includes built-in blank-frame detection and pure-Rust NVIDIA LDR-FLIP perceptual image comparison (under the default `flip` feature):
 
-```rust,ignore
-let shot = app.snapshot();
-shot.save_png("target/visual/card.png")
-    .expect("the snapshot directory must be writable");
+```rust
+use waterui_testing::{FlipThresholds, Snapshot};
+
+fn check_visual_diff(reference: &Snapshot, candidate: &Snapshot) {
+    assert!(
+        !candidate.analyze_blank().is_blank(),
+        "rendered frame must not be blank"
+    );
+
+    let diff = reference
+        .compare_flip(candidate)
+        .expect("reference and candidate dimensions must match");
+    let failures = FlipThresholds::cross_backend_parity().evaluate(&diff.metrics());
+    assert!(failures.is_empty(), "FLIP diff exceeded limits: {failures:?}");
+}
 ```
 
-A visual test means **looking at the image**: open the PNG and judge it. Do not write changed-pixel counts, opaque-pixel thresholds, bounding-box approximations or dominant-color checks to stand in for appearance. They pass on broken output and fail on harmless drift, and they teach you nothing about what the user sees. Use semantic assertions for behavior and your own eyes for appearance. If you want an image per commit, capture it with a stage name that says what it shows (`halfway`, `settled`), have CI upload the `WATERUI_TEST_ARTIFACTS_DIR` directory, and review the images there.
+`FlipThresholds::strict()` checks tight equivalence (such as GPU vs CPU painters), while `FlipThresholds::cross_backend_parity()` allows small font-rasterization and anti-aliasing differences across backends (for example Apple vs Hydrolysis). You can render a perceptual error heatmap with `magma_heatmap`. When the optional `gallery` feature is enabled on `waterui-testing`, build a `GalleryReport` from `SuiteReport`, `CaseReport`, and `StageReport` entries and call `write_gallery_artifacts` to emit `report.json` alongside a self-contained static `index.html` viewer. `water preview --all --reference <backend>` uses this same pipeline.
 
-Check layout the same way: through the elements' `bounds()` on a rendered session, and how they relate to each other. Never attach accessibility metadata to a decorative fill only so a test can find it.
+Use blank-frame checks and FLIP diffs for what they are good at: catching blank surfaces and spotting regressions against a known reference render. For judging whether a new view actually looks right, open the PNG and inspect it by eye. Avoid ad-hoc pixel-count heuristics or dominant-color checks, and verify layout geometry through `bounds()` rather than tagging decorative fills with accessibility identifiers.
+
+## Catch silent bugs with `waterui-lints`
+
+Standard `rustc` and `clippy` catch syntax and type errors, but some WaterUI bugs compile cleanly and fail only at runtime: freezing a view with `.snapshot()` inside its body, dropping a `wait_for_*` boolean, sleeping on the UI thread, or hiding a control visually with `.opacity(0.0)` while leaving it exposed to screen readers.
+
+[`water-rs/lints`](https://github.com/water-rs/lints) is a [dylint](https://github.com/trailofbits/dylint) library that checks WaterUI code on type-resolved HIR inside the compiler:
+
+```bash
+cargo install cargo-dylint dylint-link
+```
+
+Add the library to your workspace `Cargo.toml` (pin a commit revision while releases are untagged):
+
+```toml
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/water-rs/lints", rev = "<commit-sha>" }]
+```
+
+Then run:
+
+```bash
+cargo dylint --all
+```
+
+Lints are organized into five groups that behave like ordinary `rustc` lints (`#[allow(...)]` and `-W <group>` work directly):
+
+| Group | Default | Examples of what it catches |
+|---|---|---|
+| `waterui_correctness` | deny | `signal_get_in_view`, `discarded_wait_result`, `thread_sleep_in_test`, `thread_sleep_in_ui`, `task_handle_dropped`, `spawn_local_in_app` |
+| `waterui_suspicious` | warn | `state_created_in_rebuilt_scope`, `non_reactive_ui_state`, `blocking_in_ui_context`, `watch_for_reactive_value`, `watch_over_collection`, `format_in_text`, `plural_bypass`, `list_in_scroll`, `spacer_in_zstack`, `opacity_as_visibility`, `on_tap_on_control` |
+| `waterui_style` | warn | `binding_parameter_by_value`, `computed_parameter`, `handler_captures_binding`, `if_else_view`, `manual_binding_mutation`, `manual_signal_combinator`, `needless_anyview` |
+| `waterui_pedantic` | allow | `missing_translation`, `orphan_translation`, `long_text_key`, `hardcoded_theme_value`, `on_change_derives_binding` |
+| `waterui_a11y` | allow | `empty_label_literal`, `image_without_label`, `tappable_without_role` (opt in with `-W waterui_a11y`) |
+
+Many style and correctness lints provide automatic fixes (`cargo dylint --all --fix`).
 
 ## Run the suite
 
-Run tests with `cargo nextest run`, which runs each test in its own process:
+Run UI tests with `cargo nextest run`, which isolates each test in its own process:
 
 ```bash
 cargo nextest run -p my-app
@@ -320,10 +382,10 @@ cargo nextest run -p my-app -E 'test(typing_updates_the_summary)' --no-capture
 cargo test --doc
 ```
 
-`--no-capture` shows output and forces serial execution, so scope it with `-E`. Each test gets its own process, so a test that relies on a sibling's global initialization is order-dependent. Fix it rather than switching to `cargo test`. Doctests are the one thing nextest cannot run, which is why `cargo test --doc` stays. Print diagnostics with `tracing`, not `println!`.
+`--no-capture` prints diagnostics and runs tests serially, so pair it with `-E` to narrow the selection. Process isolation means tests cannot accidentally rely on another test's global setup; fix any order dependency instead of falling back to `cargo test`. Nextest does not execute doctests, so run `cargo test --doc` separately. Log test diagnostics through `waterui::log` (`tracing`), not `println!`.
 
-From a generated project, `water preview test` asserts on a previewed view; see [the preview chapter](01-preview.md). Frame-time budgets belong to [benchmarks](04-benchmarks.md), and an agent can drive the same tree interactively through [the MCP server](06-mcp.md).
+From a project directory, `water preview test` runs assertions against `#[preview]` targets directly; see [Previews](01-preview.md). To drive a live app interactively from an agent, see [Driving your app from an agent](06-mcp.md).
 
 ## What's next
 
-Once behavior is covered, measure it. [Benchmarks](04-benchmarks.md) mounts the same views on the rendered runtime and enforces frame-time and rebuild budgets.
+Once behavior is verified, measure frame cost and structural rebuilds in [Benchmarks](04-benchmarks.md).

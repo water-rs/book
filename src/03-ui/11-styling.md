@@ -1,22 +1,23 @@
 # Colors, themes, and styles
 
 > **In this chapter, you will:**
-> - Style a view from theme tokens first, and know when a concrete color is the right call
-> - Build colors in sRGB, Display P3 and OKLCH, transform them, and drive them from signals
-> - Install a `Theme` for dark mode, brand colors and type scale, and seed platform resources from `Water.toml`
-> - Paint backgrounds with colors, gradients, `Material` and `Glass`, and shape them with fills and clips
-> - Use floating surfaces, cards and shadows, and see where Material 3 plugs in
+> - Style views with semantic theme tokens from `waterui::theme::color` and `ViewExt::muted()`
+> - Construct colors in sRGB, Display P3, and OKLCH, transform them, drive them reactively, and opt into HDR
+> - Install a `Theme` for dark mode, custom colors, and typography, and seed platform defaults in `Water.toml`
+> - Paint backgrounds with colors, gradients, `Material`, and `Glass`, and draw or clip views with shapes
+> - Apply borders, shadows, floating surfaces, cards, and Hydrolysis themes (`hydrolysis-m3` and `hydrolysis-glass`)
 
-A WaterUI screen should look right before you style anything. A `text!("Hello")` with no modifiers is dark on light in light mode, light on dark in dark mode, and uses the platform's own palette. Producing those defaults is the framework's job: each backend reads **theme tokens** such as `Foreground` and `Surface` and fills them in. Your job is to say which *role* a color plays, not which hue it has.
+A WaterUI screen should look right before you add styling modifiers. Plain `text!("Hello")` renders dark on light in light mode, light on dark in dark mode, and follows the platform's own palette. Each backend supplies theme tokens such as `Foreground` and `Surface`, so your views describe what *role* a color plays rather than hardcoding a hex value.
 
-That is the one rule of this chapter: reach for a token first, and for a concrete color only when the design calls for that exact hue. A screen made of `Foreground`, `MutedForeground`, `Surface`, `Border` and `Accent` follows light and dark mode, the platform palette and a Material 3 theme with no conditional code. If the defaults look wrong on a platform, that is a backend bug to report, not something to hide by hard-coding a color in a view.
+Reach for a theme token first, and reach for a concrete color only when the design genuinely requires a specific hue. A screen built from `Foreground`, `MutedForeground`, `Surface`, `Border`, and `Accent` adapts automatically to light mode, dark mode, native platform palettes, Material 3, and Glass themes with no conditional branches. If default styling looks wrong on a backend, treat it as a backend bug rather than papering over it with hardcoded colors.
 
 ## Theme tokens
 
-Tokens live in `waterui::theme::color`, which the prelude re-exports as `theme_color`:
+Theme color tokens live in `waterui::theme::color`. The prelude re-exports the `theme` module, so you can either import specific tokens (`use waterui::theme::color::{Accent, AccentForeground, Surface};`) or qualify them as `theme::color::Surface`:
 
 ```rust
 use waterui::prelude::*;
+use waterui::theme::color::{Accent, AccentForeground};
 
 fn sync_status() -> impl View {
     vstack((
@@ -27,52 +28,53 @@ fn sync_status() -> impl View {
 
 fn banner() -> impl View {
     text!("Heads up")
-        .foreground(theme_color::AccentForeground)
+        .foreground(AccentForeground)
         .padding()
-        .background(theme_color::Accent)
+        .background(Accent)
 }
 ```
 
-`.foreground(..)` sets the inherited foreground for a whole subtree. `.muted()` is shorthand for `.foreground(theme_color::MutedForeground)`, and `.foreground(theme_color::Foreground)` restores the primary color below a muted subtree. Each token is a zero-sized struct that is also a `View`, so `theme_color::Surface.size(80.0, 40.0)` paints a themed rectangle, and anything that takes `impl Into<Color>` accepts a token directly.
+`.foreground(...)` sets the inherited foreground color for a subtree. `ViewExt::muted()` is shorthand for `.foreground(theme::color::MutedForeground)`, and `.foreground(theme::color::Foreground)` restores primary text below a muted subtree. Every token is a zero-sized unit struct that also implements `View` and converts into `Color`, so `Surface.size(80.0, 40.0)` paints a themed rectangle and any modifier taking `impl IntoSignal<Color>` accepts a token directly.
 
-The prelude also exports a `Background` enum and a `Border` struct for other jobs. The tokens with the same names are always written through the `theme_color::` path.
+The prelude already exports a `Border` struct for view borders (`waterui::border::Border`), so qualify or selectively import `waterui::theme::color::Border` when referring to the border color token.
 
 | Token | Role |
 |---|---|
 | `Background` | Window or page background |
-| `Surface` | Elevated surface: cards, sheets |
+| `Surface` | Elevated surfaces: cards, sheets |
 | `SurfaceVariant` | Alternate surface |
 | `Border` | Borders and dividers |
 | `Foreground` | Primary text and icons |
 | `MutedForeground` | Secondary and dimmed text |
-| `TertiaryForeground` | Fainter than muted, such as a month grid's days outside the shown month |
-| `DisabledForeground` | Text and glyphs of a control that cannot be used |
+| `TertiaryForeground` | Fainter than muted, such as out-of-month calendar dates |
+| `DisabledForeground` | Text and glyphs of disabled controls |
 | `Accent` | Interactive emphasis |
-| `AccentContainer` | Container associated with the accent |
-| `AccentForeground` | Foreground drawn on accent backgrounds |
-| `Tertiary` | Contrasting accent for complementary emphasis |
-| `TertiaryContainer` | Container associated with the tertiary accent |
-| `SelectionContainer` | Fill behind a selected item |
-| `SelectionForeground` | Foreground drawn on the selection container |
-| `UnemphasizedSelection` | Fill behind a selected item while its control is not focused |
+| `AccentContainer` | Container paired with the accent |
+| `AccentForeground` | Foreground drawn on `Accent` |
+| `Tertiary` | Complementary emphasis accent |
+| `TertiaryContainer` | Container paired with `Tertiary` |
+| `SelectionContainer` | Fill painted behind a selected item |
+| `SelectionForeground` | Foreground drawn on `SelectionContainer` |
+| `UnemphasizedSelection` | Selection fill when its control does not have focus |
 | `Error` | Destructive and error emphasis: badges, destructive buttons, validation |
-| `ErrorForeground` | Foreground drawn on the error color |
-| `Scrim` | Dimming backdrop a modal layer paints behind a dialog |
+| `ErrorForeground` | Foreground drawn on `Error` |
+| `Scrim` | Dimming backdrop behind a modal layer |
 
-Tokens come in pairs. Draw `AccentForeground` on `Accent`, `ErrorForeground` on `Error` and `SelectionForeground` on `SelectionContainer`; a theme picks each pair to be legible together.
+Pair container and foreground tokens together: draw `AccentForeground` on `Accent`, `ErrorForeground` on `Error`, and `SelectionForeground` on `SelectionContainer` so contrast holds across every theme.
 
-A token that no backend or theme installed is a contract violation: a debug build panics naming the token, and a release build logs the error and resolves opaque black. In a running app every slot is installed by the time a view resolves a token. You meet that panic in tests that build an `Environment` by hand, or by resolving a token inside `app` itself on Hydrolysis, which installs its tokens only after `app` returns. [The resolvers chapter](../06-advanced/08-resolvers.md) covers the non-panicking probes.
+Resolving a token that no backend or theme installed is a contract violation (a debug build panics naming the token; a release build logs the error and falls back to opaque black). In a running app, hosts install baseline tokens and the active style's tokens before calling `app(env)`. You hit that panic only in tests that construct a bare `Environment::new()` without installing a theme. See [the resolvers chapter](../06-advanced/08-resolvers.md) for custom token resolution and non-panicking probes.
 
 ### Tinting controls
 
-`.tint(color)` sets the color the controls in a subtree draw their emphasis with (buttons, switches, sliders, progress indicators) instead of `Accent`. The nearest `.tint` wins, and the color can follow a signal through `signal_color` (below).
+`.tint(color)` changes the emphasis color drawn by controls inside a subtree (buttons, toggles, sliders, progress indicators) instead of `Accent`. The nearest `.tint(...)` wins, and because `.tint(...)` accepts `impl IntoSignal<Color>`, updating a reactive tint updates controls in place:
 
 ```rust
 use waterui::prelude::*;
+use waterui::theme::color::Error;
 
 fn confirm_row() -> impl View {
     vstack((
-        button("Delete account").action(|| {}).tint(theme_color::Error),
+        button("Delete account").action(|| {}).tint(Error),
         button("Save").action(|| {}),
     ))
 }
@@ -80,7 +82,7 @@ fn confirm_row() -> impl View {
 
 ## Concrete colors
 
-When the design needs a specific hue, build a `Color`. The constructors differ in the space you author in:
+When a design calls for an explicit hue, construct a `Color` in the color space that fits your authoring model:
 
 ```rust
 use waterui::prelude::*;
@@ -94,12 +96,12 @@ fn palette() -> Vec<Color> {
         Color::p3(0.20, 0.50, 1.0),         // Display P3, wider than sRGB
         Color::oklch(0.65, 0.19, 255.0),    // lightness, chroma, hue in degrees
         Color::transparent(),
-        Color::blue(),                      // a named palette color
+        Color::blue(),                      // named palette color
     ]
 }
 ```
 
-OKLCH is the space to author UI colors in: lightness, chroma and hue move independently, so contrast stays predictable when you change one of them. `Color::srgb_hex` panics on a malformed string; use `Color::try_srgb_hex` for text you did not write:
+OKLCH works well for UI palettes because lightness, chroma, and hue move independently, so contrast stays predictable when you adjust tones. `Color::srgb_hex` panics on malformed strings; parse runtime input with `Color::try_srgb_hex`:
 
 ```rust
 use waterui::color::HexColorError;
@@ -110,7 +112,7 @@ fn parse_user_color(input: &str) -> Result<Color, HexColorError> {
 }
 ```
 
-For a value you want in a `const`, use `Srgb`. It takes `0.0`-`1.0` floats in `Srgb::new`, and is itself a view and a valid argument to `.foreground(..)` and `.background(..)`:
+For compile-time constants, use `Srgb` (its `new` constructor takes `0.0..=1.0` floats, and `Srgb::from_hex` is `const`). `Srgb` is itself a `View` and a valid input to `.foreground(...)` and `.background(...)`:
 
 ```rust
 use waterui::color::Srgb;
@@ -124,11 +126,11 @@ fn brand_label() -> impl View {
 }
 ```
 
-The named palette colors are unit structs and `Color` constructors: `Red`, `Pink`, `Purple`, `DeepPurple`, `Indigo`, `Blue`, `LightBlue`, `Cyan`, `Teal`, `Green`, `LightGreen`, `Lime`, `Yellow`, `Amber`, `Orange`, `DeepOrange`, `Brown`, `Grey` and `BlueGrey`, so `Color::deep_orange()` and `DeepOrange` mean the same thing.
+Named palette colors exist as both unit structs and lowercase `Color` constructors: `Red`, `Pink`, `Purple`, `DeepPurple`, `Indigo`, `Blue`, `LightBlue`, `Cyan`, `Teal`, `Green`, `LightGreen`, `Lime`, `Yellow`, `Amber`, `Orange`, `DeepOrange`, `Brown`, `Grey`, and `BlueGrey`. `DeepOrange` and `Color::deep_orange()` are the same color.
 
 ### Transforming colors
 
-Every transform returns a new `Color`. `lighten`, `darken`, `saturate`, `desaturate` and `hue_rotate` work in OKLCH, so `lighten` and `darken` change perceived lightness rather than RGB channels:
+Color transforms return a new `Color`. `lighten`, `darken`, `saturate`, `desaturate`, and `hue_rotate` operate in OKLCH so lightness edits stay perceptually uniform:
 
 ```rust
 use waterui::prelude::*;
@@ -140,80 +142,66 @@ fn swatches() -> impl View {
         brand.clone().lighten(0.15).size(48.0, 48.0),
         brand.clone().darken(0.15).size(48.0, 48.0),
         brand.clone().desaturate(0.5).size(48.0, 48.0),
-        brand.clone().hue_rotate(40.0).size(48.0, 48.0),
+        brand.clone().hue_rotate(Angle::degrees(40.0)).size(48.0, 48.0),
         brand.clone().mix(Color::red(), 0.5).size(48.0, 48.0),
         brand.with_opacity(0.4).size(48.0, 48.0),
     ))
 }
 ```
 
-`lighten` and `darken` take a lightness delta in `0.0`-`1.0`, `saturate` and `desaturate` scale chroma, `hue_rotate` takes degrees, and `mix(other, factor)` interpolates linearly in the working space (linear Display P3) rather than in OKLCH. A bare `Color` is greedy and fills whatever space it is offered, which is why each swatch above has a `.size(..)`.
+`lighten` and `darken` take a lightness delta in `0.0..=1.0`, `saturate` and `desaturate` scale chroma, `hue_rotate` takes an `Angle`, and `mix(other, factor)` interpolates linearly in the working space (linear Display P3). A bare `Color` expands to fill its proposal, which is why each swatch specifies `.size(...)`.
 
-Keep two kinds of opacity apart. `Color::with_opacity(..)` bakes alpha into the color value, and accepts a signal. `.opacity(..)` on a view fades the whole rendered subtree, content and all.
+Keep color opacity and view opacity distinct: `Color::with_opacity(signal)` bakes alpha into the color itself, while `.opacity(signal)` on a view fades the rendered subtree as a unit.
 
-### Colors that follow a signal
+### Reactive colors
 
-`.fill(..)`, `.background(..)` and `.foreground(..)` take a `Color`, not a signal. Wrap the signal with `signal_color`, which produces a `Color` that updates in place:
+Color-taking modifiers (`.fill(...)`, `.background(...)`, `.foreground(...)`, `.tint(...)`, `.border(...)`, `Shadow::color(...)`, `Glass::tint(...)`, `Badge::color(...)`, `Avatar::ring(...)`) accept `impl IntoSignal<Color>` directly. Pass a reactive color signal without any wrapper:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Circle, ShapeExt};
+use waterui::theme::color::SelectionContainer;
 
-fn status_dot() -> impl View {
-    let online = Binding::bool(false);
-    let fill = signal_color(online.select(Color::green(), Color::grey()));
+fn status_and_row(online: &Binding<bool>, selected: &Binding<bool>) -> impl View {
+    let dot_fill = online.select(Color::green(), Color::grey());
+    let row_fill = selected.select(Color::from(SelectionContainer), Color::transparent());
+
     vstack((
-        Circle.fill(fill).size(16.0, 16.0),
-        toggle("Online", &online),
+        Circle.fill(dot_fill).size(16.0, 16.0),
+        text!("Inbox").padding().background(row_fill),
     ))
 }
 ```
 
-Reading the signal once with `.snapshot()` would freeze the color at that moment, which is the mistake `signal_color` exists to prevent. [The reactive chapter](../02-core/02-reactive.md) explains why.
+Passing a signal updates the native color in place. Calling `.snapshot()` instead freezes the color at build time (see [the reactive chapter](../02-core/02-reactive.md)).
 
-Tokens work the same way, because a token is just another color that resolves against the environment:
+### HDR and dynamic range
 
-```rust
-use waterui::prelude::*;
-
-fn inbox_row(selected: &Binding<bool>) -> impl View {
-    let fill = signal_color(selected.select(
-        Color::from(theme_color::SelectionContainer),
-        Color::transparent(),
-    ));
-    text!("Inbox").padding().background(fill)
-}
-```
-
-### HDR
-
-`color.with_headroom(h)` scales a color's channels by `1 + h`, pushing it past SDR white. Views render in extended range by default: on Apple a view follows its display's EDR capability, so the headroom shows wherever the screen can show it. `.color_space(ColorSpace::Sdr)` clamps a subtree to standard range, which suits avatars and screenshots, and `.color_space(ColorSpace::Hdr)` restores extended range below an `Sdr` ancestor. The modifier takes a plain enum rather than a signal:
+`color.with_headroom(h)` marks a color as extended-range (scaling channels past SDR white). Opt a subtree into HDR output with `.dynamic_range(DynamicRange::High)`, or clamp a subtree back to SDR (useful for avatars or screenshots) with `.dynamic_range(DynamicRange::Standard)`. `.dynamic_range(...)` accepts `impl IntoSignal<DynamicRange>`, so it can be static or reactive:
 
 ```rust
-use waterui::metadata::secure::ColorSpace;
 use waterui::prelude::*;
 
 fn glow() -> impl View {
     hstack((
-        Color::srgb_hex("#FF4D00").with_headroom(0.5).size(80.0, 80.0),
         Color::srgb_hex("#FF4D00")
-            .with_headroom(0.5)
+            .with_headroom(1.0)
             .size(80.0, 80.0)
-            .color_space(ColorSpace::Sdr),
+            .dynamic_range(DynamicRange::High),
+        Color::srgb_hex("#FF4D00")
+            .with_headroom(1.0)
+            .size(80.0, 80.0)
+            .dynamic_range(DynamicRange::Standard),
     ))
 }
 ```
 
-On Hydrolysis the modifier has no effect: its engine decides headroom per surface.
-
 ## Installing a theme
 
-`Theme` is a builder and a plugin. Install it in your `app` function. Only the fields you set take effect, and every slot you leave alone keeps the backend's value. The Apple backend installs its tokens before your `app` function runs; Hydrolysis layers its own underneath your environment after `app` returns, so either way your fields win.
+`Theme` is a builder and a `Plugin`. Install it on `env` in `app(mut env)` for app-wide overrides, or attach `.install(theme)` to a view to scope it to a subtree. Only the slots you set are overridden; every untouched slot keeps the ambient host or style value.
 
-`color_scheme` takes a signal, which is how a runtime dark-mode switch works without a rebuild:
+`.color_scheme(...)` takes a reactive signal over `ColorScheme` (`Light` or `Dark`) to switch between light and dark mode at runtime without rebuilding views:
 
 ```rust
-use waterui::app::App;
 use waterui::prelude::*;
 
 fn root(dark: Binding<bool>) -> impl View {
@@ -223,19 +211,16 @@ fn root(dark: Binding<bool>) -> impl View {
     ))
 }
 
-pub fn app(mut env: Environment) -> App {
+pub fn app(mut env: Environment) -> App<impl Windows> {
     let dark = Binding::bool(false);
     env.install(Theme::new().color_scheme(dark.select(ColorScheme::Dark, ColorScheme::Light)));
-    App::new(move || root(dark.clone()), env)
+    App::new(env).window(Window::new("Appearance", move || root(dark.clone())))
 }
 ```
 
-Leave `color_scheme` out to follow the system appearance. `ColorScheme` has two variants, `Light` and `Dark`. On Hydrolysis the framework's default tokens and the style package both follow the scheme you install. The Apple backend's tokens follow the system appearance and do not read it, so there the switch reaches only code that reads the scheme itself.
-
-`ColorSettings` overrides individual tokens, and `FontSettings` overrides the type scale. Every setter takes a signal, so a color can follow the same signal as the scheme:
+Leave `.color_scheme(...)` unset to follow the host system appearance. Installing a `.color_scheme(...)` on a subtree re-derives scheme-dependent tokens for that subtree, whereas explicit `ColorSettings` overrides stay fixed unless you supply a reactive signal:
 
 ```rust
-use waterui::app::App;
 use waterui::color::Srgb;
 use waterui::prelude::*;
 use waterui::text::font::{FontWeight, ResolvedFont};
@@ -247,7 +232,7 @@ fn root(dark: Binding<bool>) -> impl View {
     ))
 }
 
-pub fn app(mut env: Environment) -> App {
+pub fn app(mut env: Environment) -> App<impl Windows> {
     let dark = Binding::bool(false);
     let accent = dark.select(
         Srgb::from_hex("#7AA2FF").resolve(),
@@ -257,23 +242,22 @@ pub fn app(mut env: Environment) -> App {
         Theme::new()
             .color_scheme(dark.select(ColorScheme::Dark, ColorScheme::Light))
             .colors(ColorSettings::new().accent(accent))
-            .fonts(FontSettings::new().title(ResolvedFont::new(30.0, FontWeight::Bold))),
+            .fonts(
+                FontSettings::default_scale()
+                    .title(ResolvedFont::new(30.0, FontWeight::Bold)),
+            ),
     );
-    App::new(move || root(dark.clone()), env)
+    App::new(env).window(Window::new("Branded", move || root(dark.clone())))
 }
 ```
 
-Derive such a color from a signal you own, not from `theme::current_color_scheme(&env)` inside `app`: on Hydrolysis no scheme is installed yet at that point, and a debug build panics. Inside a view body the scheme is always there.
+`ColorSettings` has one setter per token in the table above (`.background(...)`, `.surface(...)`, `.error(...)`, `.error_foreground(...)`, `.scrim(...)`, and the rest). Each takes `impl IntoSignal<WorkingColor>`; a constant `Srgb` converts automatically, and inside `.select(...)` call `.resolve()` on each `Srgb`. `FontSettings` has `.body`, `.title`, `.headline`, `.subheadline`, `.caption`, and `.footnote`, plus `FontSettings::default_scale()` to start from the full default scale.
 
-`ColorSettings` has one setter per token in the table above (`background`, `surface`, `muted_foreground`, `scrim` and so on). The colors it takes are `WorkingColor`, the linear Display P3 working space: `Srgb::from_hex(..).resolve()` converts a hex color, and a plain `Srgb` value is accepted where a constant is enough. `FontSettings` has slots for `body`, `title`, `headline`, `subheadline`, `caption` and `footnote`; [the text chapter](01-text.md) covers how they are used.
+To inspect the active appearance, read `waterui::theme::current_color_scheme(&env)` (or `installed_color_scheme(&env)` when an environment might omit it). To observe the host OS's live appearance regardless of any `Theme::color_scheme(...)` override, read `waterui::theme::system_color_scheme(&env)` or extract `SystemColorScheme` directly in a handler or view.
 
-`env.install(theme)` on the app environment applies everywhere. Calling `.install(theme)` on a view applies it to that subtree only, as [the environment chapter](../02-core/03-environment.md) describes for plugins in general.
+### Seeding platform resources from `Water.toml`
 
-On Hydrolysis the application's own environment has the last word: framework defaults come first, then the style package's tokens, then whatever your `app` installed. A `Theme` you install therefore wins over the style, and the style fills every slot you left alone.
-
-### Seeding platform resources from Water.toml
-
-Some colors are needed before any Rust runs: the launch screen, the Android window theme, the Apple accent. The `[theme]` table of `Water.toml` carries those, as `#RRGGBB` strings:
+Values needed before Rust executes (launch screen background, Android window theme, Apple `AccentColor` asset) live in the `[theme]` table of `Water.toml` as `#RRGGBB` hex strings:
 
 ```toml
 [theme]
@@ -287,110 +271,117 @@ accent = "#4A84F6"
 accent_foreground = "#FFFFFF"
 ```
 
-The eight slots are `background`, `surface`, `surface_variant`, `border`, `foreground`, `muted_foreground`, `accent` and `accent_foreground`. A malformed color fails when the manifest is read. The CLI reads them when it stages the generated project: `accent` becomes the Apple `AccentColor` asset, `background`, `accent` and `foreground` are bound into the generated Android theme, and `background` is the default for the launch screen's color. [The project chapter](../01-getting-started/04-project-structure.md) covers the file as a whole. The `Theme` plugin is how you change tokens inside the running app; keep the two in agreement.
+The CLI validates these colors when staging native projects (see [Project structure and Water.toml](../01-getting-started/04-project-structure.md)). Keep runtime `Theme` overrides aligned with `[theme]` so startup chrome matches the first rendered frame.
 
-## Backgrounds
+## Backgrounds, materials, and glass
 
-`.background(..)` accepts three kinds of value, and the call looks the same for all of them:
+`.background(...)` accepts three kinds of values:
 
-- any `View`: a color, a token, a gradient, a shape fill, an image;
-- a `Material`, the platform's frosted pane;
-- a `Glass`, the Liquid Glass surface.
+- any `View` (a color, a theme token, a gradient, a filled shape, an image) or reactive `Color` signal
+- a `Material`, the platform's frosted blur pane
+- a `Glass`, the Liquid Glass surface
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::RoundedRectangle;
+use waterui::theme::color::Surface;
 
 fn surfaces() -> impl View {
     vstack((
-        text!("Solid").padding().background(theme_color::Surface),
+        text!("Solid").padding().background(Surface),
         text!("Frosted")
             .padding()
             .background(Material::Regular)
-            .clip(RoundedRectangle::new(0.2)),
+            .clip(RoundedRectangle::new(12.0)),
         text!("Glass").padding().background(Glass::regular()),
     ))
 }
 ```
 
-Gradients are views, so they work anywhere a view does. They take `WorkingColor` stops, and their start and end points are in unit space, where `(0, 0)` is the top-left corner:
+Gradients live in `waterui::gradient` (`Gradient`, `GradientStops`, and `MeshGradient` are in the prelude) and work anywhere a view does. Stops take `Color` values (including theme tokens and reactive signals) and `UnitPoint` anchors where `(0.0, 0.0)` is top-leading:
 
 ```rust
-use waterui::color::Srgb;
 use waterui::prelude::*;
 
 fn hero() -> impl View {
-    let rose = Srgb::from_hex("#FF4D80").resolve();
-    let sky = Srgb::from_hex("#4D9FFF").resolve();
+    let rose = Color::srgb_hex("#FF4D80");
+    let sky = Color::srgb_hex("#4D9FFF");
+
     text!("Hello").padding().background(Gradient::linear(
-        vec![(0.0, rose), (1.0, sky)],
-        [0.0, 0.0],
-        [1.0, 1.0],
+        [rose, sky],
+        UnitPoint::TOP_LEADING,
+        UnitPoint::BOTTOM_TRAILING,
     ))
 }
 ```
 
-[The gradients chapter](../05-graphics/06-gradients.md) covers radial, mesh and animated gradients.
+See [the gradients chapter](../05-graphics/06-gradients.md) for radial, angular, mesh, and animated gradients.
 
-### Material
+### `Material`
 
-`Material` has five thicknesses: `UltraThin`, `Thin`, `Regular` (the default), `Thick` and `UltraThick`. `Regular`, `Thick` and `UltraThick` treat the content of your own window behind the view, clipped to the view's shape. `UltraThin` and `Thin` blur what lies *behind the window*, which is the compositor's work. Apple realizes them as a view's background too: macOS blends them behind the window, and iOS over the app's own content. On Hydrolysis a behind-window level works only as a window's background (`Window::background`, see [the windows chapter](08-windows.md)); as a view's background it panics naming the level. Apple and Hydrolysis both realize `Material`; a backend that does not, such as an experimental one, draws the content without the background.
+`Material` has five levels: `UltraThin`, `Thin`, `Regular` (default), `Thick`, and `UltraThick`. `Regular`, `Thick`, and `UltraThick` blur the window's own content behind the view, clipped to the view's shape. `UltraThin` and `Thin` blend what lies *behind the window*: Apple backends realize them on views as well (behind-window on macOS, in-window on iOS), whereas Hydrolysis supports `UltraThin` and `Thin` only on `Window::background(...)` (see [the windows chapter](08-windows.md)) and panics if used on an interior view.
 
-### Glass
+### `Glass` and `GlassStyle`
 
-Liquid Glass is a different surface with its own parameters, so it is its own type, `Glass`, rather than a sixth thickness. It has two looks (`Glass::regular()` and `Glass::clear()`, the latter for surfaces over media) and three options:
+Liquid Glass has its own optical parameters, so it is a dedicated `Glass` type rather than a `Material` thickness. Construct it with `Glass::regular()` (`GlassStyle::Regular`) or `Glass::clear()` (`GlassStyle::Clear`, meant for floating controls over media), and configure `.interactive(bool)`, `.tint(impl IntoSignal<Color>)`, and `.shape(impl Shape)`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::RoundedRectangle;
+use waterui::theme::color::Accent;
 
-fn glass_card() -> impl View {
-    text!("Save")
-        .padding()
-        .background(
+fn glass_toolbar() -> impl View {
+    hstack((
+        text!("Save").padding().background(
             Glass::clear()
                 .interactive(true)
-                .tint(theme_color::Accent)
-                .shape(RoundedRectangle::new(0.2)),
-        )
+                .tint(Accent)
+                .shape(RoundedRectangle::new(16.0)),
+        ),
+        text!("Share").padding().background(Glass::regular()),
+    ))
+    .spacing(8.0)
+    .material_group()
 }
 ```
 
-Glass is a capsule unless you give it another `.shape(..)`. The outline belongs to the glass itself, so do not `.clip(..)` a glass background: a mask over glass destroys its refraction. Apple backends project it onto the platform's glass effect; other backends approximate it or draw the content without it. When several glass surfaces sit close together, `.material_group()` on their common parent lets a style that supports it share one backdrop capture and merge them where they touch.
+`Glass` defaults to a capsule outline. Always pass a shape via `.shape(...)` rather than calling `.clip(...)`, because clipping over glass cuts off its edge refraction. Apple backends project `Glass` onto `UIGlassEffect` / `NSGlassEffectView`; Hydrolysis renders it through the active style's backdrop material pass (such as `hydrolysis-glass`).
+
+`.material_group()` groups glass and material surfaces inside a subtree so members share one capture of what lies behind the group (none sees another) and supporting styles can merge adjacent shapes when they come close.
 
 ## Shapes
 
-A shape describes an outline in unit space; it is not a view on its own. Use it two ways: `.fill(color)` from `ShapeExt` turns it into a view that fills the space it is given, and `.clip(shape)` cuts any view to it.
+A shape describes an outline, not a view. Turn a shape into a view with `.fill(paint)` or `.stroke(paint, width)` from `ShapeExt` (where `paint` is any `Color`, theme token, reactive color signal, or `Gradient`, and `width` is `impl IntoSignalF32`), or clip any view with `.clip(shape)`. To alpha-mask a view with another view (such as gradient-filled text), use `.mask(mask_view)`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Capsule, Circle, FixedRoundedRectangle, RoundedRectangle, ShapeExt};
+use waterui::shape::{CornerRadii, CornerRadius};
+use waterui::theme::color::{Accent, Surface, SurfaceVariant};
 
 fn shapes() -> impl View {
     hstack((
-        Circle.fill(theme_color::Accent).size(48.0, 48.0),
-        Capsule.fill(theme_color::SurfaceVariant).size(96.0, 32.0),
-        RoundedRectangle::new(0.25).fill(theme_color::Surface).size(48.0, 48.0),
-        FixedRoundedRectangle::new(12.0).fill(theme_color::Surface).size(120.0, 48.0),
+        Circle.fill(Accent).size(48.0, 48.0),
+        Capsule.stroke(SurfaceVariant, 2.0).size(96.0, 32.0),
+        RoundedRectangle::new(12.0).fill(Surface).size(120.0, 48.0),
+        RoundedRectangle::new(CornerRadius::fraction(0.25))
+            .fill(Surface)
+            .size(48.0, 48.0),
+        RoundedRectangle::new(CornerRadii::new(12.0, 12.0, 0.0, 0.0))
+            .fill(Surface)
+            .size(80.0, 48.0),
         Color::blue().size(48.0, 48.0).clip(Circle),
     ))
 }
 ```
 
-The available shapes are `Rectangle`, `RoundedRectangle`, `FixedRoundedRectangle`, `UnevenRoundedRectangle`, `FixedUnevenRoundedRectangle`, `Circle`, `Ellipse`, `Capsule` and `Path`.
+The built-in shapes are `Rectangle`, `RoundedRectangle`, `Circle`, `Ellipse`, `Capsule`, and custom `Path`.
 
-**`RoundedRectangle::new(r)` takes a fraction of the shorter side, not points.** `0.1` is a subtle round, `0.5` is fully rounded, and larger values saturate at `0.5`. `RoundedRectangle::new(12.0)` therefore compiles and produces a capsule, which is the most common shape mistake. Two types say what you meant:
+`RoundedRectangle::new(radius)` takes logical points by default (`12.0` stays a 12 pt radius at any size, clamped to half the shorter side). Pass `CornerRadius::fraction(0.25)` when the radius should scale as a fraction of the shorter side (`0.5` is fully rounded; for pill shapes at any size, prefer `Capsule`). Pass `CornerRadii::new(top_leading, top_trailing, bottom_leading, bottom_trailing)` in reading order (not clockwise) when corners differ.
 
-- `FixedRoundedRectangle::new(12.0)` takes a radius in logical points that stays constant however the shape resizes, the way a design spec states a 12dp card corner. A radius larger than half the shorter side degenerates to the capsule.
-- `Capsule` is "fully rounded at any size".
-
-`UnevenRoundedRectangle::new(top_leading, top_trailing, bottom_leading, bottom_trailing)` takes four normalized radii in that order, which is reading order and not clockwise. `FixedUnevenRoundedRectangle` takes the same four in points.
-
-A `Path` is built in unit space, where every coordinate is a fraction of the bounds and the result stretches to fit. Each method consumes `self`, so chain or reassign:
+Custom `Path` coordinates are unit-space (`0.0..=1.0` fractions of the bounds, stretched to fit). Builder methods consume `self`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{Path, ShapeExt};
+use waterui::shape::Path;
+use waterui::theme::color::Accent;
 
 fn triangle() -> impl View {
     Path::new()
@@ -398,65 +389,62 @@ fn triangle() -> impl View {
         .line_to(1.0, 1.0)
         .line_to(0.0, 1.0)
         .close()
-        .fill(theme_color::Accent)
+        .fill(Accent)
         .size(64.0, 64.0)
 }
 ```
 
-`quad_to`, `cubic_to` and `arc` add curves. Because a path is unit-space, a corner drawn with one stretches with the aspect ratio. The built-in shapes also report what kind of shape they are, so a backend can resolve a corner radius against the shorter side and keep the corners circular. The built-in shapes can also morph into one another with `morph_to`; [the animation chapter](../06-advanced/01-animation.md) covers it.
+`quad_to`, `cubic_to`, and `arc` add curves. Built-in shapes also support smooth parameter morphing via `.morph_to(...)`; see [the animation chapter](../06-advanced/01-animation.md).
 
-## Elevation: shadows, floating surfaces and cards
+## Borders, shadows, floating surfaces, and cards
 
-### Shadows
+### Borders and shadows
 
-`.shadow(..)` takes a `Shadow`: a color, an offset, a blur radius and the **silhouette** of the view that casts it. Backends blur that silhouette themselves, so it must be the caster's own shape (the one you fill or clip with), or the shadow will not follow the outline:
+`Border` and `Shadow` both accept reactive signals for colors and metrics. `.border(color, width)` strokes square edges; `.border_shape(shape, color, width)` strokes any shape outline; `.border_with(Border::new(color, width)...)` adds `.corner_radius(points)`, `.shape(shape)`, or `.edges(EdgeSet)`.
+
+`Shadow::new(radius)` starts a shadow with a blur radius and automatically inherits the caster's `.clip(...)` silhouette (falling back to a rectangle when unclipped). Chain `.color(...)`, `.offset(x, y)`, and `.silhouette(shape)` as needed:
 
 ```rust
 use waterui::prelude::*;
-use waterui::shape::{FixedRoundedRectangle, ShapeExt};
+use waterui::theme::color::{Border as BorderColor, Foreground, Surface};
 
 fn tile() -> impl View {
-    let shape = FixedRoundedRectangle::new(12.0);
+    let shape = RoundedRectangle::new(12.0);
+
     text!("Tile")
         .padding()
-        .background(shape.fill(theme_color::Surface))
-        .border_with(Border::new(theme_color::Border, 1.0).corner_radius(12.0))
-        .shadow(Shadow::new(
-            Color::new(theme_color::Foreground).with_opacity(0.15),
-            Vector::new(0.0, 4.0),
-            12.0,
-            shape,
-        ))
+        .background(shape.fill(Surface))
+        .border_with(Border::new(BorderColor, 1.0).corner_radius(12.0))
+        .shadow(
+            Shadow::new(12.0)
+                .color(Color::from(Foreground).with_opacity(0.15))
+                .offset(0.0, 4.0)
+                .silhouette(shape),
+        )
 }
 ```
-
-`.border(color, width)` draws square corners, so a rounded tile uses `.border_with(..)` with the same radius in points. The shadow color is built from a token, so it follows both appearances.
 
 ### Floating surfaces
 
-`.floating()` promotes any view to a themed, elevated surface: a container fill, a clip radius, ambient and key shadows, and a minimum touch target. The shadows resolve against the interaction state of the control inside, so a style can raise a floating action button while it is hovered. It changes the container and keeps the wrapped control's semantic identity, so a floating button is still a button. `.floating_with(style)` supplies explicit `FloatingStyle` tokens:
+`.floating()` promotes a view to the platform's elevated floating layer while preserving the semantic identity of the control inside (a floating button remains a button):
 
 ```rust
 use waterui::prelude::*;
-use waterui::style::FloatingStyle;
 
-fn actions() -> impl View {
-    let round = FloatingStyle {
-        clip_radius: 0.5,
-        ..FloatingStyle::default()
-    };
+fn floating_actions() -> impl View {
     hstack((
         button("Compose").action(|| {}).floating(),
-        button("Share").action(|| {}).floating_with(round),
+        button("Share").action(|| {}).floating(),
     ))
+    .spacing(12.0)
 }
 ```
 
-A bare `.floating()` reads the `FloatingStyle` in the environment, and a style package or your own `env.install(style)` can provide one. Without one it falls back to `FloatingStyle::default()`, which is itself written in tokens (`Surface` for the container, `Accent` for the content, a 44-point minimum target), so the surface is still correct.
+Apple backends realize `.floating()` with native floating chrome; Hydrolysis delegates it to the active style package's floating surface treatment (including interaction-driven elevation changes).
 
 ### Cards
 
-`Card` groups related content under an optional title and subtitle. Its chrome comes from a `CardTheme` in the environment, with three `CardStyle`s (`Elevated`, `Filled` and `Outlined`) and `Automatic`, which picks the theme's default:
+`Card` groups content with an optional title and subtitle under `CardStyle::Automatic`, `Elevated`, `Filled`, or `Outlined`:
 
 ```rust
 use waterui::prelude::*;
@@ -469,11 +457,11 @@ fn plan_card() -> impl View {
 }
 ```
 
-The Material 3 style package installs a `CardTheme`; neither the Apple backend nor Hydrolysis installs one itself. In an environment with none, a `Card` lays out its title, subtitle and content as a plain stack with no fill, border or shadow, so a card you expect to see chrome on needs a style that provides one.
+Each Hydrolysis style package provides its own card chrome; in a minimal environment with no card theme installed, `Card` falls back to laying out its title, subtitle, and body cleanly without synthetic chrome.
 
 ## Style is an attribute
 
-WaterUI does not have a `CheckboxToggle` next to `SwitchToggle`, or a `RadioPicker` next to `MenuPicker`. A component's semantics are fixed, and its presentation is chosen by an attribute, a theme token, an environment plugin, or the platform default of the backend:
+WaterUI keeps component semantics fixed and selects presentation through attributes, theme tokens, or platform defaults rather than parallel widget types:
 
 ```rust
 use waterui::prelude::*;
@@ -482,39 +470,62 @@ fn preferences(notify: &Binding<bool>) -> impl View {
     vstack((
         toggle("Notifications", notify),
         Toggle::new("Remember me", notify).checkbox(),
-        button("Save").style(ButtonStyle::BorderedProminent).action(|| {}),
+        button("Save")
+            .style(ButtonStyle::BorderedProminent)
+            .action(|| {}),
     ))
 }
 ```
 
-`Toggle` covers the switch and the checkbox, `Picker` covers menu, radio and segmented, `Button` carries its emphasis in `ButtonStyle`, and `Card` in `CardStyle`. Each backend draws the result in its platform's own idiom: the Apple backend with AppKit and UIKit controls, and Hydrolysis through its style package. If you find yourself wanting a new *type* to get a different look, ask for a new style value instead.
+`Toggle` covers switches and checkboxes, `Picker` covers menus, radios, and segmented controls, `Button` carries emphasis in `ButtonStyle`, and `.control_size(ControlSize)` sets an ambient control size (`ExtraSmall`, `Small`, `Medium`, `Large`, `ExtraLarge`) over a subtree.
 
-## Material 3 on Hydrolysis
+## Hydrolysis themes: `hydrolysis-m3` and `hydrolysis-glass`
 
-Hydrolysis draws every pixel itself and is independent of any look. How a button or a switch appears comes from a **style package**, and the Material Design 3 package is `hydrolysis-m3`. Every Hydrolysis host that `water` generates (desktop, web and Android) runs with `hydrolysis_m3::Material3::defaults()`, the baseline light and dark roles that follow your color scheme. A Hydrolysis `water preview` uses it too; `--theme material3` is the default and currently the only value (see [the preview chapter](../07-tools/01-preview.md)).
+Hydrolysis renders every pixel itself and separates drawing mechanics from visual design through pluggable `hydrolysis::Style` packages. Two first-party style packages ship alongside WaterUI. `hydrolysis-m3` (`Material3`) implements Material Design 3 widget metrics, motion, elevation, and Material You color schemes. `hydrolysis-glass` (`Glass`) draws translucent backdrop-refracting glass chrome on Cherenkov backdrop materials, with rim highlights and `.material_group()` shape merging.
 
-Because views read portable tokens, nothing in your tree names the package. `Accent`, `Surface` and `Foreground` map onto the active Material scheme, and swapping the style re-themes the whole app. Prefer the portable tokens in any view that should also run on the Apple backend.
+Choose the theme in `Water.toml` under `[hydrolysis] theme` (`"material3"` or `"glass"`), override per run with `water run --theme material3|glass`, or preview either theme directly:
 
-The style is the third argument of `hydrolysis::run(app, env, style)`, which the generated host calls. `Material3` also builds a scheme from a Material You seed color:
+```bash
+water preview my_view --backend hydrolysis --theme material3 --output preview-m3.png
+water preview my_view --backend hydrolysis --theme glass --output preview-glass.png
+```
+
+Because your views use portable `waterui::theme::color::*` tokens, switching between `material3`, `glass`, and native Apple backends requires no view changes.
+
+When driving Hydrolysis directly from Rust (or overriding the managed runner's style by installing `hydrolysis::RuntimeStyle::new(style)` in `app(mut env)`), construct either style directly:
 
 ```rust,ignore
 use hydrolysis_m3::{Argb, Material3, MaterialColorMode, MaterialColorSource};
 
-// A fixed scheme from a seed, light or dark.
+// Baseline Material 3 light/dark defaults
+let defaults = Material3::defaults();
+
+// Seed-generated Material You scheme
 let light = Material3::with_seed(Argb(0xFF6750A4));
 let dark = Material3::with_seed_mode(Argb(0xFF6750A4), MaterialColorMode::Dark);
 
-// Paired light/dark schemes from one source, picking one mode.
+// Paired light/dark schemes from one source
 let source = MaterialColorSource::new(Argb(0xFF6750A4));
 let schemes = source.schemes();
 let picked = Material3::with_color_schemes(&schemes, MaterialColorMode::Light);
 ```
 
-The Material-specific roles (`Primary`, `OnPrimary`, `PrimaryContainer`, `SurfaceContainerHighest`, `OnSurfaceVariant` and the rest) live in `hydrolysis_m3::color` and resolve from the installed scheme. Use them only where the design is specifically Material; a view that uses `theme_color` tokens stays portable.
+Material-specific role tokens (`Primary`, `OnPrimary`, `PrimaryContainer`, `SurfaceContainerHighest`, `OnSurfaceVariant`, and others) live in `hydrolysis_m3::color`; use them only when a screen is deliberately Material-specific.
+
+For the glass theme, construct `hydrolysis_glass::Glass` for an appearance and optional translucency level:
+
+```rust,ignore
+use hydrolysis_glass::{Glass, Translucency};
+use waterui::theme::ColorScheme;
+
+let light = Glass::light();
+let dark = Glass::dark();
+let matched = Glass::for_scheme(ColorScheme::Dark).with_translucency(Translucency::DEFAULT);
+```
 
 ## Where to go next
 
-- [Icons](12-icons.md) covers the icon-set crates; pick one set per app and color its icons with the tokens from this chapter.
-- [Overlays](10-overlays.md) covers the sheets and dialogs that sit above your content.
-- [Gradients](../05-graphics/06-gradients.md) and [filters](../05-graphics/04-filters.md) take color work beyond flat fills.
-- [Accessibility](../06-advanced/05-accessibility.md) covers contrast and the accessibility tree that styled views still need.
+- [Icons and SVG](12-icons.md) covers portable icon-set crates, Apple-only `SfSymbol`, and `waterui::svg::Svg`.
+- [Sheets, dialogs, popovers, and snackbars](10-overlays.md) covers modal and transient surfaces.
+- [Animated gradients](../05-graphics/06-gradients.md) and [filters](../05-graphics/04-filters.md) go deeper into GPU fills and post-processing.
+- [Accessibility](../06-advanced/05-accessibility.md) covers contrast, reduced motion, and assistive technology semantics.

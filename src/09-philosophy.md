@@ -2,286 +2,143 @@
 
 > **In this chapter, you will:**
 >
-> - Learn what "native" means in WaterUI, and what it deliberately excludes
-> - See how a component's semantics are defined once and realized per platform
-> - Understand why style is an attribute, and why defaults belong to the framework
-> - Learn the reactivity rules that shape every API, and why layout is frozen
-> - Read the principles a contribution is measured against
+> - Read the eleven design principles that govern WaterUI's APIs, backends, and reviews
+> - Understand what "native" means in WaterUI and how Apple and Hydrolysis divide responsibilities
+> - See why fine-grained reactivity, explicit state ownership, and static dispatch are non-negotiable
+> - Learn why capabilities start as contracts and why layout and foundations change only deliberately
 
-These rules are constraints on every WaterUI feature, refactor, and review. They
-override convenience, and they explain why much of the API looks the way it does.
-The source of truth is the design-principles section of the framework's
-`AGENTS.md`; this chapter explains the reasoning.
+Every API choice in WaterUI traces back to a concrete set of constraints. Those constraints override short-term convenience during feature design and code review, and they explain why WaterUI's API looks different from both virtual-DOM frameworks and wrapper-heavy cross-platform toolkits. This chapter unpacks the reasoning behind all eleven principles.
 
-## Style is an attribute, not a component
+## 1. Style is an attribute, not a separate component
 
-`Toggle` covers switch and checkbox: `.style(ToggleStyle::Checkbox)` picks one,
-and the default, `ToggleStyle::Automatic`, is a checkbox on macOS and a switch
-elsewhere. `Picker` covers menu, radio, and segmented through
-`.style(PickerStyle::...)`. `List` has no style method at all: inside a
-`NavigationSplitView` sidebar it takes the platform's sidebar presentation, and
-its sections get the platform's section chrome, inset-grouped on iOS. You
-choose the presentation with an attribute (`.style(...)`), theme tokens, an
-environment plugin, or the backend's platform default.
+`Toggle` covers both switches and checkboxes: `.style(ToggleStyle::Checkbox)` selects a checkbox, while the default `ToggleStyle::Automatic` renders a checkbox on macOS and a switch on iOS and Android. `Picker` covers menus, radio groups, and segmented controls through `.style(PickerStyle::...)`. `List` adapts to context (for example, adopting sidebar presentation inside a `NavigationSplitView` sidebar and inset-grouped sections on iOS).
 
-There is no `CheckboxToggle` or `GroupedList`, and there will not be. Semantic
-identity is fixed; visual presentation is a property of the surrounding context.
-See [Styling](03-ui/11-styling.md) for the mechanics.
+You choose presentation through `.style(...)`, theme tokens, environment plugins, or the backend's platform default. WaterUI does not define parallel types such as `CheckboxToggle`, `RadioPicker`, or `GroupedList`. Semantic identity stays fixed; presentation belongs to the surrounding context. See [Styling](03-ui/11-styling.md).
 
-## Every backend realizes a component with its platform's look
+## 2. Every backend realizes a component with its platform's look
 
-A component's semantics and API are defined once, in Rust. Each backend then
-realizes that definition in its own way:
+A component's semantics and API are defined once in Rust, and every backend realizes them through `NativeBackend`. On Apple, `waterui-apple` drives AppKit and UIKit directly through `objc2`: it uses the platform control where that control covers the full semantic, and composes AppKit or UIKit views in Rust otherwise. On Hydrolysis (`hydrolysis`, Android included), the backend draws the component through a style package (`hydrolysis-style`, such as `hydrolysis-m3` or `hydrolysis-glass`).
 
-- **Apple** realizes components with AppKit and UIKit, driven through `objc2`.
-  Where the platform's control carries the whole semantic, the backend uses that
-  control. Where it does not, the backend builds a composition of AppKit or UIKit
-  views, written in Rust, inside the backend.
-- **Hydrolysis**, Android included, draws the component itself, through a style
-  package that supplies the platform's look.
+The `waterui` crate itself is style-agnostic and carries no visual design-language styling. It holds only components delegated to backends (including `Card`, `Badge`, and `Disclosure`), control-flow and async state-routing combinators (`when`, `Suspense`, `ErrorView`), and document-structure lowering to semantic primitives such as Markdown.
 
-A shared composition, built from `vstack`, `hstack`, `padding`, and theme tokens
-and rendered the same way by every backend, is the exception, reserved for a
-short list of simple containers. `Card` is one: its body is a `vstack` of title,
-subtitle, and content, padded and decorated from the `CardTheme` in the
-environment. Everything else, `Badge` included, is a view each backend realizes.
+A missing OS control is never a reason to drop a component on a platform: the backend builds it. Earlier versions of WaterUI composed components in Rust to avoid writing hand-maintained C FFI bindings for every widget. With `objc2` on Apple and self-drawn Hydrolysis on Android and desktop, backends compose or draw native primitives directly. See [Backends](08-internals/04-backends.md).
 
-A control that is missing, or that lacks part of a semantic, is never a reason to
-drop the feature on a platform. The backend builds it. This is a change from
-older versions of the framework, which composed existing components in Rust
-wherever possible because every native component needed a hand-written FFI
-binding. The Apple backend now wraps UIKit and AppKit directly, so Rust composes
-native views freely, and the Android backend is self-drawn by Hydrolysis rather
-than a set of View bindings. See [Backends](08-internals/04-backends.md) for how
-each one is built.
+## 3. Native means platform-coupled
 
-## Native means platform-coupled
+A native realization projects WaterUI semantics directly into the platform's canonical object model, lifecycle, accessibility, input, graphics, or media pipeline. It may come from the OS or an official platform extension inseparable from it.
 
-A native implementation projects WaterUI semantics directly into the platform's
-canonical object model, lifecycle, accessibility, input, graphics, or media
-pipeline. It can come from the OS or from an official extension package
-inseparable from the platform.
+Being preinstalled does not make a library native. A package that ships a largely self-contained, portable engine or runtime owning the domain and substantially expanding the dependency closure is not native: ExoPlayer/Media3, WaterKit, Zenwave, Hydrolysis, FFmpeg, GStreamer, Flutter, and React Native all fall outside that label.
 
-A package is *not* native when it supplies a largely self-contained engine or
-runtime that owns the domain, is meaningfully portable, and substantially expands
-the dependency closure. Being preinstalled is not the test. Under this
-definition ExoPlayer/Media3, WaterKit, Zenwave, Hydrolysis, FFmpeg, GStreamer,
-Flutter, and React Native are all *not* native, however useful they are.
+Each layer is classified on its own. Using native hardware codecs, protected surfaces, media sessions, or platform controls around an application-owned playback engine does not make that engine native. Likewise, `NativeView` is an internal backend-leaf marker, not proof that a realization is native.
 
-Layers are classified independently. Native controls, decoders, surfaces, or
-services around an application-owned playback or rendering engine do not make
-that engine native. `NativeView` is an internal backend-leaf marker; it is not
-evidence that a realization is native.
+## 4. Apple bridges native; Hydrolysis draws
 
-## Apple bridges native; Hydrolysis draws
+The Apple backend bridges AppKit and UIKit; Hydrolysis is the self-drawn realization and the Android backend. Neither is a runtime fallback for the other. A broken native bridge is a bug to fix, never a signal to switch renderers silently.
 
-The Apple backend bridges AppKit and UIKit. Hydrolysis is the self-drawn
-realization, and it is how Android is supported. Neither is a rescue for the
-other.
+Content that is drawn rather than controlled (particle systems, charts, QR codes) is self-drawn on every backend through `waterui-graphics`, never handed off to a third-party engine called native.
 
-Content that is drawn rather than controlled, such as particle systems and QR
-codes, is self-drawn on every backend. It is never handed to a third-party
-parallel engine and called native.
+Two media-heavy components show the boundary clearly. Video uses AVPlayer and AVKit on Apple platforms and the browser's `<video>` element on the web (where `video-gpu` is not built); other platforms use WaterUI's WaterKit and GPU-surface player (`waterui-video-gpu`), without ExoPlayer or Media3, while still integrating platform controls, hardware decoders, and media sessions around it ([Media](04-rich/01-media.md)). Maps bridge MapKit on Apple platforms; platforms without an equivalent native map primitive use WaterUI's MapLibre-style vector map (`waterui-map-gpu`) built on Cherenkov and `wgpu` ([Maps](04-rich/02-maps.md)).
 
-The self-drawn realization is a deliberate backend, never a runtime fallback. A
-failed native bridge is an error to fix; it must not silently switch
-realizations.
+Pixel-identical output across platforms is not a goal. Controls look and behave like controls on the host platform.
 
-Two components show where the line falls:
+## 5. Native bridges preserve tree shaking and proportional size
 
-- **Video** uses AVPlayer and AVKit on Apple platforms, and the browser's
-  `<video>` element on the web where the GPU video path is not built. Every other
-  platform uses the WaterKit and GPU-surface player, without ExoPlayer or Media3.
-  Native controls, codecs, protected surfaces, media sessions, and output devices
-  may still serve as layers around that player. See [Media](04-rich/01-media.md).
-- **Maps** use MapKit on Apple platforms. Platforms without a suitable map
-  primitive use WaterUI's MapLibre-style vector realization on Cherenkov and
-  wgpu. A bundled portable map engine is not a native map. See
-  [Maps](04-rich/02-maps.md).
+A bridge makes reachable only the platform code and narrow glue needed by the features an application actually uses. Hiding an entire third-party framework behind FFI, reflection, string-keyed service registries, umbrella dependencies, or broad keep rules roots the dependency graph and defeats Cargo feature pruning, linker dead stripping, and Android's R8 shrinker.
 
-The trade-off is that pixel-identical rendering across platforms is not a goal. A
-button looks like a platform button on each platform. For the rendering pipeline
-behind the self-drawn path, see [Rendering](08-internals/01-rendering.md).
+Disabling a feature removes its Rust code, platform code, resources, and transitive dependencies from the shipped artifact. Backend dependencies stay feature-granular, and adding a runtime dependency requires measuring before-and-after release artifact sizes on every affected package format.
 
-## Bridges stay proportional
+### Static dispatch and reachability
 
-A bridge makes reachable only the platform code and narrow support code that the
-selected WaterUI features need. Hiding a complete third-party framework or engine
-behind FFI, reflection, service registration, umbrella dependencies, or broad
-keep rules roots the whole dependency graph. It defeats R8, linker dead
-stripping, and Cargo feature pruning, and every app pays for it.
+The framework's own architecture enforces the same proportionality. View trees resolve through monomorphized `View::dispatch` and `NativeBackend` calls, so LLVM inlines across composites and the linker strips unreachable component code. Type erasure (`AnyView`) appears only where the view set is genuinely open at runtime (such as the TypeScript runtime or an explicit `AnyView::new`). Which backend, style, or engine draws a component is fixed at build time by Cargo features, dependencies, or static backend decorators (`.hooks(...)`), never by runtime `Environment` tables or string registries, so missing or conflicting capabilities fail to compile rather than failing when a screen opens.
 
-An unused feature removes its Rust code, platform code, resources, and transitive
-dependencies from the package. Backend dependencies are feature-granular, and a
-new runtime dependency requires a measured before-and-after release-artifact size
-on every affected packaging format.
+Reachability is verified directly on linked release binaries through `.wreach` linker markers (`waterui-meta`), never guessed from symbol names. Properties determined by the realized tree, such as `StretchAxis`, are read from realized `SubView` nodes instead of being declared and forwarded by hand through every composite wrapper. Development builds enable `erased-dispatch` to keep monomorphized compile times down while preserving public types and runtime behavior; release builds never carry it.
 
-## Default appearance is the framework's job
+See [How WaterUI renders](08-internals/01-rendering.md) for how dispatch and `.wreach` work under the hood.
 
-Backends read theme tokens rather than hard-coding platform colors. The tokens
-include `Foreground`, `Background`, `Surface`, `SurfaceVariant`, `Border`,
-`Accent`, `MutedForeground`, `TertiaryForeground`, `DisabledForeground`,
-`AccentForeground`, `AccentContainer`, `Tertiary`, `TertiaryContainer`,
-`SelectionContainer`, `SelectionForeground`, `UnemphasizedSelection`, `Error`,
-and `ErrorForeground`, all in `waterui::theme::color`. A component's realization
-reads the token rather than hard-coding `.label`, `.systemBackground`, or
-`NSColor.windowBackgroundColor`; the platform's own colors enter through the
-theme the backend installs into the environment.
+## 6. Default appearance is the framework's job
 
-The test is simple: view code with no extra modifiers must produce
-platform-correct output. If app code has to reach into a backend to make defaults
-right, that exposes a backend bug, and it is fixed in the backend. See
-[Styling](03-ui/11-styling.md) for using tokens and
-[Environment](02-core/03-environment.md) for how they flow down the tree.
+Backends read semantic theme tokens (`Foreground`, `Background`, `Surface`, `SurfaceVariant`, `Border`, `Accent`, `MutedForeground`, `TertiaryForeground`, `DisabledForeground`, `AccentForeground`, `AccentContainer`, `Tertiary`, `TertiaryContainer`, `SelectionContainer`, `SelectionForeground`, `UnemphasizedSelection`, `Error`, `ErrorForeground` in `waterui::theme::color`) instead of hard-coding `.label`, `.systemBackground`, or `NSColor.windowBackgroundColor`. Platform colors enter through the theme the backend installs into the environment.
 
-## Unsupported means only the platform could supply it
+Plain view code with zero extra modifiers should produce platform-correct output in both light and dark modes. If app code has to reach into backend details just to get sensible defaults, that is a backend bug and gets fixed in the backend.
 
-A capability is explicitly unsupported on a platform only when it depends on an
-asset or service that the platform alone can supply and that the platform does
-not have. SF Symbols is the example: Apple platforms ship them, and Android has
-no OS icon catalog. Portable code depends on an icon-set crate such as
-`waterui-icons-lucide`, `waterui-icons-material-icon`, or
-`waterui-icons-fontawesome7`, and bundling a Material font and calling it
-"system" is the dishonest alternative. See [Icons](03-ui/12-icons.md).
+## 7. Unsupported means only the platform could supply it
 
-This is a narrow exception. A missing control, or a control lacking part of a
-semantic, is never such a case: the backend builds it. Each genuinely
-unsupported capability is documented, never hidden behind a fallback.
+A capability is explicitly unsupported on a platform only when it depends on an asset or service that the OS alone can supply and that platform does not have. Apple's `SfSymbol` is the canonical example: Apple OSes ship the SF Symbols catalog, while Android has no equivalent OS icon catalog. `SfSymbol` is compile-time absent on non-Apple targets; portable code uses an icon-set crate (`waterui-icons-lucide`, `waterui-icons-material-icon`, `waterui-icons-fontawesome7`) rather than bundling a Material font and pretending it is a system icon. See [Icons](03-ui/12-icons.md).
 
-## Fine-grained reactivity
+A missing widget is never an "unsupported capability": the backend implements it per Principle 2. Genuinely unsupported platform capabilities are documented and fail at compile time or via explicit contract violations, never behind silent fallbacks.
 
-WaterUI uses precise per-`Binding` and per-`Computed` updates. There is no
-virtual DOM, no tree diff, and no reconciliation pass:
+## 8. Fine-grained reactivity is non-negotiable
+
+WaterUI updates UI through precise per-`Binding` and per-`Computed` subscriptions. There is no virtual DOM, no structural tree diff, and no reconciliation pass over unchanged widgets:
 
 ```text
 Binding<i32> changes from 0 to 1
   |
   v
-Computed<Str> = "Count: 1"   (only this recomputes)
+Computed<Str> = "Count: 1"   (only this signal recomputes)
   |
   v
-the label's text property    (only this property updates)
+text leaf's content           (only this node updates)
 ```
 
-Update cost is proportional to the number of affected signals, not to the size of
-the tree. No other widget is touched. Collections report precise changes in the
-same way, so a list never diffs its old rows against new ones: a row's identity
-is its item's id (for `Identifiable` items) or its index, never something
-inferred by comparing trees.
+Update cost scales with the number of affected signals, not the size of the view tree. Collections propagate targeted mutations by `Identifiable` id rather than diffing old and new row trees.
 
-This is a hard constraint on API design. An API that would force a structural
-recompute to change one value is rejected. APIs over dynamic state accept
-signals (`impl IntoComputed<T>`, `impl Signal<Output = T>`, or `Binding<T>`) so
-callers never need `watch(...)`.
+APIs over dynamic state accept signals (`impl IntoSignal<T>`, `impl Signal<Output = T>`, `&Binding<T>`, or `IntoSignalF32` for `f32`) so callers never have to reach for `watch(...)` just to animate or update a property. Any API that forces a structural subtree rebuild on a scalar value change is rejected.
 
-`Dynamic::watch` is the escape hatch, not the tool. It replaces the watched
-subtree and discards state owned inside it. The direct replacements are:
+`Dynamic::watch` is an escape hatch that discards state owned inside the replaced subtree. Prefer direct reactive bindings:
 
 ```rust,ignore
-text!("{status}")                                // reactive text
-Photo::new(url).blur(blur.clone())               // reactive value
-Lazy::for_each(rows.clone(), row_view)           // dynamic set of views
+text!("{status}")                           // reactive formatted text
+Photo::new(url).blur(blur.clone())          // reactive filter parameter
+VStack::for_each(rows.clone(), row_view)    // identity-tracked collection
 ```
 
-`Photo` (`waterui::media::Photo`) requires the `media` feature, and `.blur`
-requires the `effects` feature, which the default `gpu` feature turns on.
+(`Photo` requires the `image` feature; `.blur` requires `effects`, which `gpu` enables.)
 
-Reading a value with `.snapshot()` inside a view body freezes it at build time,
-so it does not belong there. The patterns are covered in
-[Reactive state](02-core/02-reactive.md).
+Never call `.snapshot()` inside a view body: it reads once at construction time and never subscribes. See [Reactive state](02-core/02-reactive.md).
 
-### No React-style state slots
+## 9. React-style local state slots are forbidden
 
-Component identity is never inferred from body call order. There are no
-renderer-provided local state slots, no hook-like storage, no body-position keys,
-and no cursor-indexed state. A backend is never taught a slot mechanism to
-accommodate a component; the component is refactored instead.
+Component identity and state are never inferred from body call order. WaterUI has no renderer-provided local state slots, hook cursors, or body-position state stores, and backends never implement them.
 
-Mutable UI state is an explicit `Binding`, `Computed`, or `impl Signal`, owned at
-the right semantic level and passed through the API. Views are consumed rather
-than retained: `View::body(self, env)` takes `self` by value, so a view struct is
-moved when its body is evaluated. A component recreated by `when(...)` or
-`watch(...)` loses its instance state, and that is correct, since a new instance
-is being initialized. If preserving state across a rebuild seems necessary, the
-state is owned at the wrong level. See [The View trait](02-core/01-view.md).
+Mutable UI state is an explicit `Binding`, `Computed`, or `impl Signal` owned at the right semantic level and passed into views. Because `View::body(self, env)` consumes `self` by value, recreating a view inside `when(...)` or `watch(...)` initializes a fresh instance. If state needs to survive that rebuild, lift the `Binding` to the owner above the branch. See [The View trait](02-core/01-view.md).
 
-## Layout is frozen
+## 10. Foundations change only with deliberate approval
 
-The layout system is frozen as of 0.5.0. That covers the proposal protocol,
-`StretchAxis`, stack sizing and allocation, every container in `waterui-layout`,
-and the leaf contracts backends implement. Layout and gestures behave
-identically on every backend; typesetting (shaping, line breaking, line metrics)
-belongs to the text leaf, and each platform decides it.
+`waterui-core`, the foundational animation, reactivity, and layout primitives, and the shared backend contracts (`waterui-backend-core`) do not churn opportunistically. External frameworks are evidence for values and behavior, never justification to import another abstraction model into WaterUI's core.
 
-The framework's `docs/layout-spec.md` describes these semantics normatively. A
-difference between that document and the code is a bug in the code, and a backend
-that deviates is fixed in the backend. Changing the semantics themselves is a
-major-version decision, not a pull-request detail. See
-[Layout](03-ui/02-layout.md) and [The layout engine](08-internals/03-layout-engine.md).
+### Layout is frozen
 
-## Fail fast
+The layout system (the proposal protocol, `StretchAxis`, stack sizing and allocation, every container in `waterui-layout`, and backend leaf contracts) is frozen as of 0.5.0 and normatively specified in `docs/layout-spec.md`, with a single major-version amendment at 0.6.0 adding response geometry. Layout and gestures behave identically across every backend; typesetting (shaping, line breaking, and line metrics) belongs to each platform's text leaf.
 
-An unexpected state surfaces early with a clear message rather than degrading
-silently into a plausible-looking default. A contract violation panics in a
-debug build and is logged through `tracing` in a release build, because the
-framework runs inside your application and must not take it down casually. A
-color token that no backend or theme installed is one example: a debug build
-panics naming the token, and a release build logs that error and draws opaque
-black. Tooling and tests crash outright.
+Any disagreement between `docs/layout-spec.md` and code is a bug in the code. Changes to layout semantics require a major-version maintainer decision and are gated mechanically in CI by `.github/workflows/layout-decision.yml`. See [The layout engine](08-internals/03-layout-engine.md).
 
-Silent fallbacks hide the bug and move the failure somewhere harder to diagnose.
-See [Error handling](06-advanced/04-error-handling.md).
+## 11. Capabilities are contracts first
 
-## Signals, not streams
+Every new capability starts as a general contract: a trait that providers implement (`XContent` when drawing directly, `XSource` when supplying external frames) paired with a view leaf realized once by every backend (`GpuContent` -> `GpuView`, `AppleContent` -> `AppleView`, `AndroidContent` -> `AndroidView`).
 
-Reactive streams model sequences of events over time; signals model the current
-value of a piece of state. UI wants the latter. A text field always has a current
-value, a label always shows current text, and a subscriber connecting late needs
-the value now rather than a replay.
+A chart, a CEF browser page, a barcode, or a MapKit map is simply an implementer of its contract. Backends never special-case a provider by type name, `Environment` key, or string registry, and providers never reach into backend internals. If a provider does not fit the contract, redesign the contract rather than adding an exception.
 
-`Binding<T>` is state plus change notification, and `Computed<T>` is a derived
-value. Every signal answers `snapshot()` with its current value and `watch(...)`
-with a subscription to the changes that follow.
+## Supporting habits
 
-## Rust all the way
+A few engineering habits reinforce these eleven principles across the codebase.
 
-Application logic, UI composition, state, and layout algorithms are all Rust, and
-so are the backends, apart from the thin native host each keeps beside its crate
-(a Swift package, a Kotlin host library). This buys memory safety without a
-garbage collector and one language for business logic and UI. The cost is the boundary with the
-platform, which each backend keeps narrow.
+WaterUI fails fast on broken invariants. Contract violations panic in debug builds and log through `tracing` in release builds (returning a documented safe behavior instead of crashing an app in production), while CLI commands, tests, and build scripts abort immediately on invalid input. Silent defaults only hide bugs and delay diagnosis; see [Error handling](06-advanced/04-error-handling.md).
 
-## The water metaphor
+Reactivity models signals rather than event streams. UI elements always have a current value, and late subscribers need that value immediately, so `Binding<T>` and `Computed<T>` represent time-varying values directly: `snapshot()` reads the current state, and `watch(...)` subscribes to future updates.
 
-Water takes the shape of its container without changing what it is. The same view
-tree flows through the Apple backend and Hydrolysis unchanged, and each gives it
-a local shape. The API follows: `StretchAxis::MainAxis` means "expand along
-whatever axis the parent uses," `Foreground` is a slot rather than a hex value,
-and a body font resolves to the platform's own text face depending on where it
-lands.
+Everything stays in Rust from application logic and reactive state down through layout and backend realizations, leaving only thin platform hosts (a Swift embedding package, an Android Kotlin host) beside their crates. The same view tree flows through `waterui-apple` and `hydrolysis` unchanged while adapting to its host: `StretchAxis::MainAxis` adapts to its parent stack, `Foreground` resolves through the platform theme, and semantic font slots resolve to the host's typography scale.
 
-## Principles for contributors
+## Checklist for contributors
 
-1. **Style is an attribute.** Add a variant to an existing semantic component
-   rather than a parallel type.
-2. **Realize per backend.** Define semantics once in Rust; Apple composes or
-   wraps AppKit and UIKit, Hydrolysis draws through style packages. A shared
-   composition, such as `Card`, is the rare exception.
-3. **Keep bridges proportional.** An unused feature removes its code,
-   resources, and dependencies from the package.
-4. **Defaults come from theme tokens.** Fix a wrong default in the backend, not
-   in view code.
-5. **Signals, never slots.** Accept `impl IntoComputed<T>` or
-   `impl Signal<Output = T>`; own state explicitly.
-6. **Type safety over runtime checks.** Encode invariants in the type system;
-   prefer generics and traits over enums and type erasure.
-7. **Never degrade a public trait for object safety.** Expose the friendliest
-   signature and erase types privately behind a shim.
-8. **Fail fast.** A contract violation panics in a debug build and is logged in
-   a release build; it never hides behind a silent default.
-9. **Foundations change deliberately.** `waterui-core`, the reactivity,
-   animation, and layout primitives, and the shared backend contracts change
-   only with the maintainer's explicit approval of that change.
+1. Keep style as an attribute (`.style(...)` or theme tokens) rather than adding parallel component types.
+2. Define semantics once in Rust and realize them per backend through `NativeBackend`.
+3. Keep bridges and features proportional; verify unused features strip out.
+4. Read defaults from theme tokens and fix bad defaults in backends, not in view code.
+5. Accept `impl IntoSignal<T>` / `impl Signal<Output = T>` / `&Binding<T>` and own state explicitly without renderer slots.
+6. Enforce invariants in the type system with generics and traits rather than enums, string keys, or runtime erasure.
+7. Never degrade a public trait for object safety; hide `dyn` shims privately when erasure is truly needed.
+8. Express new capabilities as general contracts (`XContent` -> `XView`), never backend special cases.
+9. Fail fast on contract violations; treat frozen layout and core foundations as deliberate major-version boundaries.
 
-To put these principles to work in your own crate, continue with
-[Library authoring](08-internals/05-library-authoring.md).
+To apply these principles to your own crate, continue with [Library authoring](08-internals/05-library-authoring.md).

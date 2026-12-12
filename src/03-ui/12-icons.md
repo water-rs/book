@@ -1,24 +1,24 @@
 # Icons and SVG
 
 > **In this chapter, you will:**
-> - Pick a portable icon set and render its icons as ordinary views
-> - Size, tint and label icons, and let them follow the surrounding foreground color
-> - Know why `SystemIcon` and SF Symbols are Apple-only and have no substitute elsewhere
-> - Draw your own artwork with `Svg::new`, `Svg::from_path` and `Svg::from_stroke_path`
+> - Pick a portable icon-set crate (`waterui-icons-lucide`, `waterui-icons-material-icon`, or `waterui-icons-fontawesome7`) and render its `Icon` views
+> - Size, recolor, RTL-mirror, and label icons with `.icon_size(...)`, `.foreground(...)`, `.auto_mirror(...)`, and `.a11y_label(...)`
+> - Use type-safe Apple `SfSymbol` behind `#[cfg(target_vendor = "apple")]` without relying on a cross-platform system-icon fallback
+> - Draw custom vector artwork with `waterui::svg::Svg` (`Svg::new`, `Svg::from_path`, `.stroked()`, and `Svg::drawing`)
 
-An icon in WaterUI is a view like any other. There is no `Icon` component with a name lookup; instead, an icon-set crate exports one function per icon, and each function returns a view you can put in a stack, a button label or a toolbar. This chapter covers the three portable sets, the single Apple-only exception, and the `Svg` view that the sets are built on.
+An icon in WaterUI is an ordinary view. Rather than passing string names to a runtime lookup table, you depend on an icon-set crate that exports one `snake_case` function per icon returning `waterui::icon::Icon`. That view fits directly into a stack, a `Label`, a button, or a toolbar item.
 
 ## Portable icon sets
 
-Icon sets ship as separate crates, so an app pays only for the one it depends on. **Pick one set per app** and match it to the design language you are targeting.
+Icon packs ship as separate crates so your binary pays only for the set you choose. Pick one set per application and match it to your design language (for example, Material icons with a Material 3 theme):
 
 | Crate | Set | Default rendering |
 |---|---|---|
-| `waterui-icons-lucide` | Lucide (stroke icons) | `Svg`, feature `svg` (default) |
-| `waterui-icons-material-icon` | Material Design icons from Pictogrammers | `Svg`, feature `svg` (default) |
-| `waterui-icons-fontawesome7` | Font Awesome 7 Free | Webfont glyph, `IconGlyph`; `svg` is optional |
+| `waterui-icons-lucide` | Lucide (stroke icons) | SVG (`svg` feature, default) |
+| `waterui-icons-material-icon` | Material Design Icons (Pictogrammers) | SVG (`svg` feature, default; optional webfont) |
+| `waterui-icons-fontawesome7` | Font Awesome 7 Free | Webfont glyph (`webfont` default; `svg` optional) |
 
-Add the crate you want to your app's `Cargo.toml`, then import it under a short alias. Icon names are `snake_case` versions of the upstream kebab-case names: `arrow-left` becomes `arrow_left()`.
+Add the chosen crate to your app's `Cargo.toml` and import it under a short alias. Function names use `snake_case` (`arrow-left` becomes `arrow_left()`):
 
 ```rust,ignore
 use waterui::prelude::*;
@@ -36,73 +36,63 @@ fn toolbar() -> impl View {
 }
 ```
 
-The icon-set crates are separate dependencies, not facade re-exports, so fences that import them are marked `ignore` in this book; the names above are taken from the crates' own documentation and the `examples/icons` example in the framework repository.
+Because icon-set crates are standalone dependencies rather than facade re-exports, blocks that import them are marked `ignore` here; see `examples/icons` in the WaterUI repository for a full compiled sample.
 
-Every Lucide and Material icon is an `Svg` with a 24 by 24 point drawing box. Besides the function, each icon also has a `*_PATH` constant holding its raw path data (`lucide::HOUSE_PATH`, `mdi::HOME_PATH`), which you can feed to `Svg::from_path` or, for Lucide's outline paths, `Svg::from_stroke_path` yourself. Names follow each upstream set, so they differ between sets: Lucide calls the house icon `house`, Material calls it `home`.
+Every pack function returns `waterui::icon::Icon`, regardless of whether the pack is configured for SVG paths or webfont glyphs. Switching between webfont and SVG rendering is a Cargo feature toggle rather than a type change. Icon names follow each upstream catalog, so names differ across sets (Lucide names its home icon `house()`, Material names it `home()`).
 
-### Size and color
+### Size, color, and RTL mirroring
 
-Because an icon is an `Svg`, two methods matter. `.size(width, height)` comes from `ViewExt` and gives the icon a layout box. The drawing scales down to fit a smaller box, but its drawing box is also its largest size: a 24-point icon in a 32-point box stays 24 points and sits centered in the box. `.tint(color)` is an `Svg` method that takes anything convertible to a `Color`.
+Portable icons take their color from `.foreground(...)` and their size from the shared `IconSize` environment channel installed via `.icon_size(...)` (defaulting to `24.0` points, `waterui::icon::DEFAULT_ICON_SIZE`). Both accept reactive signals:
 
 ```rust,ignore
 use waterui::prelude::*;
+use waterui::theme::color::Accent;
 use waterui_icons_lucide as lucide;
 use waterui_icons_material_icon as mdi;
 
 fn status_row() -> impl View {
     hstack((
-        mdi::check_circle().tint(Color::srgb_hex("#10B981")),
-        lucide::star().tint(Color::srgb_hex("#F59E0B")),
-        mdi::heart().size(16.0, 16.0),
+        mdi::check_circle().foreground(Color::srgb_hex("#10B981")),
+        lucide::star().foreground(Accent),
+        mdi::delete().icon_size(20.0),
+        lucide::arrow_left().auto_mirror(false),
     ))
     .spacing(16.0)
 }
 ```
 
-An icon with no `.tint(...)` does not pick a color of its own. It reads the foreground color of the surrounding environment, so the same icon is dark on a light surface and light on a dark one, and a `.foreground(...)` on an ancestor recolors every untinted icon below it. Reach for a theme token before a literal hue; see [Styling](11-styling.md) for the tokens.
+Untinted icons inherit the surrounding `Foreground` color, so they automatically adapt to light mode, dark mode, and ancestor `.foreground(...)` overrides. Reach for theme tokens from [Styling](11-styling.md) before hardcoding hex values.
 
-You can use a token with `.foreground(...)` on the icon, or convert it to a `Color` for `.tint(...)`. The following block compiles against the facade alone, using the generic `Svg` view instead of a set crate:
+Directional icons in icon packs mirror horizontally under `LayoutDirection::RightToLeft` by default without altering accessibility semantics. Call `.auto_mirror(bool_or_signal)` on an `Icon` to override that behavior.
+
+When rendering raw path data directly through the `waterui` facade without an icon-pack crate, use `waterui::svg::Svg::from_path(d, width, height)` with `.foreground(...)` and `.size(...)`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::prelude::theme_color::Accent;
 use waterui::svg::Svg;
+use waterui::theme::color::Accent;
 
 /// Material "home" path data, 24 by 24.
 const HOME: &str = "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z";
 
-fn accent_home() -> impl View {
-    Svg::from_path(HOME, 24.0, 24.0).foreground(Accent).size(20.0, 20.0)
-}
-
-fn red_home() -> impl View {
-    Svg::from_path(HOME, 24.0, 24.0).tint(Color::red()).size(20.0, 20.0)
-}
-```
-
-Do not confuse `.size(w, h)` with `Svg::viewbox(w, h)`. `viewbox` declares the coordinate system the path data was drawn in, which is also the drawing's natural and largest size; shrinking it reframes the artwork instead of resizing it. Use `.size` for layout.
-
-### Font Awesome
-
-Font Awesome defaults to webfont rendering. Its icons are `IconGlyph` constants grouped by style, and you size them with `with_size`:
-
-```rust,ignore
-use waterui::prelude::*;
-use waterui_icons_fontawesome7 as fa;
-
-fn links() -> impl View {
+fn home_icons() -> impl View {
     hstack((
-        fa::solid::HOUSE,
-        fa::regular::HEART.with_size(32.0),
-        fa::brands::GITHUB,
+        Svg::from_path(HOME, 24.0, 24.0)
+            .foreground(Accent)
+            .size(20.0, 20.0),
+        Svg::from_path(HOME, 24.0, 24.0)
+            .foreground(Color::red())
+            .size(28.0, 28.0),
     ))
-    .spacing(16.0)
+    .spacing(12.0)
 }
 ```
 
-The three styles are `solid`, `regular` and `brands`. A webfont glyph is styled text, so the font file must be bundled with the app. Enable the crate's `svg` feature if you would rather have `fa::solid::house()` as an `Svg`, with `*_PATH` and `*_VIEWBOX` constants for the raw data. Those icons keep Font Awesome's own drawing box, which is hundreds of units wide (`HOUSE_VIEWBOX` is a `(width, height)` pair), so give each one a `.size(...)`. Font Awesome Free icons are licensed CC BY 4.0, which requires attribution.
+### Webfont glyphs (`IconGlyph`)
 
-`IconGlyph` is also public on its own, so you can describe a glyph from any icon font yourself. `IconGlyph::new` takes a codepoint and a font family name, and `with_size` and `color` adjust it:
+Font Awesome defaults to webfont rendering with `fa::solid::house()`, `fa::regular::heart()`, and `fa::brands::github()`, backed by bundled Font Awesome fonts (`fa-solid-900.ttf`, `fa-regular-400.ttf`, `fa-brands-400.ttf`). Enabling its `svg` feature switches those same functions to SVG geometry with no font file required. Font Awesome Free icons are licensed under CC BY 4.0 and require attribution.
+
+`waterui::icon::IconGlyph` is public for custom icon fonts. Build one with `IconGlyph::new(codepoint, font_family)`, set a fallback point size with `.with_font_size(size)` (used when no `.icon_size(...)` is active), enable RTL mirroring with `.with_auto_mirror(bool)`, and color it with `.foreground(...)`:
 
 ```rust
 use waterui::icon::IconGlyph;
@@ -111,13 +101,15 @@ use waterui::prelude::*;
 const HOME: IconGlyph = IconGlyph::new('\u{e88a}', "MaterialIcons-Regular");
 
 fn big_red_home() -> impl View {
-    HOME.with_size(32.0).color(Color::red())
+    HOME.with_font_size(32.0).foreground(Color::red())
 }
 ```
 
 ## Accessibility labels
 
-A bare icon carries no text, so a screen reader has nothing to announce. Give every icon that conveys meaning a label with `.a11y_label(...)`:
+`Icon` and `IconGlyph` are hidden from assistive technology (decorative) by default so screen readers never speak private-use Unicode codepoints or raw icon names. Inside labeled controls such as `button(label("Delete").icon(mdi::delete()))`, only the semantic control label is announced.
+
+When a standalone icon conveys meaning on its own, attach `.a11y_label(...)`. That promotes the icon into a single `AccessibilityRole::Image` leaf with your localized label:
 
 ```rust
 use waterui::prelude::*;
@@ -132,38 +124,22 @@ fn delete_icon() -> impl View {
 }
 ```
 
-The label is reactive, so it can be a signal derived from state. Decorative icons that sit next to a text label should be hidden from assistive technology with `.a11y_hidden(true)` instead, so the control is not announced twice. When you hand `Svg::new` a document that has a root `<title>` element, that title is offered as the drawing's label, and an explicit `.a11y_label(...)` wins over it. The [Accessibility chapter](../06-advanced/05-accessibility.md) covers labels in full.
+For standalone `Svg::new(...)` documents, a root `<title>` element supplies the accessible label automatically unless an explicit `.a11y_label(...)` overrides it. See [Accessibility](../06-advanced/05-accessibility.md) for full details.
 
-## SystemIcon and SF Symbols: Apple only
+## Apple SF Symbols (`SfSymbol`)
 
-`SystemIcon` names a glyph from the platform's own icon catalog. Only Apple platforms have one: SF Symbols. `SystemIcon` is therefore intentionally asymmetric.
+WaterUI deliberately has no cross-platform `SystemIcon` type or fallback. Apple platforms ship SF Symbols as part of the OS, whereas Android and desktop Linux have no OS-supplied icon catalog. Rather than substituting a bundled font under a "system icon" name or shipping a cross-platform type that panics on Android, WaterUI keeps Apple's catalog strictly behind `#[cfg(target_vendor = "apple")]`.
 
-- On the Apple backend it renders the named SF Symbol (`"house"`, `"chevron.right"`).
-- Everywhere else it is **unsupported**. Android has no OS-supplied icon catalog, and WaterUI does not substitute a bundled font and call it the system's. A silent substitute would hide the asymmetry from code that should know about it. Hydrolysis, the self-drawn backend that draws Android and Linux, panics when it reaches a `SystemIcon`, with a message naming the icon and pointing you to a packaged icon crate. That includes an Apple target built with the Hydrolysis backend.
+`SfSymbol` lives in `waterui-backend-core` and is re-exported by both `waterui-apple` and `hydrolysis` on Apple targets (and absent at compile time everywhere else). Every symbol is an associated constant generated from Apple's `name_availability.plist` (`SfSymbol::HOUSE`, `SfSymbol::GEARSHAPE`, `SfSymbol::SQUARE_AND_ARROW_UP`) and gated against your build's Apple deployment target, so nonexistent or too-new symbols fail to compile. There is no string constructor. Both `waterui-apple` and `hydrolysis` realize `SfSymbol` on macOS and iOS through the OS symbol catalog.
 
-The framework states this as a rule: a capability is unsupported only when it depends on an asset that the platform alone can supply and that platform lacks. SF Symbols on Android is that case. A missing control is never such a case, which is why the portable sets above exist.
-
-```rust
-use waterui::icon::{SystemIcon, system_icon};
-use waterui::prelude::*;
-
-fn apple_only() -> impl View {
-    hstack((
-        system_icon::home(),
-        system_icon::settings(),
-        SystemIcon::new("wifi"),
-    ))
-    .spacing(16.0)
-}
-```
-
-`system_icon` offers a dozen constructors (`home`, `settings`, `search`, `person`, `plus`, `trash`, `chevron_right`, `chevron_left`, `close`, `checkmark`, `star`, `heart`), each mapped to an SF Symbol name; `SystemIcon::new` and `SystemIcon::from_static` take any other name. Two crates wrap larger name lists: `waterui-icons-sf-symbol` and `waterui-icons-native`. Neither changes the platform rule.
-
-If one codebase must show an SF Symbol on Apple and something else elsewhere, you write that choice yourself. Gate the dependency to Apple targets in `Cargo.toml` and gate every use site with the same condition. Selecting between sibling functions keeps the per-platform choice in one place. The condition below assumes your Apple builds use the Apple backend.
+When one codebase wants SF Symbols on Apple and a portable icon set elsewhere, pair a target-scoped dependency in `Cargo.toml` with `#[cfg]`-selected sibling functions (do not put `#[cfg]` inside a stack tuple, because tuple arity cannot vary by `cfg`):
 
 ```toml
 [target.'cfg(target_vendor = "apple")'.dependencies]
-waterui-icons-sf-symbol = "0.5"
+waterui-backend-core = { version = "0.6", default-features = false }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+waterui-icons-lucide = "0.5"
 ```
 
 ```rust,ignore
@@ -171,7 +147,7 @@ use waterui::prelude::*;
 
 #[cfg(target_vendor = "apple")]
 fn settings_icon() -> impl View {
-    waterui_icons_sf_symbol::gear()
+    waterui_backend_core::SfSymbol::GEARSHAPE
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -180,23 +156,21 @@ fn settings_icon() -> impl View {
 }
 ```
 
-For an app that looks the same on every platform, skip `SystemIcon` entirely and use one portable set.
+If you want identical icons on every platform, skip `SfSymbol` entirely and use one portable icon-set crate.
 
-## Drawing with Svg
+## Drawing with `Svg`
 
-The Lucide and Material sets, and Font Awesome with its `svg` feature, are thin wrappers over `Svg`, which is available as `waterui::svg::Svg`. That module exists only with the facade's `gpu` feature, which is on by default; an app built with `default-features = false` and no `gpu` has no `waterui::svg`. `Svg` parses with `usvg` and records the drawing through the graphics layer, so it renders the same on every backend. Everything it draws is geometry, and it never asks the operating system for a font: an SVG `<text>` element draws nothing, so convert text to paths before using artwork that contains it. (`waterui-svg`'s non-default `text` feature, with `Svg::fonts` taking a font database you build, lays `<text>` out into outlines; the facade does not turn it on.)
+SVG-backed icons build on `waterui::svg::Svg` (from `waterui-svg`, re-exported when the facade's default `gpu` feature is enabled). `Svg` parses markup once with `usvg` and records vector commands onto `Canvas`, so the same artwork renders identically across every backend. By default `Svg` never queries OS fonts and drops `<text>` elements; convert text to outlines in your design tool (or enable `waterui-svg`'s optional `text` feature and pass an explicit `fontdb::Database` to `Svg::fonts`).
 
-There are three constructors.
+`Svg` has two constructors and a stroke modifier:
 
-| Constructor | Input | Use it for |
+| API | Input | Use for |
 |---|---|---|
-| `Svg::new(content)` | A full SVG document | Illustrations and multi-color artwork |
-| `Svg::from_path(d, width, height)` | A path `d` attribute and its box | Filled icons |
-| `Svg::from_stroke_path(d, width, height)` | A path `d` attribute and its box | Outline icons |
+| `Svg::new(markup)` | Full SVG document (`<svg ...>...</svg>`) | Multi-color illustrations and custom artwork |
+| `Svg::from_path(d, width, height)` | SVG path `d` attribute and viewBox size | Filled single-path icons |
+| `Svg::from_path(d, width, height).stroked()` | Path `d` attribute and viewBox size | Outline icons (`stroke-width: 2`, round caps/joins, `fill: none`) |
 
-Bare path data belongs in `from_path` or `from_stroke_path`, which wrap it in a document of the given box. `Svg::new` hands its content to the parser as it is, and content that does not parse as SVG panics when the view renders.
-
-`from_stroke_path` draws with a stroke width of 2, round caps and round joins, and no fill, which is the Lucide convention. `tint` and the inherited foreground recolor a path-data icon. A full document from `Svg::new` takes neither on its own: give it its drawing box with `.viewbox(width, height)`, matching the document's own `viewBox`, and the color then replaces every `currentColor` in it. Paint written as a literal color stays as written:
+Every `currentColor` reference in full SVG markup, as well as the fill or stroke of `Svg::from_path(...)`, resolves live from the environment's `Foreground` color (so `.foreground(...)` recolors the drawing in place without re-parsing). Literal colors inside a full SVG document stay as authored.
 
 ```rust
 use waterui::prelude::*;
@@ -211,24 +185,22 @@ const BADGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 
 
 fn artwork() -> impl View {
     hstack((
-        Svg::from_stroke_path(MENU, 24.0, 24.0),
+        Svg::from_path(MENU, 24.0, 24.0).stroked(),
         Svg::new(BADGE)
-            .viewbox(24.0, 24.0)
-            .tint(Color::srgb_hex("#3B82F6")),
+            .foreground(Color::srgb_hex("#3B82F6"))
+            .size(32.0, 32.0),
     ))
     .spacing(16.0)
 }
 ```
 
-For anything longer than a path, keep the markup in its own file and include it with `include_str!` instead of pasting it into the source, as in `Svg::new(include_str!("logo.svg"))`.
+Keep `.size(width, height)` and `Svg::viewbox(width, height)` distinct: `.viewbox(w, h)` declares the drawing's own coordinate system and ideal size, while `.size(w, h)` from `ViewExt` scales the rendered SVG either down or up to fit your layout box.
 
-An `Svg` built from path data, or a document given a `.viewbox`, follows the foreground color unless you tint it, exactly as the set icons do. To show a bitmap rather than vector art, use the media components in [Assets](../04-rich/05-assets.md).
+For artwork longer than a short path, place the SVG in its own file and embed it with `Svg::new(include_str!("logo.svg"))`. Invalid SVG markup passed to `Svg::new` triggers a contract violation (panics in debug builds, draws nothing in release). If you need a pre-recorded vector `Drawing` to composite manually on a canvas, call `svg.drawing(tint_color)`, which returns `Result<Drawing, usvg::Error>`.
 
-## See also
+## Where to go next
 
-- [Styling](11-styling.md) for theme color tokens and foreground inheritance
-- [Controls](03-controls.md) for putting icons inside buttons
-- [Accessibility](../06-advanced/05-accessibility.md) for labels and hiding decorative views
-- [Platforms](../01-getting-started/05-platforms.md) for the tier each platform sits in
-
-Next, browse the rich components, starting with [assets and fonts](../04-rich/05-assets.md).
+- [Colors, themes, and styles](11-styling.md) covers theme color tokens and foreground inheritance.
+- [Buttons and controls](03-controls.md) shows how `label("...").icon(...)` pairs icons with controls.
+- [Accessibility](../06-advanced/05-accessibility.md) covers accessible labels and decorative hiding.
+- Next in the book: [Assets and fonts](../04-rich/05-assets.md).

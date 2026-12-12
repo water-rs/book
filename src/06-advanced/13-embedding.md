@@ -1,115 +1,79 @@
 # Embedding WaterUI in an existing app
 
 > **In this chapter, you will:**
-> - Declare a crate as embedded with `embedded = true` and build it with `water build`
-> - Mount the result in an existing SwiftUI, UIKit or AppKit app through `WaterUIHost` and `WaterUIHostController`
-> - Mount it in an existing Android activity or fragment through the generated `WaterUi` object
-> - Know who owns the resource directories, and how Rust code reaches them without global state
+> - Mark a WaterUI crate as embedded with `embedded = true` and build host-ready artifacts with `water build`
+> - Mount an embedded view in SwiftUI, UIKit, or AppKit through `WaterUIRuntime`, `WaterUIHost`, and `WaterUIHostController`
+> - Mount an embedded view in an Android activity or fragment through the generated `WaterUi` object
+> - Read per-mount asset directories through `ResourceContext` without global state
+> - Capture views or graphics offscreen to RGBA pixels with `CaptureHandle`, `ViewRenderer`, and `OffscreenRenderer`
 
-Most of this book assumes WaterUI owns the program: `water run` starts your
-app and the CLI generates the native project around it. Sometimes the program
-already exists. You have a shipping iOS, macOS or Android app and want one
-screen, or one feature, written in WaterUI. Embedding inverts the ownership. Your host app
-keeps its entry point, its build system and its navigation; the WaterUI crate
-becomes a library the host links and mounts as an ordinary native view.
+Most chapters assume WaterUI owns the process: `water run` generates the native project and launches your app. When you already have a shipping iOS, macOS, or Android app and want to build one screen or feature in WaterUI, embedding flips ownership. Your host app keeps its entry point, build system, and navigation; your WaterUI crate compiles into a library that the host links and mounts like any other native view.
 
 ## Declare the crate embedded
 
-The crate is the same library crate you wrote in [Your first
-app](../01-getting-started/03-first-app.md): one `pub fn app(env: Environment)
--> App`. The only change is one line in the `[package]` section of
-`Water.toml` (see [Project structure](../01-getting-started/04-project-structure.md)):
+Your crate keeps the same `pub fn app(env: Environment) -> App<impl Windows>` entry point introduced in [Your first app](../01-getting-started/03-first-app.md). The only configuration change is adding `embedded = true` under `[package]` in `Water.toml` (see [Project structure](../01-getting-started/04-project-structure.md)):
 
 ```toml
 [package]
 name = "Settings Panel"
-bundle_identifier = "com.example.settingspanel"
+bundle_identifier = "dev.waterui.settingspanel"
 embedded = true
 ```
 
-The flag defaults to `false` and is written back to `Water.toml` only when it
-is set. Your Rust code does not change:
+`embedded` defaults to `false`. Your Rust entry point stays standard:
 
 ```rust
-use waterui::app::App;
 use waterui::prelude::*;
 
 fn root() -> impl View {
     vstack((
-        text("Embedded WaterUI").title().bold(),
+        text("Embedded WaterUI").title().bold(true),
         text("你好 / こんにちは / 안녕하세요"),
     ))
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(root, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Settings", root))
 }
 ```
 
-An embedded app must declare a root window, which `App::new` does for you. On
-Apple, the backend mounts the first window declaration into the host's view and
-never starts the application's termination machinery: the host decides when
-the process lives or dies. The CLI generates the native entry points around
-your `app` function, so the crate needs no embedding-specific code.
+An embedded crate must declare at least one window via `.window(...)`. On Apple, the backend mounts the first declared window into the host's view without taking over process termination; the host owns the app lifecycle. The CLI generates the native entry glue around your `app` function, so your Rust crate needs no embedding-specific boilerplate.
 
 ### What `water build` produces
 
-An embedded crate has no runnable app, so the commands that need one refuse:
+Because an embedded crate has no standalone executable:
+- `water run` refuses and instructs you to build the artifact and run your host app.
+- `water package` refuses because `water build` already produces the consumable library artifact.
+- `water build --output-dir` is rejected; outputs always land under `target/package/`.
 
-- `water run` fails and tells you to build the artifact and run the host app.
-- `water package` fails: `water build` already produces the host-consumable
-  artifact.
-- `water build --output-dir` is rejected. The artifact lands under
-  `target/package/` in your project.
-
-`water build` instead produces a different artifact per platform:
+`water build` produces one host-native artifact per platform:
 
 | Platform | Command | Artifact |
 | --- | --- | --- |
-| Apple | `water build --platform macos` | a local Swift package at `target/package/<crate>-apple` |
-| Android | `water build --platform android --backend hydrolysis` | an AAR at `target/package/<crate>-<version>-release.aar`, also published to `mavenLocal()` |
+| Apple | `water build --platform macos` | Local Swift package at `target/package/<crate>-apple` |
+| Android | `water build --platform android --backend hydrolysis` | AAR at `target/package/<crate>-<version>-release.aar`, also published to `mavenLocal()` |
 
-`<crate>` is the package name in your `Cargo.toml`. Add `--release` for an
-optimized Rust build. Apple support follows the framework's ARM64-only rule:
-whichever Apple platform you pass, the package carries slices for ARM64 macOS,
-iOS device and iOS simulator, and Intel Apple targets are unsupported. See
-[Platforms](../01-getting-started/05-platforms.md) for the support tiers.
-Android embedding is built by the Hydrolysis backend only;
-passing another backend is a build error.
+`<crate>` is the package name from `Cargo.toml`. Pass `--release` for an optimized Rust build. On Apple, whichever Apple platform you pass, the generated Swift package carries ARM64 slices for macOS, iOS device, and iOS Simulator (Intel Apple targets are unsupported). On Android, embedding requires `--backend hydrolysis`; selecting any other backend fails before scaffolding.
 
 ## Embed on Apple platforms
 
-`water build` writes a Swift package with one library product, `WaterUI`. It
-contains a header-free binary framework, `WaterUINative.xcframework`, holding
-your Rust code together with the Apple backend's Swift host types
-(`WaterUIRuntime`, `WaterUIHost` and the rest of this section), and your staged
-`waterui_assets` and `fonts` as package resources. In Xcode, add
-`target/package/<crate>-apple` as a local package dependency of the host app
-and `import WaterUI`. The manifest declares `swift-tools-version: 6.3` and
-passes linker flags SwiftPM accepts only from a local package, so reference it
-by path.
+`water build` generates a Swift package exposing a single library product named `WaterUI`. Inside sits a header-free `WaterUINative.xcframework` containing your Rust archive, the Swift host wrappers (`WaterUIRuntime`, `WaterUIHost`, `WaterUIHostController`, `WaterUIResourceContext`), and your staged `waterui_assets`, `fonts`, and `Notices` resources. Add `target/package/<crate>-apple` as a local package dependency in Xcode and `import WaterUI`. The generated `Package.swift` declares `swift-tools-version: 6.3` and uses local linker flags that SwiftPM accepts only for path-referenced packages.
 
-Rebuild with `water build` after each Rust change. Cargo caches live outside the
-package directory, and each build replaces the previous successful package
-whole.
+Re-run `water build` after Rust edits. Cargo build caches live outside the package directory, and each successful build atomically replaces the generated package.
 
 ### One runtime per process
 
-`WaterUIRuntime` holds the services every embedded instance shares. Create it
-once, on the main actor, and pass the same value to every host you mount:
+`WaterUIRuntime` owns shared services (including the GPU runtime) across every embedded mount. Create it once on the main actor and pass the same instance to each host:
 
 ```swift
 let runtime = await WaterUIRuntime.create()
 ```
 
-`create()` is `async` because the runtime prepares its services, the GPU
-among them, before it returns. Every host retains the runtime it was given, so
-the runtime lives as long as any mount does.
+`create()` is `async` because runtime services initialize before returning. Every mounted host retains its `WaterUIRuntime` so the runtime stays alive as long as any mount exists.
 
 ### Mount in SwiftUI
 
-`WaterUIHost` is a SwiftUI representable. It takes the shared runtime and a
-`WaterUIResourceContext`:
+`WaterUIHost` is a SwiftUI representable taking the shared runtime and a `WaterUIResourceContext`:
 
 ```swift
 import SwiftUI
@@ -132,88 +96,45 @@ struct HostApp: App {
 }
 ```
 
-`WaterUIHost` sizes itself through SwiftUI's `sizeThatFits`: it measures the
-mounted content under the proposal SwiftUI makes, so you can put it in a stack
-or size it with SwiftUI's `frame` modifier like any other view. It also forwards the host's declared
-environment into the mount: color scheme, layout direction, locale, and the
-metrics SwiftUI resolves for the body, title, headline, subheadline, caption
-and footnote text styles, so Dynamic Type follows the host. When the SwiftUI
-environment changes, the WaterUI content updates in place without being
-rebuilt. Use SwiftUI modifiers such as
-`.environment(\.colorScheme, .dark)` or `.environment(\.locale, ...)` on the
-host to steer the embedded content; see
-[Environment](../02-core/03-environment.md) for how WaterUI reads the same
-values.
+`WaterUIHost` implements SwiftUI's `sizeThatFits` and measures your WaterUI tree against SwiftUI's proposed size, so it behaves normally inside stacks and `frame` modifiers. It also bridges SwiftUI environment values (color scheme, layout direction, locale, and Dynamic Type metrics for body, title, headline, subheadline, caption, and footnote) into the WaterUI `Environment`; changing SwiftUI modifiers like `.environment(\.colorScheme, .dark)` or `.environment(\.locale, ...)` updates embedded views in place.
 
 ### Mount in UIKit or AppKit
 
-`WaterUIHostController` is a `UIViewController` on iOS and an `NSViewController`
-on macOS, with the same initializer on both:
+`WaterUIHostController` is a `UIViewController` on iOS and an `NSViewController` on macOS, sharing one initializer:
 
 ```swift
 let controller = WaterUIHostController(runtime: runtime, resources: .module)
 ```
 
-Add it as a child controller and its `view` as a subview, the way you would
-for any other child. The content mounts when the controller loads its view,
-fills that view and resizes with it. A controller you mount directly has no
-SwiftUI environment to forward, so the content follows the platform instead:
-the appearance its view inherits and the system locale.
+Attach it as a child view controller and add its `view` as a subview. The WaterUI tree mounts when the view loads and resizes with the controller's view. Without a SwiftUI wrapper, it inherits system appearance and system locale directly from the view hierarchy.
 
-If the host changes an ancestor of the controller's view in a way the content
-cannot observe (toggling `isHidden` or `alpha`, clipping, applying a
-transform, or reparenting inside the same window), call `updateVisibility()`
-on the controller. Surfaces parked because they were not visible, such as a
-[GPU surface](../05-graphics/02-gpu-surface.md), re-check and resume.
+If the host modifies an ancestor view in a way WaterUI cannot observe directly (toggling `isHidden` or `alpha`, clipping, applying transforms, or reparenting inside the same window), call `controller.updateVisibility()` so parked GPU surfaces (see [GPU surface](../05-graphics/02-gpu-surface.md)) re-evaluate visibility and resume rendering.
 
 ### Scenes on iOS
 
-A WaterUI app can declare more than one window. The mount shows the first one
-in the host's view; on iOS every further window is a UIKit scene, and in an
-embedded app the host owns the scenes. `WaterUIHostController.sceneOwner`
-returns a `WaterUISceneOwner`, a route to the windows of that mounted app. Keep
-it with the host's scene session and forward the scene lifecycle to it:
+If your WaterUI app declares additional windows beyond the first, the host owns the UIKit scenes on iOS. `controller.sceneOwner` returns a `WaterUISceneOwner` that routes scene connections to those extra windows:
 
 ```swift
-// Held alongside the host's scene session.
+// Store alongside the host's scene session.
 let owner = controller.sceneOwner
 
-// In the scene delegate:
-let window: UIWindow? = owner.connect(windowScene)  // scene connected
-owner.disconnect(windowScene)                        // scene disconnected
+// Forward scene delegate events:
+let window: UIWindow? = owner.connect(windowScene)
+owner.disconnect(windowScene)
 ```
 
-`connect(_:)` creates a window in the scene, fills it with the app's next
-declared window (or a fresh instance of the first one once the declarations
-run out), makes it key and visible, and hands it to you to retain. It returns
-`nil` once the controller that owns the mount is gone, so a late connection
-never resurrects a destroyed app. The scene owner retains the runtime, not the
-mount. `WaterUISceneOwner` exists on iOS only: on macOS the backend opens the
-further windows itself. Windows are covered in
-[Windows](../03-ui/08-windows.md).
+`connect(_:)` creates a `UIWindow` in the connected scene, mounts the next declared window (or opens a new instance of the primary window once declarations are exhausted), makes it key and visible, and returns it for you to retain. Once the owning host controller is deallocated, `connect(_:)` returns `nil` rather than resurrecting a torn-down app. `WaterUISceneOwner` exists on iOS only; on macOS the backend opens secondary windows itself (see [Windows](../03-ui/08-windows.md)).
 
-### Resources
+### Resources on Apple
 
-Every host initializer takes a `WaterUIResourceContext`, a pair of file URLs: the
-`assets` directory and the `fonts` directory. For the generated package, pass
-`.module`: it points at the `waterui_assets` and `fonts` resources bundled in
-the package itself. If you leave the argument out, the default is
-`.application`, which reads `waterui_assets` and `fonts` from the host app's
-main bundle. Construct one by hand with
-`WaterUIResourceContext(assets:fonts:)` when the host keeps those directories
-elsewhere; both URLs must be file URLs.
+Every Apple host initializer accepts a `WaterUIResourceContext` holding two file URLs: `assets` and `fonts`. Pass `.module` to load `waterui_assets` and `fonts` bundled inside the generated Swift package. Omitting the parameter defaults to `.application`, which looks inside the host app's main bundle. Use `WaterUIResourceContext(assets:fonts:)` when your host stores those directories elsewhere.
 
 ## Embed on Android
 
-`water build --platform android --backend hydrolysis` assembles a
-`com.android.library` module and publishes it to the local Maven repository. The
-AAR carries the app's native library for every ABI (narrow the set to one with
-`--arch`), the staged `waterui_assets` with your fonts inside, and a generated
-`WaterUi` object. The build prints the exact coordinates and what to add to the
-host. In a Kotlin-script Gradle build that looks like this:
+`water build --platform android --backend hydrolysis` builds a `com.android.library` AAR and publishes it to `mavenLocal()`. The AAR packages your Rust native library for every ABI (or the subset chosen with `--arch`), your staged `waterui_assets` and fonts, and a generated `WaterUi` entry object. The CLI prints the exact Gradle coordinates and SDK floors to add to your host project:
 
 ```kotlin
-// settings.gradle.kts of the host: let the host find the published AAR.
+// settings.gradle.kts of the host project
 dependencyResolutionManagement {
     repositories {
         google()
@@ -222,30 +143,22 @@ dependencyResolutionManagement {
     }
 }
 
-// build.gradle.kts of the host's app module.
+// build.gradle.kts of the host app module
 dependencies {
-    implementation("com.example.settingspanel:settings_panel:0.1.0")
+    implementation("dev.waterui.settingspanel:settings_panel:0.1.0")
 }
 ```
 
-The group is `bundle_identifier`, which must therefore be a valid Android
-package name; the artifact id is the package name in your `Cargo.toml`
-(`settings_panel` here) and the version is its `version`. The AAR's POM exports the
-Hydrolysis host modules as `api` dependencies, and those modules publish to
-the same local repository under `dev.waterui.hydrolysis`. They exist only in the
-machine's `mavenLocal()`, so run `water build` on every machine that builds the
-host app instead of copying the AAR between machines. The host needs the
-`compileSdk` and `minSdk` the build prints, or higher.
+The Maven group comes from `bundle_identifier` (which must be a valid Android package name), the artifact id is your `Cargo.toml` package name, and the version matches `Cargo.toml`. The AAR's POM exports the Hydrolysis host modules as `api` dependencies, published to `mavenLocal()` under `dev.waterui.hydrolysis`. Because those artifacts live in the local Maven cache, run `water build` on each machine that builds the host rather than copying the AAR file alone.
 
 ### Mount in an activity
 
-The generated entry point lives in the `.waterui` subpackage of the library's
-group. For a `ComponentActivity`, mounting is one call:
+The generated `WaterUi` object sits in `<bundle_identifier>.waterui`. In a `ComponentActivity`, mounting takes a single call:
 
 ```kotlin
-import androidx.activity.ComponentActivity
 import android.os.Bundle
-import com.example.settingspanel.waterui.WaterUi
+import androidx.activity.ComponentActivity
+import dev.waterui.settingspanel.waterui.WaterUi
 
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -255,19 +168,11 @@ class SettingsActivity : ComponentActivity() {
 }
 ```
 
-`createView` returns an ordinary `View`. It is an empty container at first:
-the first mount in a process copies the AAR's assets into app storage off the
-main thread, and the content joins the container once that finishes. System
-back gestures reach the app while it has somewhere to go back to. The trailing
-lambda receives the app's close requests while the view is attached. A close
-request that arrives between mounts, for example during a configuration
-change, waits and is delivered to the next mount. The session is retained in a `ViewModel`, so rotating the device
-does not restart your app.
+`createView` returns a standard Android `View`. On the first mount in a process, the Hydrolysis host unpacks the AAR's assets into app storage off the main thread and attaches the rendered content once ready. System back navigation routes into WaterUI while it can pop, the trailing lambda handles close requests (queuing any request that arrives across a configuration change until reattachment), and the session stays alive in a `ViewModel` across rotations.
 
-### Mount in a fragment or another owner
+### Mount in a fragment or custom owner
 
-For anything that is not a `ComponentActivity`, use the overload that takes the
-owners explicitly:
+Outside a `ComponentActivity`, pass the Android owners explicitly:
 
 ```kotlin
 import android.os.Bundle
@@ -275,11 +180,13 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
-import com.example.settingspanel.waterui.WaterUi
+import dev.waterui.settingspanel.waterui.WaterUi
 
 class SettingsFragment : Fragment() {
     override fun onCreateView(
-        inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?,
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?,
     ): View = WaterUi.createView(
         context = requireContext(),
         lifecycleOwner = viewLifecycleOwner,
@@ -291,45 +198,24 @@ class SettingsFragment : Fragment() {
 }
 ```
 
-Each `key` retains its own session in the owner's `ViewModel` store, and the
-default key is the native library name. Two simultaneous mounts under the same
-owner need distinct keys, because one key may be mounted only once at a time.
+Each `key` identifies an independent session in the `ViewModelStore` (defaulting to the native library name). If two mounts coexist under the same owner, assign distinct keys because a given key can only be attached once at a time.
 
-The AAR's manifest declares the Android permissions enabled in your
-`Water.toml`, which the host's manifest merger folds into the app's own, and
-its consumer ProGuard rules keep the classes the native library loads by name.
-A Gradle plugin or a Firebase configuration file that a dependency needs
-cannot travel in a library: the build warns and names what the host app module
-must declare itself.
+Permissions declared in `Water.toml` merge automatically through the AAR's manifest, and consumer ProGuard/R8 rules keep JNI entry points intact. If a dependency requires an app-level Gradle plugin or Firebase config file that cannot live inside an AAR, `water build` warns and names what the host app module must add.
 
 ## Who owns the resources
 
-An embedded app can share its process with other WaterUI content: a second
-mount on another screen, or a test harness. That is why asset resolution
-never reads a process-wide resource root. Each mounted instance carries its own
-`ResourceContext`, the asset directory and the font directory, in its
-`Environment`, installed before your `app` function runs:
+Because multiple embedded WaterUI instances or test harnesses can share a single process, asset lookup never relies on a process-global directory. Each mounted instance receives its own `ResourceContext` (assets directory and fonts directory) in its `Environment` before `app` runs:
 
-- On Apple, the host supplies it. `WaterUIResourceContext` is the Swift side of
-  the handshake: the backend copies its two URLs into a Rust `ResourceContext`,
-  registers the fonts in its font directory, and installs the context in the
-  mount's environment.
-- On Android, the Hydrolysis host module copies the AAR's `waterui_assets` into
-  app storage once per process, and the backend builds the context from that
-  directory.
-- A standalone app gets its context from the backend the same way, from its own
-  package, so the same Rust code runs in both modes.
+- On Apple, the host supplies `WaterUIResourceContext`, which the backend translates into Rust's `ResourceContext`, registers fonts from its font directory, and installs into the environment.
+- On Android, the Hydrolysis host extracts `waterui_assets` once per process and constructs `ResourceContext` from that path.
+- Standalone apps follow the exact same handshake against their own bundle, so Rust code works identically in embedded and standalone modes.
 
-In Rust you rarely touch this: `ImageAsset` and `VideoAsset` resolve themselves
-against the context in the environment they render in. Code that runs outside
-view rendering reads the context from the `Environment` your `app` function
-receives and passes it along explicitly:
+`ImageAsset` and `VideoAsset` resolve against the environment's `ResourceContext` automatically. Code outside a view body can read it directly from `env`:
 
 ```rust
-use waterui::app::App;
 use waterui::prelude::*;
 
-pub fn app(env: Environment) -> App {
+pub fn app(env: Environment) -> App<impl Windows> {
     let status = match ResourceContext::from_environment(&env) {
         Some(resources) => format!("Assets at {}", resources.assets().display()),
         None => {
@@ -337,19 +223,91 @@ pub fn app(env: Environment) -> App {
             String::from("No resource context installed")
         }
     };
-    App::new(move || text(status.clone()), env)
+    App::new(env).window(Window::new("Resources", move || text(status.clone())))
 }
 ```
 
-`from_environment` returns `None` only when the host built the view tree
-without installing a context, which is a host bug, so report it rather than
-substitute a directory. `ResourceContext` needs the `assets` feature, which is
-on by default. The fallible loaders that take a `&ResourceContext`
-(`asset!("settings.json").load(resources)` and friends) are covered in
-[Assets](../04-rich/05-assets.md#loading-outside-a-view-body).
+`ResourceContext::from_environment` returns `None` only if a host forgot to install one, which is a host integration bug worth logging rather than papering over with a guessed path. `ResourceContext` requires the default-on `assets` feature; see [Assets](../04-rich/05-assets.md#loading-outside-a-view-body) for fallible loading outside view bodies.
+
+## Offscreen view capture and headless rendering
+
+Embedded screens and native integrations often need pixels rather than a live window: generating share cards, saving thumbnails, exporting reports, or feeding rendered frames into a host pipeline. WaterUI provides two offscreen capture APIs depending on whether you are rendering a full `View` tree or direct vector/GPU graphics.
+
+### Capturing views with `waterui-capture` (`capture` feature)
+
+Enable the opt-in `capture` feature on `waterui` to capture any concrete `View` type to RGBA pixels through the active backend's `ViewRenderer`:
+
+```toml
+[dependencies]
+waterui = { version = "0.6", features = ["capture"] }
+```
+
+Create a `CaptureHandle<V>`, wire it into the live tree with `ViewExt::capture(&handle)` (which wraps your content in a transparent `CaptureScope<V, Content>` without altering layout or erasing `V` to `AnyView`), and call `handle.render_to_rgba(view, RenderRequest::new(size, deadline))` from an async handler or task:
+
+```rust
+use std::time::Duration;
+
+use waterui::prelude::*;
+use waterui::{CaptureHandle, RenderRequest};
+
+fn badge_card(title: Str) -> impl View {
+    vstack((text(title).headline(), text("Exported snapshot")))
+        .padding()
+        .background(theme::color::Surface)
+}
+
+fn export_panel() -> impl View {
+    let handle = CaptureHandle::new();
+    let capture = handle.clone();
+    let status = Binding::container(Str::from("Ready"));
+    let status_out = status.clone();
+
+    vstack((
+        text!("{status}"),
+        button("Render badge").action_async(move || {
+            let capture = capture.clone();
+            let status_out = status_out.clone();
+            async move {
+                let request = RenderRequest::new(Size::new(320.0, 160.0), Duration::from_secs(5));
+                match capture
+                    .render_to_rgba(badge_card(Str::from("WaterUI")), request)
+                    .await
+                {
+                    Ok(result) => {
+                        let (rgba, width, height) = result.into_parts();
+                        status_out.set(Str::from(format!(
+                            "Captured {width}x{height} ({} bytes)",
+                            rgba.len()
+                        )));
+                    }
+                    Err(error) => {
+                        waterui::log::error!(%error, "offscreen capture failed");
+                        status_out.set(Str::from("Capture failed"));
+                    }
+                }
+            }
+        }),
+    ))
+    .capture(&handle)
+}
+```
+
+A few rules govern `waterui::CaptureHandle` and `waterui::ViewRenderer`:
+- `CaptureHandle::render_to_rgba` renders under the `Environment` where `.capture(&handle)` was dispatched (inheriting theme, locale, and `ResourceContext`); `render_to_rgba_in` lets you supply a different `Environment` explicitly.
+- Calling `render_to_rgba` before the `CaptureScope` has been dispatched returns `RenderError::Capture` wrapping `UnwiredCaptureError` (you can check `handle.is_wired()` first).
+- Each capture installs a fresh `ContentLedger` so async views like `Suspense` wait until their content settles before rasterizing. If owed content does not finish before `content_deadline`, capture returns `RenderError::ContentPending`; if an async load fails, it returns `RenderError::ContentFailed`.
+- `CaptureHandle<V>` implements `Plugin` and `Extractor` (over `State<Self>`), so `.state(&handle)` exposes it to descendant handlers.
+
+### Direct offscreen graphics (`OffscreenRenderer`)
+
+When you only need to rasterize `Canvas` drawings without mounting a full UI view tree or platform window (for example in a CLI tool, server job, or build script), `waterui::graphics::OffscreenRenderer` renders directly through the Cherenkov engine:
+
+- `OffscreenRenderer::new()` creates a GPU-backed offscreen renderer (requires the default-on `gpu` feature).
+- `OffscreenRenderer::cpu()` creates a CPU raster renderer with no GPU adapter requirement (requires the `cpu` feature).
+- Both accept an `OffscreenSize::try_from_pixels(width, height)` target and return an `OffscreenImage` holding straight-alpha sRGB8 `rgba8` bytes ready for encoding or upload.
 
 ## Where to go next
 
-- [Platforms](../01-getting-started/05-platforms.md) lists what each backend supports.
-- [Packaging](../07-tools/07-packaging.md) covers the shipping path for apps WaterUI owns, the counterpart to embedding.
-- [Backends](../08-internals/04-backends.md) explains how Apple and Hydrolysis realize the content a host mounts.
+- [Platforms](../01-getting-started/05-platforms.md) details what each backend supports across Apple, Android, desktop, and web.
+- [Packaging](../07-tools/07-packaging.md) covers shipping standalone applications when WaterUI owns the process.
+- [Backends](../08-internals/04-backends.md) explains how Apple and Hydrolysis realize view trees and offscreen captures under the hood.

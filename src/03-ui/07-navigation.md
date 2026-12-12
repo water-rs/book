@@ -2,14 +2,14 @@
 
 > **In this chapter, you will:**
 > - Push screens with `NavigationStack`, `NavigationView`, and `NavigationLink`
-> - Model screens as route data with `NavigationPath`, `.destination(...)`, and `Navigator`
+> - Model routes as data with `NavigationPath`, `.destination(...)`, `Navigator`, and `Dismiss`
 > - Declare bar chrome (titles, toolbars, search) and destination lifecycle hooks
-> - Choose a transition, including a matched zoom and a custom one
-> - Build top-level structure with `Tabs` and `NavigationSplitView`, and open deep links with `NavigationRouter`
+> - Configure page transitions, including matched zooms and custom transition pairs
+> - Structure top-level sections with `Tabs`, `NavigationSplitView`, and `NavigationRouter`
 
-WaterUI keeps navigation state in Rust and projects it into the platform's own container. The Apple backend drives UIKit and AppKit navigation, tab and split controllers; Hydrolysis, which also realizes Android, Linux and Windows, draws retained pages itself. Your route list is the source of truth. Every change reaches the backend as one atomic transaction describing a retained prefix, a number of removals, and the destinations to insert, so the platform stack cannot drift out of sync with your state.
+WaterUI keeps navigation state in Rust and projects it into the platform's own container. The Apple backend drives UIKit and AppKit navigation, tab, and split controllers; Hydrolysis draws retained pages itself across Android, Linux, Windows, macOS, and web. Your route list is the source of truth. Every change reaches the backend as a single atomic transaction describing a retained prefix, a removal count, and the pages to insert, so the platform stack stays synchronized with your state.
 
-Bars, tab strips, sidebars and search fields are never views you compose out of stacks. You declare what they are; each backend realizes them with its platform's look. If a bar looks wrong on one platform, that is a backend defect, not something to imitate with an `hstack`.
+Bars, tab strips, sidebars, and search fields are never views you assemble out of stacks. You declare what they mean, and each backend renders them with its native chrome. If a bar looks wrong on one platform, that is a backend defect, not something to imitate with an `hstack`.
 
 ![WaterUI navigation preview with a titled stack and navigation links](../assets/visuals/03-ui/navigation-stack-sample.png)
 
@@ -30,47 +30,41 @@ fn app() -> impl View {
 }
 ```
 
-`NavigationStack::new` accepts a `NavigationView`, not an arbitrary view, because the root is a destination with its own bar. `NavigationLink::new` pairs a label (anything that is `IntoLabel`) with a builder closure returning the destination; the closure runs only when the link is activated, so screens the user never opens cost nothing.
+`NavigationStack::new` requires a `NavigationView`, not an arbitrary view, because the root is a destination with its own bar. `NavigationLink::new` pairs a label (anything implementing `IntoLabel`) with a builder closure that returns the destination. The closure runs only when the link activates, so unopened screens cost nothing.
 
-> **Note:** `NavigationLink` needs a surrounding navigation context. A debug
-> assertion fires if you place one outside a `NavigationStack`.
+`NavigationLink` expects a surrounding navigation context. Placing one outside a `NavigationStack` triggers a debug assertion.
 
 ## Navigation views and titles
 
-Any view becomes a destination through `.title(...)`, which is `NavigationView::new(title, content)` with the content first:
+Any view becomes a `NavigationView` through `.navigation_title(...)`, which is `NavigationView::new(title, content)` with the content first. The modifier is named `.navigation_title` rather than `.title` so it never collides with `Text::title()` from [the text chapter](01-text.md).
+
+`NavigationView<C, T = ()>` keeps the concrete types of both its content `C` and its toolbar `T` instead of erasing them through `AnyView`. A helper that builds a screen returns `NavigationView<impl View>` (or `NavigationView<impl View, impl NavigationToolbarItems>` when it attaches a toolbar):
 
 ```rust
 use waterui::prelude::*;
 
-fn detail(name: &'static str) -> NavigationView {
+fn detail(name: &'static str) -> NavigationView<impl View> {
     vstack((text(name), text("Some detail content")))
-        .title("Detail")
+        .navigation_title("Detail")
         .navigation_subtitle("Updated just now")
         .inline_title()
 }
 ```
 
-`NavigationView` is the type every destination closure must return, so a helper that builds a screen returns `NavigationView`, not `impl View`.
-
 The title display mode controls how the bar renders the title:
 
-| Method / mode                                      | Behavior                                              |
-|----------------------------------------------------|-------------------------------------------------------|
-| `NavigationTitleDisplayMode::Automatic` (default)  | The platform decides: large on a root, inline when pushed |
-| `.inline_title()`                                  | A small inline title                                  |
-| `NavigationTitleDisplayMode::Medium`               | Between inline and large (Material's medium app bar)  |
-| `.large_title()`                                   | A large title that collapses on scroll                |
+| Method / mode                                     | Behavior                                                  |
+|---------------------------------------------------|-----------------------------------------------------------|
+| `NavigationTitleDisplayMode::Automatic` (default) | The platform decides: large on a root, inline when pushed |
+| `.inline_title()`                                 | Small inline title                                        |
+| `NavigationTitleDisplayMode::Medium`              | Between inline and large (Material's medium app bar)      |
+| `.large_title()`                                  | Large title that collapses on scroll                      |
 
-Set a mode held in a variable with `.navigation_title_display_mode(mode)`. Automatic already follows platform convention, so reach for the overrides only when your design departs from it.
-
-> **Watch out:** `Text` has its own inherent `.title()` with no arguments. That
-> is the typography preset from the [text chapter](01-text.md), not a
-> navigation title. On a bare `Text`, write `NavigationView::new("Title", text(...))`
-> instead of `text(...).title("Title")`.
+Pass a dynamic value with `.navigation_title_display_mode(mode)`. Leave it at `Automatic` unless your screen deliberately departs from platform convention.
 
 ## Routes as data
 
-Builder-closure links are fine for a one-off drill-down. Anything that needs deep links, "back to root", or restoring where the user was should model destinations as values held by a `NavigationPath<Route>`:
+Builder-closure links work well for one-off drill-downs. Anything that needs deep links, "back to root", or state restoration should model destinations as values in a `NavigationPath<Route>`:
 
 ```rust
 use waterui::prelude::*;
@@ -101,11 +95,7 @@ fn app() -> impl View {
 }
 ```
 
-A route type must be `Clone + PartialEq + 'static`. `PartialEq` lets the stack compute the longest retained prefix between the old and new path, so pushing one route builds one screen instead of rebuilding the whole stack. The `destination` closure is total over your enum, so the compiler tells you when a new variant has no screen.
-
-`NavigationLink::value` finds the stack's `Navigator` in the environment and pushes the value when activated. Rendering one outside a path-backed stack of the same route type panics.
-
-`NavigationPath` is itself a shared reactive value. Clone it to hand the same path to another part of your app; do not wrap it in a `Binding`. To start deeper than the root, build it from a `Vec`:
+Because `NavigationView<C, T>` preserves concrete types, all branches of `.destination(...)` must return the same `NavigationView` type. In the snippet above, both branches return `NavigationView<Text>`. When branches return different content or toolbar types, unify them with `OneOf2` through `OneOf8` using `.map_content(...)` (and `.map_toolbar(...)` if their toolbars differ):
 
 ```rust
 use waterui::prelude::*;
@@ -116,16 +106,63 @@ enum Route {
     Settings,
 }
 
-fn resumed_path() -> NavigationPath<Route> {
-    NavigationPath::from(vec![Route::Settings, Route::Article(7)])
+fn article_page(id: u64) -> NavigationView<impl View> {
+    vstack((text!("Article {id}"), text("Body"))).navigation_title("Article")
+}
+
+fn settings_page() -> NavigationView<impl View> {
+    text("Preferences").navigation_title("Settings")
+}
+
+fn app() -> impl View {
+    let path = NavigationPath::<Route>::new();
+
+    NavigationStack::with_path(path, NavigationView::new("Library", text("Home"))).destination(
+        |route| match route {
+            Route::Article(id) => article_page(id).map_content(OneOf2::A),
+            Route::Settings => settings_page().map_content(OneOf2::B),
+        },
+    )
 }
 ```
 
-Links built with `NavigationLink::new` and path-driven routes can share one stack. A screen pushed by a builder link is owned by the stack's controller alone; it pops without touching your route state and is discarded if the path beneath it changes.
+A route type must be `Clone + PartialEq + 'static`. `PartialEq` lets the stack compute the longest retained prefix between old and new paths, so pushing a route builds one new screen instead of rebuilding the stack. When a stack needs routes of unrelated concrete types, `NavigationPath::heterogeneous()` lets you chain multiple `.destination::<R>(...)` registrations on the same stack.
 
-## Driving the path
+`NavigationLink::value` looks up the stack's `Navigator` in the environment and pushes the value on activation. Rendering one outside a compatible path-backed stack is a contract violation (a debug panic, or a no-op button in release).
 
-Mutate the path directly, or extract a `Navigator<Route>` inside any handler:
+`NavigationPath` is a shared reactive value, so clone it directly instead of wrapping it in a `Binding`. It implements `Signal<Output = Vec<Route>>` and exposes `.len_signal()` and `.is_empty_signal()` to read stack depth without cloning the route vector. To start deeper than the root, build it from a `Vec`:
+
+```rust
+use waterui::prelude::*;
+
+#[derive(Clone, PartialEq, Eq)]
+enum Route {
+    Article(u64),
+    Settings,
+}
+
+fn depth_controls() -> impl View {
+    let path = NavigationPath::from(vec![Route::Settings, Route::Article(7)]);
+    let clear_path = path.clone();
+    let depth = path.len_signal();
+
+    vstack((
+        text!("Depth: {depth}"),
+        button("Back to root")
+            .action(move || clear_path.clear())
+            .visible(path.is_empty_signal().map(|empty| !empty)),
+    ))
+    .on_change(&path, |routes: Vec<Route>| {
+        waterui::log::debug!("route count: {}", routes.len());
+    })
+}
+```
+
+Builder links (`NavigationLink::new`) and path-driven routes can share a stack. A screen pushed by a builder link lives in the stack's controller alone; it pops without touching your route path and is discarded if the path beneath it changes.
+
+## Driving the path and dismissing
+
+Mutate a `NavigationPath` directly, or extract `Navigator<Route>` inside any handler:
 
 ```rust
 use waterui::prelude::*;
@@ -152,30 +189,30 @@ fn controls() -> impl View {
 }
 ```
 
-`pop` returns `Option<Route>`, the route that was removed, or `None` at the root. `replace` is not a loop of pushes and pops: it diffs against the current path and emits a single transaction, so you get one animation instead of a stutter of them.
+`pop` returns `Option<Route>`, the removed route or `None` at the root. `replace` diffs against the current path and emits a single transaction, so you get one transition instead of chained pops and pushes. The same operations live on `NavigationPath` itself (`push`, `pop`, `pop_n`, `truncate`, `clear`, `replace`, `len`, `is_empty`, `snapshot`, `iter`) for code outside view handlers.
 
-The same operations exist on `NavigationPath` itself (`push`, `pop`, `pop_n`, `truncate`, `clear`, `replace`, plus `len`, `is_empty`, `snapshot` and `iter`) for code that holds the path outside a view handler.
-
-To pop whatever is on top, including a screen pushed by a `NavigationLink::new`, extract the `NavigationController`:
+When a pushed screen simply wants to close itself without knowing its route type, extract `Dismiss`:
 
 ```rust
 use waterui::prelude::*;
 
-fn back_button() -> impl View {
-    button("Back").action(|controller: NavigationController| controller.pop())
+fn done_button() -> impl View {
+    button("Done").action(|dismiss: Dismiss| dismiss.dismiss())
 }
 ```
 
+`Dismiss` is the unified dismissal extractor across WaterUI. Every pushed page inside a `NavigationStack` publishes a `Dismiss` that pops that page, while the stack's root page inherits `Dismiss` from any enclosing `Sheet` or `AnchoredOverlay`. If you need to pop whatever sits on top of the stack (including a page pushed by `NavigationLink::new`), extract `NavigationController` and call `controller.pop()`.
+
 ## Native back gestures
 
-The back swipe, the back button and the system back action originate in the platform, not in your Rust code. The backend routes them through the navigation controller, which writes the pop into your `NavigationPath`, so after any native back the path still describes what is on screen. There is no second, hidden copy of the stack to reconcile.
+The back swipe, the navigation bar back button, and the system back action originate in the platform, not in your Rust handlers. Each backend routes them through the navigation controller, which writes the pop back into your `NavigationPath`. After any native back gesture, your path still reflects what is on screen.
 
-That gives you a place to intervene. A destination can refuse to be popped and can observe the attempt either way:
+A destination can refuse a user or system pop reactively and observe every attempt, whether allowed or denied:
 
 ```rust
 use waterui::prelude::*;
 
-fn checkout(has_unsaved_changes: Computed<bool>) -> NavigationView {
+fn checkout(has_unsaved_changes: Computed<bool>) -> NavigationView<impl View> {
     let can_leave = has_unsaved_changes.map(|dirty| !dirty);
 
     NavigationView::new("Checkout", text("Review your order"))
@@ -186,21 +223,21 @@ fn checkout(has_unsaved_changes: Computed<bool>) -> NavigationView {
 
 ## Destination lifecycle
 
-Four hooks fire on a `NavigationView`. Each takes a handler, so it can extract state like `.action` does.
+Four navigation hooks attach to a `NavigationView`. Each accepts a full extractor handler, just like `.action`:
 
-| Hook                              | Fires when                                                           |
-|-----------------------------------|----------------------------------------------------------------------|
-| `.on_navigation_appear(h)`        | The transition that makes the destination active has completed       |
-| `.on_navigation_disappear(h)`     | The transition away has completed, including when a screen is pushed above |
-| `.on_navigation_pop_attempted(h)` | A user or system pop is requested, even if it is then denied         |
-| `.on_navigation_pop(h)`           | A pop completed and removed this destination                         |
+| Hook                              | Fires when                                                               |
+|-----------------------------------|--------------------------------------------------------------------------|
+| `.on_navigation_appear(h)`        | The transition making this destination active has completed              |
+| `.on_navigation_disappear(h)`     | The transition away has completed, including when a page is pushed above |
+| `.on_navigation_pop_attempted(h)` | A user or system pop is requested, even if denied                        |
+| `.on_navigation_pop(h)`           | A completed pop has removed this destination                             |
 
-Use `disappear` to pause work such as a video or a poll, and `pop` for teardown that must not run when the screen is merely covered:
+Pause work like playback or polling in `on_navigation_disappear`, and run teardown that should not happen when a page is merely covered in `on_navigation_pop`:
 
 ```rust
 use waterui::prelude::*;
 
-fn editor() -> NavigationView {
+fn editor() -> NavigationView<impl View> {
     NavigationView::new("Editor", text("Draft"))
         .on_navigation_appear(|| waterui::log::debug!("editor active"))
         .on_navigation_disappear(|| waterui::log::debug!("editor covered or left"))
@@ -208,58 +245,71 @@ fn editor() -> NavigationView {
 }
 ```
 
-These fire when a navigation transition completes. The general view modifiers for mounting and unmounting are a different thing; use the navigation hooks for "this page was opened" logic.
+These fire on navigation transition boundaries rather than generic view mount and unmount. Use them for page-level actions such as marking a message read once the user arrives.
 
 ## Toolbars, bar chrome, and search
 
-Toolbar content is declared by semantic placement rather than by position. You say what an item means; the backend decides where it goes. Cancellation and confirmation actions land where each platform puts them, and `BottomBar` and `Status` move to a bottom toolbar. You write the item once.
+Toolbar items declare a semantic placement rather than coordinates. You state the item's meaning; the backend places it where platform conventions expect it. Confirmation and cancellation items move to each platform's standard slots, and `BottomBar` and `Status` move to a bottom bar where supported.
 
 ```rust
 use waterui::prelude::*;
 
-fn compose() -> NavigationView {
-    NavigationView::new("New message", text("Message body"))
-        .navigation_toolbar(NavigationToolbar::new(vec![
-            NavigationToolbarItem::action(
+fn compose(draft_empty: Computed<bool>, can_save: Computed<bool>) -> NavigationView<impl View, impl NavigationToolbarItems> {
+    NavigationView::new("New message", text("Message body")).navigation_toolbar(
+        NavigationToolbar::default()
+            .item(NavigationToolbarItem::action(
                 NavigationToolbarPlacement::Cancellation,
                 "Cancel",
-                || waterui::log::debug!("cancelled"),
+                |dismiss: Dismiss| dismiss.dismiss(),
+            ))
+            .item(
+                NavigationToolbarItem::action(
+                    NavigationToolbarPlacement::Confirmation,
+                    "Save",
+                    || waterui::log::debug!("saved"),
+                )
+                .disabled(draft_empty)
+                .visible(can_save),
             ),
-            NavigationToolbarItem::action(
-                NavigationToolbarPlacement::Confirmation,
-                "Save",
-                || waterui::log::debug!("saved"),
-            ),
-        ]))
+    )
 }
 ```
 
-The placements are `Principal`, `PrimaryAction`, `SecondaryAction`, `Confirmation`, `Cancellation`, `BottomBar`, `Status`, `TopBarLeading` and `TopBarTrailing`. Pick by meaning: a secondary action belongs in `SecondaryAction`, not hard-coded into `TopBarTrailing`.
+The placements are `Principal`, `PrimaryAction`, `SecondaryAction`, `Confirmation`, `Cancellation`, `BottomBar`, `Status`, `TopBarLeading`, and `TopBarTrailing`. Pick by role: put a secondary detail action in `SecondaryAction` rather than hardcoding `TopBarTrailing`.
 
-`NavigationToolbarItem::action(placement, label, handler)` takes an `IntoLabel`, keeps the label's name and icon apart, and lets each platform draw what its chrome calls for (a Mac toolbar usually shows the icon alone and keeps the name for the tooltip and assistive technology). Give it `label("Compose").icon(...)` to carry an icon; see [the icons chapter](12-icons.md). `NavigationToolbarItem::new(placement, view)` takes arbitrary content instead, and `NavigationToolbar::default().item(...)` appends items one at a time.
+`NavigationToolbarItem::action(placement, label, handler)` takes an `IntoLabel` and keeps the title and icon separate so each backend can render native chrome (macOS toolbars typically show the icon alone while using the title for tooltips and assistive technology). Pass `label("Compose").icon(...)` to attach an icon; see [the icons chapter](12-icons.md).
 
-Three more bar modifiers take signals, so the bar updates without rebuilding the screen:
+Chain `.disabled(signal)` and `.visible(signal)` directly on any `NavigationToolbarItem` to toggle availability or visibility reactively without losing its semantic label or icon. Use `NavigationToolbarItem::new(placement, view)` to embed an arbitrary view (prefer `.borderless()` on custom buttons so platforms do not draw a double border), and `NavigationToolbar::new(vec![...])` to build a toolbar from a homogeneous `Vec` or array.
+
+Bar search, visibility, and color also take reactive bindings and signals:
 
 ```rust
 use waterui::prelude::*;
+use waterui::theme::color::SurfaceVariant;
 
-fn browser(immersive: Computed<bool>) -> NavigationView {
+fn browser(immersive: Computed<bool>) -> NavigationView<impl View> {
     let query: Binding<Str> = binding("");
+    let searching: Binding<bool> = binding(false);
 
     NavigationView::new("Browse", text("Results"))
-        .searchable(&query, "Search the library")
-        .navigation_bar_visibility(immersive.map(|immersive| !immersive))
-        .navigation_bar_color(Color::new(theme_color::SurfaceVariant))
+        .searchable(&query)
+        .search_prompt("Search the library")
+        .search_active(&searching)
+        .on_search_submit(|| waterui::log::debug!("search submitted"))
+        .navigation_bar_visibility(immersive.map(|hidden| !hidden))
+        .navigation_bar_color(SurfaceVariant)
 }
 ```
 
-`searchable` puts a search field in the bar chrome and writes the typed text into your `Binding<Str>`, so filtering is an ordinary derived signal over that binding. `navigation_bar_visibility` takes visible, not hidden. Leave `navigation_bar_color` off unless you deliberately want to override the platform material; without it each backend uses the surrounding `Surface` theme token and its own treatment.
+`.searchable(&query)` places a search field in the navigation bar and writes typed text into your `Binding<Str>`, so filtering is an ordinary derived signal over `query`. Chain `.search_prompt(...)`, `.search_active(&binding)`, `.on_search_submit(handler)`, and `.search_suggestions(|| ...)` after `.searchable(&query)` (calling them without `.searchable` first is a contract violation).
 
-Window-level toolbars and window chrome are not part of a navigation destination; they are covered in [the windows chapter](08-windows.md).
+`.navigation_bar_visibility` takes a `visible` signal, not `hidden`. Leave `.navigation_bar_color` unset unless you deliberately want to override the platform surface; by default each backend uses the `Surface` token and its native material treatment.
+
+Window-level toolbars live on `Window::toolbar` rather than on a navigation destination; see [the windows chapter](08-windows.md).
 
 ## Transitions
 
-A stack's transition is set once, on the stack, and applies to every page:
+Set a stack-wide default with `.page_transition(...)` on `NavigationStack` (named separately so it never shadows `ViewExt::transition`):
 
 ```rust
 use waterui::prelude::*;
@@ -269,48 +319,43 @@ enum Route {
     Settings,
 }
 
-fn faded(path: NavigationPath<Route>, root: NavigationView) -> impl View {
+fn faded<V: View>(path: NavigationPath<Route>, root: NavigationView<V>) -> impl View {
     NavigationStack::with_path(path, root)
         .destination(|_| NavigationView::new("Settings", text("Preferences")))
-        .transition(navigation_transition::fade())
+        .page_transition(navigation_transition::fade())
 }
 ```
 
-`navigation_transition` provides `automatic()` (the default platform push and pop), `fade()`, `none()` and `zoom(id)`. A destination can override the stack with `NavigationView::transition(...)`, and a `.transition(...)` on the destination's content root takes precedence over both. A destination declares one of those two, not both.
+`navigation_transition` provides `automatic()` (the platform default), `fade()`, `none()`, `zoom(key)`, and `pair(incoming, outgoing)`. `.page_transition(...)` also accepts any core `Transition` (such as `PropertyTransition::opacity()`), a `TransitionSpec`, or a `NavigationTransitionPair`.
 
-The backends do not realize every transition yet. Hydrolysis plays all of them, including the matched zoom and a custom one. The Apple backend plays UIKit's standard push and pop on iOS for anything other than `none()`. On macOS it cross-fades for `fade()` and switches pages without animation for everything else.
+A destination can override its stack with `NavigationView::page_transition(...)`. If a destination leaves `.page_transition(...)` unset, a `.transition(...)` on its content root takes effect; otherwise it inherits the stack's transition.
 
-A zoom is a matched-geometry transition, so both ends carry the same `Id`. The pair differs per destination (tile 3 and the page it opens share an identity that tile 4 does not), so the transition belongs on the destination:
+Backends realize transitions according to platform capability. Hydrolysis plays all of them, including matched zooms and custom transition pairs. On iOS, the Apple backend uses UIKit's native push and pop for transitions other than `none()`, plus native zoom where supported; on macOS, it cross-fades for `fade()` and switches directly otherwise.
+
+A matched zoom links a source view on the outgoing screen with a destination view on the incoming screen. Because each item has its own pair (photo 3 matches its detail page, not photo 4), put `.page_transition(navigation_transition::zoom(key))` on the destination and tag both ends with the same hashable key (`K: Hash + Eq + 'static`, such as your route value):
 
 ```rust
-use waterui::id::Id;
 use waterui::prelude::*;
 
-#[derive(Clone, PartialEq, Eq)]
-struct Photo(i32);
-
-fn photo_id(photo: &Photo) -> Id {
-    Id::try_from(photo.0 + 1).expect("photo ids start at zero, so id + 1 is non-zero")
-}
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Photo(u32);
 
 fn tile(photo: Photo) -> impl View {
-    let id = photo_id(&photo);
-    NavigationLink::value("Open photo", photo).navigation_transition_source(id)
+    NavigationLink::value("Open photo", photo).navigation_transition_source(photo)
 }
 
-fn photo_page(photo: Photo) -> NavigationView {
-    let id = photo_id(&photo);
+fn photo_page(photo: Photo) -> NavigationView<impl View> {
     NavigationView::new(
         "Photo",
-        text("Full size").navigation_transition_destination(id),
+        text("Full size").navigation_transition_destination(photo),
     )
-    .transition(navigation_transition::zoom(id))
+    .page_transition(navigation_transition::zoom(photo))
 }
 ```
 
-`Id` is non-zero and fallible: there is no `Id::new`, and `0` is rejected, which is why a zero-based index gets `+ 1`. Both halves must be on screen when the transition runs. On Hydrolysis a zoom whose source or destination is missing panics. A page that can also open without its tile underneath, from a deep link for example, should not declare the zoom.
+Each `NavigationStack` and `NavigationSplitView` resolves matching `(TypeId, key)` pairs into internal identifiers automatically, so your code never manufactures raw `Id` values. If either half is absent when the transition runs (for instance, when opening a detail page from a deep link), the stack falls back to the platform default motion.
 
-`NavigationTransition` is a trait, not a closed enum. Implement `frame(progress, direction)` to describe the outgoing and incoming page at each step, as offsets in viewport fractions, a scale and an opacity:
+For custom directional motion on retained renderers, implement `NavigationTransition::transitions` to return a `NavigationTransitionPair` of core transitions for `Push` and `Pop`:
 
 ```rust
 use waterui::prelude::*;
@@ -319,69 +364,77 @@ use waterui::prelude::*;
 struct Rise;
 
 impl NavigationTransition for Rise {
-    fn frame(
-        &self,
-        progress: f32,
-        direction: NavigationTransitionDirection,
-    ) -> NavigationTransitionFrame {
+    fn transitions(&self, direction: NavigationTransitionDirection) -> NavigationTransitionPair {
         match direction {
-            NavigationTransitionDirection::Push => NavigationTransitionFrame::new(
-                NavigationTransitionLayer::IDENTITY,
-                NavigationTransitionLayer::new(0.0, 1.0 - progress, 1.0, 1.0),
+            NavigationTransitionDirection::Push => NavigationTransitionPair::new(
+                PropertyTransition::move_in(Edge::Bottom),
+                PropertyTransition::opacity(),
             ),
-            NavigationTransitionDirection::Pop => NavigationTransitionFrame::new(
-                NavigationTransitionLayer::new(0.0, progress, 1.0, 1.0),
-                NavigationTransitionLayer::IDENTITY,
+            NavigationTransitionDirection::Pop => NavigationTransitionPair::new(
+                PropertyTransition::opacity(),
+                PropertyTransition::move_in(Edge::Bottom),
             ),
         }
     }
 }
 ```
 
-Hydrolysis samples your `frame` at every step, with `progress` in `0.0..=1.0`. `outgoing` is always the page that was active, so on `Pop` it is the destination being removed. A custom transition has no native projection, so the Apple backend never calls `frame` and plays the standard motion described above instead.
+`NavigationTransitionPair::new(incoming, outgoing)` runs the insertion half of `incoming` on the arriving page and the removal half of `outgoing` on the departing page.
 
 ## Tabs
 
-`Tabs` takes a caller-owned selection binding and a collection of `Tab`s. A `Vec` is a fixed set keyed by index, so the selection is a `Binding<usize>`. A set that changes at runtime is a `ForEach` over a reactive list (see [the lists chapter](05-lists.md)), keyed by the id of each element.
+`Tabs::new(&selection, tabs)` takes a caller-owned selection binding and a tab set: a tuple of tabs whose roots keep distinct concrete types, a `Vec<Tab>` or array sharing one root type, or a `ForEach` for a dynamic list of tabs.
+
+Without `.tag(...)`, tabs are keyed by position (`Binding<usize>`) or by their `ForEach` item identity. Chaining `.tag(value)` keys any tuple, `Vec`, array, or `ForEach` by your own `T: Ord + Clone + 'static`, such as an enum:
 
 ```rust
 use waterui::prelude::*;
 
-fn root(unread: Computed<i32>) -> impl View {
-    let selection: Binding<usize> = binding(0usize);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pane {
+    Inbox,
+    Settings,
+    Search,
+}
+
+fn root(unread: Computed<u32>) -> impl View {
+    let pane = binding(Pane::Inbox);
 
     Tabs::new(
-        &selection,
-        vec![
-            Tab::container("Inbox", || {
+        &pane,
+        (
+            Tab::new("Inbox", || {
                 NavigationStack::new(NavigationView::new("Inbox", text("No messages")))
             })
+            .tag(Pane::Inbox)
             .badge(unread),
-            Tab::container("Settings", || {
+            Tab::new("Settings", || {
                 NavigationStack::new(NavigationView::new("Settings", text("Preferences")))
-            }),
-            Tab::container("Search", || {
+            })
+            .tag(Pane::Settings),
+            Tab::new("Search", || {
                 NavigationStack::new(NavigationView::new("Search", text("Type to search")))
             })
+            .tag(Pane::Search)
             .role(TabRole::Search),
-        ],
+        ),
     )
-    .style(tab_style::automatic())
+    .style(TabStyle::Automatic)
     .minimize_behavior(TabBarMinimizeBehavior::OnScrollDown)
 }
 ```
 
-Use `Tab::container` whenever a tab has pushable content. The content is a navigation container (a `NavigationStack` or a `NavigationSplitView`) that contributes its own bar, so each tab keeps its own history: push twice in Inbox, visit Settings, come back, and both pages are still there. `Tab::new(label, || NavigationView::...)` is the plain form, whose builder returns a single `NavigationView`.
+Give each tab that pushes screens its own `NavigationStack` or `NavigationSplitView`. Because each tab owns its navigation container, pushing twice in Inbox, switching to Settings, and returning to Inbox preserves both pushed pages. A single-screen tab can return a `NavigationView` or any plain `impl View` directly from `Tab::new(label, content)`.
 
-`selection` is read to know which tab is active and written to switch tabs from anywhere. `.badge(signal)` and `.enabled(signal)` take signals, so a count or a lock state updates in place.
+Write to the selection binding from anywhere to switch tabs. `.badge(signal)` accepts a `u32`, a `BadgeValue` (`Hidden`, `Dot`, `Count`, `Text`), or a reactive signal (`0` hides the badge), and `.enabled(signal)` enables or disables selection in place.
 
-Presentation is an attribute, not a different type. `tab_style::automatic()` lets the platform and window size choose between a tab bar, a sidebar and a navigation rail; `tab_style::tab_bar()` and `tab_style::sidebar()` request one explicitly.
+Presentation is an attribute rather than a separate container type. `TabStyle::Automatic` chooses a tab bar on phones and a sidebar or navigation rail on wide windows; `TabStyle::TabBar` and `TabStyle::Sidebar` request one presentation explicitly.
 
-Two more attributes are platform conventions. `TabRole::Search` marks the tab the platform presents as search (on iOS the system's trailing search tab; elsewhere a regular tab). `TabBarMinimizeBehavior` (`Automatic`, `Never`, `OnScrollDown`, `OnScrollUp`) lets iOS 26 collapse the tab bar while content scrolls; platforms whose tab chrome does not collapse ignore it. `.bottom_accessory(view)` sets a view iOS 26 floats above the tab bar, such as a mini-player; macOS does not show it and Android ignores it.
+Where a platform supports them, `TabRole::Search` places a tab in iOS's trailing search slot (rendering as a regular tab elsewhere), `TabBarMinimizeBehavior` (`Automatic`, `Never`, `OnScrollDown`, `OnScrollUp`) lets iOS 26 collapse the tab bar on scroll, and `.bottom_accessory(view)` mounts a floating bar such as a mini-player above the iOS 26 tab bar (ignored on platforms without that slot).
 
 ## Split view
 
-`NavigationSplitView` is the two- or three-column layout behind mail clients and settings apps. You own the selection binding, a `Binding<Option<T>>` over your own selection type, and the detail column is built from the unwrapped value.
+`NavigationSplitView` builds two- and three-column layouts for mail clients, browsers, and settings windows. You own a `Binding<Option<T>>` (`T: Clone + Ord + 'static`), and the detail closure receives the unwrapped `T` and returns a `NavigationView`:
 
 ```rust
 use waterui::prelude::*;
@@ -403,23 +456,23 @@ fn mailbox(
     .placeholder(text("Select a message"))
     .sidebar_width(ColumnWidth::new(240.0, 320.0, 480.0))
     .column_visibility(visibility)
-    .style(split_style::prominent_detail())
+    .style(NavigationSplitStyle::ProminentDetail)
 }
 ```
 
-At compact widths exactly one column is visible: the detail while the selection is `Some`, the sidebar while it is `None`, and the platform back control writes `None`. Start with `None` to open on the sidebar. You do not branch on screen size.
+At compact widths, a two-column split displays one column at a time: the detail when the selection is `Some`, and the sidebar when it is `None`. The platform back control (including a back swipe) writes `None` into the selection binding. Start with `None` if you want compact screens to open on the sidebar; you never branch on viewport width.
 
-`ColumnWidth::new(min, ideal, max)` gives the platform real resize constraints and panics unless all three are finite and `0 < min <= ideal <= max`; the default is `240`, `320`, `480`. `column_visibility` takes a signal over `Automatic`, `All`, `DoubleColumn` or `DetailOnly`, and a plain value works too, so a "hide the sidebar" button is a write to a binding rather than a rebuild. `split_style` offers `automatic()`, `balanced()` and `prominent_detail()`. For independent sidebar and content selections, use `NavigationSplitView::three_column(&sidebar_selection, &content_selection, sidebar, content, detail)`.
+`ColumnWidth::new(min, ideal, max)` sets real resize constraints (the default is `240.0`, `320.0`, `480.0`) and reports a contract violation unless all three values are finite and `0.0 < min <= ideal <= max`. `.column_visibility` accepts either a plain `NavigationSplitColumnVisibility` (`Automatic`, `All`, `DoubleColumn`, `DetailOnly`) or a signal of one. Styles are `NavigationSplitStyle::Automatic`, `Balanced`, and `ProminentDetail`. For three columns with independent sidebar and middle-column selections, use `NavigationSplitView::three_column(&sidebar_selection, &content_selection, sidebar, content, detail)`.
 
-The sidebar is usually a selectable list; see [the lists chapter](05-lists.md).
+The sidebar is commonly a selectable list; see [the lists chapter](05-lists.md).
 
 ## Deep links
 
-`NavigationRouter` turns an incoming URL into a complete path in one atomic replacement:
+`NavigationRouter` turns an incoming `Url` into a complete route sequence in one atomic replacement:
 
 ```rust
-use waterui::prelude::*;
 use waterui::Url;
+use waterui::prelude::*;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Route {
@@ -435,19 +488,21 @@ fn open_deep_link(path: &NavigationPath<Route>, url: &Url) -> bool {
 }
 ```
 
-A resolver returns `None` for a URL it does not own and the full route sequence for one it does. `open` returns `false` when no resolver claims the URL, and panics if two resolvers claim the same one: ambiguous routing is a bug, not something to settle by precedence. URL syntax is yours; it is deliberately separate from how a path is serialized.
+Each resolver returns `None` if it does not claim the URL, or `Some(routes)` with the full stack above the root. `open` returns `false` when no resolver claims the URL, and reports a contract violation if more than one resolver matches (panicking in debug builds, taking the first match in release). URL structure belongs to your application and stays decoupled from serialization.
 
 ## Restoration
 
-Enable the `navigation-restoration` feature on `waterui` and a typed `NavigationPath<Route>` serializes through ordinary serde, so you can persist where the user was and restore it on the next launch. Your route type derives `serde::Serialize` and `serde::Deserialize`; your app declares the `serde` and `serde_json` dependencies it uses.
+Enable the `navigation-restoration` feature on `waterui` to serialize and restore `NavigationPath` with `serde`. For a typed `NavigationPath<Route>`, derive `serde::Serialize` and `serde::Deserialize` on `Route` and add `serde` and your format crate (such as `serde_json`) to your app's dependencies:
 
 ```rust,ignore
 let encoded = serde_json::to_string(&path)?;
 let restored: NavigationPath<Route> = serde_json::from_str(&encoded)?;
 ```
 
-Hand the restored path to `NavigationStack::with_path` at launch. The stack projects all of its routes into the platform stack in one transaction, and the Rust path stays the source of truth from then on. Your app decides where and when the encoded state is stored.
+For a heterogeneous path, register each concrete route type with a stable string key via `.restorable_destination::<R>("key", ...)` (or `path.register_restoration::<R>("key")`) and deserialize back into the path using `path.restoration()` as a `DeserializeSeed`.
+
+Pass the restored path to `NavigationStack::with_path` at launch. The stack projects every route into the platform container in one transaction, and your Rust path stays the source of truth from then on.
 
 ## Where to go next
 
-Screens live inside windows. [The windows chapter](08-windows.md) covers declaring windows, their chrome and toolbars, and the app lifecycle around them.
+Next, [the windows chapter](08-windows.md) covers declaring windows, configuring chrome and toolbars, and handling the app lifecycle.

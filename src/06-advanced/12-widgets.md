@@ -1,156 +1,115 @@
 # Home-screen widgets
 
 > **In this chapter, you will:**
-> - Declare a home-screen widget with `#[waterui::widget]` and read its family and size from a `WidgetContext`
-> - Build widget content from the closed `waterui::widgets` constructors, and see why a `View` there is a compile error
-> - Return a `Timeline` with dated entries and a reload policy
-> - Make a tappable region with `link` and with `#[waterui::widget_intent]`
-> - Know which platforms the widget feature supports and when `water` generates the extension
+> - Declare a home-screen widget with `#[waterui::widget]` and read its family, size, and shared store from `WidgetContext`
+> - Author snapshots with `use waterui::widgets::prelude::*;`, and see why an app `View` fails to compile there
+> - Build dated `Timeline` entries, live `DateText` clocks, and reload policies
+> - Persist data across app and extension processes with `WidgetStore`, `shared_store`, and `reload`
+> - Handle taps with `link` and `#[waterui::widget_intent]` actions
 
-A widget does not run inside your app. The operating system asks a separate
-extension process for a snapshot, keeps it, and draws it later, possibly hours
-after your code ran. A `View` is a live tree bound to signals and to a native
-view, and neither can cross into that process. WaterUI therefore does not try:
-a widget function returns plain, resolved values, and the platform renders them
-with its own widget toolkit.
+A home-screen widget does not run inside your app process. The operating system asks a separate extension process for a snapshot, caches it, and draws it later, often hours after your code ran. A `View` is a live tree tied to reactive signals and native views, neither of which can cross that process boundary. Instead, a widget function returns plain, resolved snapshot values, and the platform renders them through its native widget toolkit.
 
-Widgets are Apple-only today. The authoring surface lives in the
-`waterui::widgets` module, which requires the `widgets` feature:
+The authoring surface lives in `waterui::widgets`, behind the `widgets` Cargo feature:
 
 ```toml
 [dependencies]
-waterui = { version = "0.5", features = ["widgets"] }
+waterui = { version = "0.6", features = ["widgets"] }
 ```
 
 ## Platform support
 
-The generated extension is a WidgetKit extension, so the feature targets Apple
-platforms. Reading the `water` packaging code
-(`cli/src/apple/widgets.rs`):
+The `water` CLI packages widgets as a WidgetKit extension on Apple platforms:
 
-- **macOS, iOS and the iOS simulator** are the platforms the extension is built
-  for. Apple support is ARM64 only, and the extension build rejects an Intel
-  architecture.
-- **Building the extension requires a macOS host**, because it uses `swiftc` and
-  `codesign`. Packaging on another host fails with an error that says so.
-- **The `accessory*` families are rejected on macOS.** If any widget declares
-  `accessoryCircular`, `accessoryRectangular` or `accessoryInline`, packaging
-  for macOS fails with an error naming each such family and widget kind.
-- **The extension uses the app's deployment target**: the framework's floor
-  (26.0 for macOS and iOS), or the higher one you declare under
-  `[apple.deployment-targets]` in `Water.toml`.
-- **No other platform has a widget backend.** Only Apple packaging compiles the
-  extension. On Android, Windows, Linux and the web, a `#[widget]` function
-  still compiles, but nothing presents it.
+- macOS, iOS, and the iOS Simulator are supported on ARM64; Intel Apple targets are rejected.
+- Packaging requires a macOS host because the CLI compiles the generated Swift sources with `swiftc` and signs the extension with `codesign`.
+- Lock-screen accessory families (`accessoryCircular`, `accessoryRectangular`, and `accessoryInline`) are rejected when packaging for macOS; the build fails naming each offending widget kind and family.
+- The extension inherits your app's deployment target, with a minimum floor of 26.0 on macOS and iOS (or higher if set under `[apple.deployment-targets]` in `Water.toml`).
+- `water` automatically provisions an App Group container (`group.<bundle_id>`, recorded under `WaterUIWidgetAppGroup` in `Info.plist`) on both the host app and the extension so `WidgetStore` shares data between them.
+
+On Android, `WidgetStore::shared()` resolves app-private storage (`<filesDir>/waterui-widgets`) and `reload` targets `AppWidgetManager`, though automatic extension packaging is currently Apple-only. On Windows, Linux, and the web, `#[waterui::widget]` functions compile cleanly without generating an extension.
 
 ## A first widget
 
-Put `#[waterui::widget]` on a free function. It takes either no parameter or
-one `WidgetContext` (by value or by reference), and returns anything that
-implements `IntoTimeline`. Any `WidgetContent` qualifies and becomes a
-one-entry timeline dated now. A single `TimelineEntry` or a full `Timeline`
-also qualifies.
+Attach `#[waterui::widget]` to a free function. The function takes either no parameters or a single `WidgetContext` (by value or by reference) and returns any `IntoTimeline`. Every `WidgetContent` implements `IntoTimeline` as a single-entry timeline dated now; you can also return a `TimelineEntry` or a full `Timeline`.
 
 ```rust
-use waterui::widgets::*;
-
 #[waterui::widget(name = "Steps", description = "Today's step count")]
-fn steps() -> impl WidgetContent {
+fn steps() -> impl waterui::widgets::WidgetContent {
+    use waterui::widgets::prelude::*;
+
     vstack((
-        text("Steps").font(Font::style(FontStyle::Headline)),
-        text("6,241").font(Font::style(FontStyle::LargeTitle)),
+        text("Steps").headline(),
+        text("6,241").large_title(),
     ))
     .alignment(HorizontalAlignment::Leading)
 }
 ```
 
-Import from `waterui::widgets` and not from the prelude. The widget module has
-its own `text`, `Text`, `vstack`, `VStack`, `hstack`, `zstack`, `Color`,
-`link` and `Link`, which are different items from the prelude's components of
-the same names. Importing both globs makes every shared name ambiguous where you
-use it. In a file that also builds app views, import the widget items you need
-by name.
+Keep widget imports cleanly separated from app view imports:
+- `waterui::widgets::*` exports only collision-free widget-specific types (`WidgetContext`, `WidgetFamily`, `WidgetContent`, `WidgetStore`, `Timeline`, `TimelineEntry`, `Date`, `ReloadPolicy`, `shared_store`, `reload`, `reload_all`, and similar), so you can glob-import it right beside `use waterui::prelude::*;` at the top of an application file.
+- `waterui::widgets::prelude::*` exports the widget authoring vocabulary (`vstack`, `hstack`, `zstack`, `text`, `spacer`, `image_system`, `Color`, `Font`, `WidgetExt`, `HorizontalAlignment`, and peers). Import it inside a dedicated widget module or inside your `#[waterui::widget]` function body so its `text`, `vstack`, and `Color` do not collide with `waterui::prelude::*`.
 
-The attribute accepts these arguments:
+The `#[waterui::widget]` attribute accepts four arguments:
 
 | Argument | Required | Meaning |
 | --- | --- | --- |
-| `name = "…"` | yes | The title in the widget gallery |
-| `description = "…"` | yes | The subtitle in the widget gallery |
-| `kind = "…"` | no | The WidgetKit configuration kind; defaults to the function name |
-| `families = [systemSmall, …]` | no | The supported families; defaults to `systemSmall`, `systemMedium`, `systemLarge` |
+| `name = "..."` | yes | Title shown in the widget gallery |
+| `description = "..."` | yes | Subtitle shown in the widget gallery |
+| `kind = "..."` | no | WidgetKit configuration kind; defaults to the function name |
+| `families = [systemSmall, ...]` | no | Supported families; defaults to `systemSmall`, `systemMedium`, `systemLarge` |
 
-`families` takes bare identifiers that spell a `WidgetFamily` case:
-`systemSmall`, `systemMedium`, `systemLarge`, `systemExtraLarge`,
-`accessoryCircular`, `accessoryRectangular` and `accessoryInline`. An empty
-list, an unknown name or a duplicate argument is a compile error.
+`families` takes bare `WidgetFamily` case names: `systemSmall`, `systemMedium`, `systemLarge`, `systemExtraLarge`, `accessoryCircular`, `accessoryRectangular`, and `accessoryInline`. An empty list, unknown name, or duplicate argument fails at compile time.
 
 ## The closed content surface
 
-`WidgetContent` is implemented only by the schema's node types and by plain
-strings, so only these can appear in a widget:
+`WidgetContent` is implemented only by the widget schema's node types, strings, and `Date`, so nothing outside this closed set can enter a snapshot:
 
 | Constructor | Node | Notes |
 | --- | --- | --- |
-| `text(..)` | `Text` | `.font(..)`, `.color(..)`, `.line_limit(..)`; a `&'static str`, `String` or `waterui::Str` converts to text on its own |
-| `Image::system(..)` / `Image::data(..)` | `Image` | An SF Symbol name, or encoded image bytes (PNG) decoded in the extension; `.color(..)` tints a template image |
-| `vstack` / `hstack` / `zstack` | `Stack` | `.spacing(..)`; `.alignment(..)` on `VStack` and `HStack`, `.horizontal_alignment(..)` and `.vertical_alignment(..)` on `ZStack` |
+| `text(..)` | `Text` or `DateText` | `&'static str` is localized; `String` / `Str` is verbatim; `Date` yields a live `DateText` (`.relative()`, `.offset()`, `.timer()`, `.date()`, `.time()`). Styled with `.large_title()`, `.title()`, `.headline()`, `.body()`, `.caption()`, `.bold(bool)`, `.foreground(Color)` / `.color(Color)`, `.font(..)`, `.line_limit(..)` |
+| `image_system(..)` / `image_data(..)` (or `Image::system` / `Image::data`) | `Image` | SF Symbol name or encoded PNG bytes; `.foreground(Color)` / `.color(Color)` tints template images |
+| `vstack` / `hstack` / `zstack` | `Stack` | `.spacing(..)`; `.alignment(..)` on `VStack`/`HStack`, `.horizontal_alignment(..)` and `.vertical_alignment(..)` on `ZStack` |
+| `spacer()` / `spacer_min(f32)` | `Spacer` | Flexible space inside a stack |
 | `Shape::circle()`, `rectangle()`, `rounded_rectangle(r)`, `capsule()`, `ellipse()` | `Shape` | `.fill(Color)` |
-| `fill(color)` or a `Color` | `Color` | Paints the space it occupies |
-| `link(url, content)` | `Link` | Opens a URL |
-| `intent(&action, content)` | `Intent` | Runs a declared action |
+| `fill(color)` or a `Color` | `Color` | Paints its bounds |
+| `link(url, content)` | `Link` | Opens a URL when tapped |
+| `intent(&action, content)` | `Intent` | Executes a declared `WidgetIntent` when tapped |
 
-Colors are either `Color::srgb(r, g, b)`, `Color::srgb_u8(r, g, b)` or one of
-the semantic colors `Color::PRIMARY`, `Color::SECONDARY` and `Color::ACCENT`,
-which follow the user's appearance. Fonts are `Font::style(FontStyle::..)` for a
-system text style or `Font::system(size, FontWeight::..)` for an explicit size.
+Every `WidgetContent` node also implements `WidgetExt`, which mirrors `ViewExt` with `.padding()`, `.padding_with(EdgeInsets::...)`, `.padding_horizontal(..)`, `.padding_vertical(..)`, `.width(..)`, `.height(..)`, `.size(..)`, `.min_width(..)`, `.max_width(..)`, `.min_height(..)`, `.max_height(..)`, `.alignment(..)`, `.background(..)` (lifted into WidgetKit's container background at the widget root), and `.a11y_label(..)`.
 
-A stack's children are a tuple of up to twelve `WidgetContent` values, or a
-`Vec`, an array or an `Option` of one content type. Each tuple element must
-itself be content. An `Option` is a whole children list, not content, so it
-cannot sit inside a tuple. When the children differ in type or depend on a
-condition, convert each with `into_node()` and collect them into a
-`Vec<Node>`.
+Colors are `Color::srgb(r, g, b)`, `Color::srgb_u8(r, g, b)`, or the appearance-aware semantic colors `Color::PRIMARY`, `Color::SECONDARY`, and `Color::ACCENT`. Fonts use `Font::style(FontStyle::...)` (or the `.headline()` / `.large_title()` shorthands on `Text`) or `Font::system(size, FontWeight::...)`.
+
+Stack children accept a tuple of up to 12 `WidgetContent` values, or a `Vec`, fixed array, or `Option` of a single content type. An `Option` implements `WidgetChildren` (zero or one child), not `WidgetContent`, so it cannot sit inside a tuple directly. When children vary by type or condition, call `.into_node()` on each and collect them into a `Vec<Node>`:
 
 ```rust
-use waterui::widgets::*;
+use waterui::widgets::prelude::*;
 
 #[waterui::widget(name = "Steps by language", description = "Today's step count, translated")]
 fn translated_steps(context: &WidgetContext) -> impl WidgetContent {
     let rows = ["今日の歩数", "오늘 걸음", "今日步数"]
         .map(|label| text(label).font(Font::system(13.0, FontWeight::Medium)));
-    let mut children = vec![text("6,241").font(Font::style(FontStyle::LargeTitle)).into_node()];
+    let mut children = vec![
+        text(String::from("6,241"))
+            .large_title()
+            .into_node(),
+    ];
     if context.display_size().width > 150.0 {
         children.push(vstack(rows).spacing(4.0).into_node());
     }
-    vstack(children).spacing(8.0)
+    vstack(children).spacing(8.0).padding()
 }
 ```
 
-### A `View` does not compile
+### Why an app `View` fails to compile
 
-Nothing in `waterui::prelude` implements `WidgetContent`. Passing an app
-`Text`, `Button` or `VStack` where a widget node goes is a compile error. The
-trait declares its own diagnostic: the message reads "`…` cannot appear in a
-widget", and a note lists the admitted node kinds (text, image, stack, shape,
-color, link and intent) and points you to the `waterui::widgets`
-constructors.
+Nothing in `waterui::prelude` implements `WidgetContent`. Passing an app `Text`, `Button`, or `VStack` into a widget fails at compile time with a diagnostic naming the disallowed type, listing the admitted widget node kinds, and pointing you to `waterui::widgets::prelude::*`. Unsupported views fail at compile time instead of being silently dropped by the extension.
 
-This is deliberate. The failure is at compile time, not a silent drop at
-render time. It is also why the widget module defines its own `text` and
-stacks instead of reusing the component ones.
+## Choosing layout per family
 
-## Choosing what to draw per family
-
-`WidgetContext` carries what the extension knows when it asks for a timeline:
-`family()` returns the `WidgetFamily` and `display_size()` returns a `Size`
-with public `width` and `height` fields (`f64`, in points). `WidgetFamily` is
-`#[non_exhaustive]`, so a `match` on it needs a wildcard arm. Branches usually
-build different types, so convert each with `into_node()` and return `Node`,
-which is itself widget content.
+`WidgetContext` reports what the host knows when requesting a timeline: `family()` returns the `WidgetFamily`, `display_size()` returns a `Size` (`width` and `height` in `f64` points), and `shared_store()` returns the `WidgetStore`. Because `WidgetFamily` is `#[non_exhaustive]`, match arms need a wildcard fallback. Convert differing branch types to `Node` with `.into_node()`:
 
 ```rust
-use waterui::widgets::*;
+use waterui::widgets::prelude::*;
 
 #[waterui::widget(
     name = "Next event",
@@ -161,58 +120,56 @@ fn next_event(context: WidgetContext) -> Node {
     match context.family() {
         WidgetFamily::AccessoryInline => text("Design review at 15:00").into_node(),
         _ => hstack((
-            Image::system("calendar").color(Color::ACCENT),
+            image_system("calendar")
+                .foreground(Color::ACCENT)
+                .a11y_label("Calendar"),
             vstack((
-                text("Design review").font(Font::style(FontStyle::Headline)),
-                text("15:00").color(Color::SECONDARY),
+                text("Design review").headline(),
+                text("15:00").foreground(Color::SECONDARY),
             ))
             .alignment(HorizontalAlignment::Leading),
         ))
         .spacing(8.0)
+        .padding()
         .into_node(),
     }
 }
 ```
 
-Because this widget declares `accessoryInline`, packaging an app that contains
-it for macOS fails. Keep lock-screen families on widgets that the macOS build
-does not need.
+Because this widget declares `accessoryInline`, packaging an app that links it for macOS will fail; keep lock-screen families on iOS-only widgets or gate them with `#[cfg(target_os = "ios")]`.
 
-## Timelines and reload policy
+## Timelines, live dates, and reload policies
 
-A widget cannot animate or update itself between runs. Instead you hand the
-system a `Timeline`: dated entries, each an immutable snapshot that becomes
-current at its date, and a `ReloadPolicy` that says when to ask again.
+Widgets cannot animate arbitrarily or hold live signals between runs. Instead, you return a `Timeline` of dated `TimelineEntry` snapshots paired with a `ReloadPolicy`, and use `DateText` (`text(date).relative()`, `.timer()`, `.offset()`, `.date()`, or `.time()`) whenever the host should keep a countdown or relative timestamp ticking without waking your Rust code:
 
-- `TimelineEntry::new(date, content)` makes one entry. `date` is anything
-  that converts into `Date`: a `Date`, a `SystemTime` or an `f64` of Unix
-  seconds.
-- `Timeline::new(entries)` takes anything that converts into
-  `Vec<TimelineEntry>`, and `.policy(..)` sets the reload policy. A timeline
-  needs at least one entry: the extension stops on an empty one.
-- `Date::now()`, `Date::unix_timestamp(seconds)`, and `Date + Duration` or
-  `Date - Duration` build instants.
-- `ReloadPolicy::AtEnd` (the default) reloads after the last entry's date
-  passes, `ReloadPolicy::Never` leaves the timeline standing, and
-  `ReloadPolicy::After { date }` reloads at a given instant.
+- `TimelineEntry::new(date, content)` creates one entry. `date` accepts `Date`, `SystemTime`, or an `f64` Unix timestamp.
+- `Timeline::new(entries)` takes anything converting into `Vec<TimelineEntry>`, and `.policy(...)` sets the reload policy. Always provide at least one entry; an empty timeline is rejected by the extension.
+- `Date::now()`, `Date::unix_timestamp(seconds)`, and `Date + Duration` / `Date - Duration` construct instants.
+- `ReloadPolicy::AtEnd` (default) asks for a fresh timeline after the final entry's date passes, `ReloadPolicy::Never` keeps the timeline indefinitely until your app calls `reload`, and `ReloadPolicy::After { date }` requests a refresh after a specific instant.
 
 ```rust
 use std::time::Duration;
 
-use waterui::widgets::*;
+use waterui::widgets::prelude::*;
 
-fn forecast(label: &'static str) -> impl WidgetContent {
-    vstack((text("Forecast").color(Color::SECONDARY), text(label)))
-        .alignment(HorizontalAlignment::Leading)
+fn forecast(label: &'static str, updated: Date) -> impl WidgetContent {
+    vstack((
+        text("Forecast").foreground(Color::SECONDARY),
+        text(label).headline(),
+        spacer(),
+        text(updated).relative().caption(),
+    ))
+    .alignment(HorizontalAlignment::Leading)
+    .padding()
 }
 
 #[waterui::widget(name = "Forecast", description = "Three hours ahead")]
 fn forecast_widget() -> Timeline {
     let now = Date::now();
     Timeline::new([
-        TimelineEntry::new(now, forecast("Sunny")),
-        TimelineEntry::new(now + Duration::from_secs(3600), forecast("Cloudy")),
-        TimelineEntry::new(now + Duration::from_secs(7200), forecast("Rain")),
+        TimelineEntry::new(now, forecast("Sunny", now)),
+        TimelineEntry::new(now + Duration::from_secs(3600), forecast("Cloudy", now)),
+        TimelineEntry::new(now + Duration::from_secs(7200), forecast("Rain", now)),
     ])
     .policy(ReloadPolicy::After {
         date: now + Duration::from_secs(10_800),
@@ -220,27 +177,47 @@ fn forecast_widget() -> Timeline {
 }
 ```
 
-The function runs in the extension each time the system asks for a timeline,
-a snapshot or a placeholder; the latter two show the first entry. Its result is
-serialized to the Swift side. It holds no signals and no
-environment, and the extension owns none of your application state. Compute
-what you need inside the function and put the resolved values in the
-snapshot.
+The widget function runs in the extension process whenever the OS asks for a timeline, snapshot, or placeholder (the latter two display the first entry). Its return value serializes across the FFI boundary to SwiftUI.
 
-## Taps
+## Shared state and reload
 
-A `link(url, content)` region opens a URL, and the extension fails loudly if
-the string does not parse as one. To run code instead, declare an action.
+Because the app and its widget extension run in separate processes, they communicate through `WidgetStore`, a JSON key-value store backed by atomic write-and-rename files in the shared container:
 
-`#[waterui::widget_intent]` goes on a concrete (non-generic) struct or enum.
-It derives `Serialize` and `Deserialize` through `waterui::widgets::serde`, so
-your crate needs no `serde` dependency, and it declares the type as an
-`AppIntent` for the generated extension. Then you write `impl WidgetIntent`
-yourself. Its `perform(self)` is a synchronous unit action that runs in the
-extension's process, with the action's own fields as its only context.
+- Inside a widget function, call `context.shared_store()` and read values with `store.get::<T>(key)` (returning `Option<T>`) or `store.try_get::<T>(key)` (distinguishing missing keys from I/O or JSON errors).
+- Inside your app, open the same container with `waterui::widgets::shared_store()?`, write values with `store.set("steps", &6_241_u32)?`, and ask the OS to refresh visible widgets with `waterui::widgets::reload("steps")` (matching the widget's `kind`) or `waterui::widgets::reload_all()`.
 
 ```rust
-use waterui::widgets::*;
+use waterui::widgets::{WidgetContext, WidgetContent, WidgetStoreError};
+
+#[waterui::widget(name = "Daily steps", kind = "steps", description = "Steps synced from the app")]
+fn daily_steps(context: &WidgetContext) -> impl WidgetContent {
+    use waterui::widgets::prelude::*;
+
+    let steps: u32 = context.shared_store().get("steps").unwrap_or(0);
+    vstack((
+        text("Steps").headline(),
+        text(format!("{steps}")).large_title(),
+    ))
+    .alignment(HorizontalAlignment::Leading)
+    .padding()
+}
+
+fn record_steps(total: u32) -> Result<(), WidgetStoreError> {
+    let store = waterui::widgets::shared_store()?;
+    store.set("steps", &total)?;
+    waterui::widgets::reload("steps");
+    Ok(())
+}
+```
+
+## Taps and intents
+
+A `link(url, content)` region opens a URL when tapped (invalid URLs fail loudly in the extension). To execute Rust code in the extension without launching the app, declare a `WidgetIntent`.
+
+Put `#[waterui::widget_intent]` on a concrete (non-generic) struct or enum. The macro derives `Serialize` and `Deserialize` through `waterui::widgets::serde` so your crate needs no `serde` dependency of its own, and registers the type as a Swift `AppIntent`. Implement `WidgetIntent` on the type: `perform(self, store: &WidgetStore)` runs synchronously in the extension with both the action's fields and direct access to the shared `WidgetStore`:
+
+```rust
+use waterui::widgets::prelude::*;
 
 #[waterui::widget_intent(name = "Mark done", kind = "mark-done")]
 struct MarkDone {
@@ -248,8 +225,10 @@ struct MarkDone {
 }
 
 impl WidgetIntent for MarkDone {
-    fn perform(self) {
-        waterui::log::info!(task = self.task, "marked a task done from the widget");
+    fn perform(self, store: &WidgetStore) {
+        if let Err(error) = store.set(&format!("task_{}_done", self.task), &true) {
+            waterui::log::error!(task = self.task, %error, "failed to save widget task state");
+        }
     }
 }
 
@@ -257,40 +236,31 @@ impl WidgetIntent for MarkDone {
 fn task() -> impl WidgetContent {
     hstack((
         text("Write the report"),
-        intent(&MarkDone { task: 7 }, Image::system("checkmark.circle")),
+        spacer(),
+        intent(
+            &MarkDone { task: 7 },
+            image_system("checkmark.circle").a11y_label("Mark done"),
+        ),
     ))
     .spacing(8.0)
+    .padding()
 }
 ```
 
-The arguments are `name` (required, the intent's title), `kind` (defaults to
-the type's name; set it when two types would collide) and `description`
-(defaults to `name`). The kind is the intent's identity and the generated
-Swift type name derives from its SHA-256 digest, so keep it stable. Only a type
-declared with `#[widget_intent]` can be passed to `intent(..)`. Implementing
-`WidgetIntent` alone does not compile there, and neither does a string.
+`#[waterui::widget_intent]` accepts `name` (required), `kind` (defaults to the type name; set it explicitly to avoid collisions and keep it stable, since the generated Swift type name hashes the kind with SHA-256), and `description` (defaults to `name`). Only types attributed with `#[waterui::widget_intent]` implement `DeclaredWidgetIntent` and compile inside `intent(...)`.
 
 ## What `water` generates
 
-You never touch Xcode. When `water` packages an Apple app it reads the
-declaration records the macros leave in your crate's artifact, one per
-`#[widget]` and one per `#[widget_intent]`, and:
+You never maintain an Xcode extension target by hand. When `water` builds or packages an Apple app, it inspects the `waterui_meta_widget_*` and `waterui_meta_intent_*` records emitted into your crate's artifact:
 
-- does nothing if there are no widget records, so an app without widgets gets no
-  extension;
-- otherwise generates the `WidgetBundle` entry point and the intent types,
-  compiles them with the `waterui-widgets` crate's own SwiftUI sources into an
-  `.appex`, and signs it inside the app bundle's `PlugIns` directory;
-- links the extension against the same Rust library your app uses (the static
-  archive in a packaged build, the shared runtime library in a development
-  build), so it can call the `waterui_widget_*` functions the macro exports.
+- If no widget records exist, no extension is generated.
+- Otherwise, `water` generates the `WidgetBundle` entry point and `AppIntent` wrappers, compiles them alongside `waterui-widgets`'s SwiftUI sources into an `.appex`, configures the shared App Group entitlement and `WaterUIWidgetAppGroup` key on both bundles, and signs the extension inside the app's `PlugIns` directory.
+- The extension links the same Rust library as your app (static archive in packaged builds, shared runtime library in development builds) so the exported `waterui_widget_*` and `waterui_intent_*` symbols resolve directly.
 
-Build with the usual commands from [the CLI chapter](../01-getting-started/01-cli.md)
-and [packaging](../07-tools/07-packaging.md). The widget code is plain Rust in
-your crate, so there is nothing else to register.
+Build and package with the standard commands from [CLI](../01-getting-started/01-cli.md) and [Packaging](../07-tools/07-packaging.md).
 
 ## See also
 
-- [Platforms](../01-getting-started/05-platforms.md) for the support tiers
-- [Plugins](07-plugins.md) for other ways to extend the app
-- [Embedding](13-embedding.md) for hosting WaterUI inside another app
+- [Platforms](../01-getting-started/05-platforms.md) for platform support tiers
+- [Plugins](07-plugins.md) for other ways to extend an app with native capabilities
+- [Embedding](13-embedding.md) for hosting WaterUI inside an existing native app

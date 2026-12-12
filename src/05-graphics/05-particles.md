@@ -1,14 +1,14 @@
 # Particle systems
 
 > **In this chapter, you will:**
-> - Describe a GPU particle effect as a single builder chain
-> - Aim emitters, motion, and collisions in normalized coordinates
-> - Drive live parameters from bindings so an effect follows app state
-> - Place a particle system in a layout and render frames offscreen for review
+> - Build a GPU-simulated particle effect with `ParticleSystem`'s builder chain
+> - Position emitters, motion, forces, and collisions in normalized coordinates
+> - Bind live parameters to signals so effects react to app state without rebuilding
+> - Size and compose particle systems in layouts, and render frames offscreen for review
 
-A particle effect is drawn content, not a control, so `ParticleSystem` is self-drawn on every backend rather than bridged to a platform emitter such as Core Animation's. Compute passes simulate every particle and one instanced draw call renders them, the same way everywhere. Its body is a [`GpuContentView`](02-gpu-surface.md) hosting the particle renderer, so it lays out and composes like any other GPU view.
+A particle effect is custom drawn content rather than a native UI control, so `ParticleSystem` runs on the GPU across every backend instead of bridging to a platform emitter like Core Animation. Compute passes simulate every particle and one instanced draw call renders them consistently on every target. Its view body is a [`GpuView`](02-gpu-surface.md), so it participates in layout, clipping, and composition like any other view.
 
-> **Feature flag:** particles are the split crate `water-rs/particle`, re-exported by the facade as `waterui::particle` behind the `particle` feature. Add `waterui = { version = "0.5", features = ["particle"] }` to `Cargo.toml`; the module does not exist without it. Its public surface is `ParticleSystem`, the `particles` constructor, `BlendMode`, `EmitterShape`, and `ParticleShape`.
+> **Feature flag:** Particles live in the split crate `waterui-particle` (`0.3.0`, from `water-rs/particle`), re-exported as `waterui::particle` behind the opt-in `particle` feature. Enable it in `Cargo.toml`: `waterui = { version = "0.6", features = ["particle"] }`. The module exports `ParticleSystem`, the `particles` constructor, `BlendMode`, `EmitterShape`, `ParticleShape`, and the lower-level `TextureParticleEmitter`, `TextureSeedParams`, and `TextureSimState` types used by GPU pixel transitions (`waterui::transition`).
 
 ## Quick start
 
@@ -25,7 +25,7 @@ fn rain() -> impl View {
         .life(0.6, 0.8)
         .speed(2.4, 4.2)
         .angle(PI * 0.49, PI * 0.51)
-        .size(0.0008, 0.0015)
+        .particle_size(0.0008, 0.0015)
         .color(
             Color::srgb_hex("#D5E8FF").with_opacity(0.45),
             Color::srgb_hex("#E8F5FF").with_opacity(0.0),
@@ -35,27 +35,29 @@ fn rain() -> impl View {
 }
 ```
 
-Ranges take two arguments, not a Rust range: `life(0.6, 0.8)` means "somewhere between 0.6 and 0.8 seconds", drawn per particle when it spawns. `particles(8_000)` is the free-function equivalent of `ParticleSystem::new(8_000)`.
+Range builders take two arguments (`min`, `max`) rather than a Rust `Range`: `life(0.6, 0.8)` samples a random lifetime between 0.6 and 0.8 seconds per particle at spawn. `particles(8_000)` is a shorthand for `ParticleSystem::new(8_000)`.
 
 ## Coordinates and units
 
-Positions, emitter extents, collider bounds, speeds, and accelerations are fractions of the system's own frame: x of its width, y of its height, with `[0.0, 0.0]` at the top-left corner and `[1.0, 1.0]` at the bottom-right. A configuration therefore scales with the view, and on a frame that is not square the same speed covers more points along the longer side. Sprite size is the exception: `size` is a radius measured against the frame's shorter side, so round particles stay round at any aspect ratio. Emitting slightly outside the frame (`at(0.5, -0.04)`) is how you get particles that drift in from off-screen.
+Positions, emitter extents, collider bounds, speeds, and accelerations are normalized to the system's own frame: `x` as a fraction of width and `y` as a fraction of height, with `(0.0, 0.0)` at the top-left and `(1.0, 1.0)` at the bottom-right. Configurations scale with the view automatically, though on non-square frames the same normalized speed spans more points along the longer axis.
 
-Angles are radians from the +x axis with y pointing **down**: `0.0` aims right, `PI * 0.5` down, `PI` left, `PI * 1.5` up. Durations are seconds.
+Sprite radius is the one exception: `particle_size(min, max)` measures against the frame's shorter side so circular particles stay round at any aspect ratio. Placing an emitter slightly outside `[0, 1]` (such as `at(0.5, -0.04)`) lets particles enter cleanly from off-screen.
+
+Angles are in radians from the `+x` axis with `y` pointing down: `0.0` points right, `PI * 0.5` down, `PI` left, and `PI * 1.5` up. Durations are in seconds.
 
 ## The emitter
 
 | Modifier | Meaning |
 |---|---|
 | `at(x, y)` | Emitter center (default `0.5, 0.5`) |
-| `rate(per_second)` | Emission rate (see below) |
+| `rate(per_second)` | Target emission rate (see below) |
 | `emit_from_point()` | Spawn from a single point (default) |
-| `emit_from_rect(width, height)` | Spawn anywhere inside a rectangle centered on `at` |
-| `emit_from_circle(radius)` | Spawn anywhere inside a disk centered on `at` |
+| `emit_from_rect(width, height)` | Spawn inside a rectangle centered on `at` |
+| `emit_from_circle(radius)` | Spawn inside a disk centered on `at` |
 
-The shape modifiers produce the `EmitterShape` values `Point`, `Rect { width, height }`, and `Circle { radius }`. The enum is `#[non_exhaustive]`, and no method takes it directly: you pick a shape through these modifiers.
+Those three shape modifiers select the `EmitterShape` variants (`Point`, `Rect { width, height }`, `Circle { radius }`). `EmitterShape` is `#[non_exhaustive]`.
 
-`ParticleSystem::new(max_particles)` allocates a fixed pool of slots once, and particles only ever recycle dead slots. Each frame, every free slot independently has a `rate * dt / max_particles` chance of respawning, so emission throttles itself as the pool fills: with the pool empty the system emits about `rate` particles per second, and at 90% occupancy roughly a tenth of that. Saturated effects therefore ask for far more than `max_particles / average_life`. Once `rate * dt` reaches `max_particles`, every free slot refills on the next frame and a higher rate changes nothing; the rain above requests 480,000/s from an 8,000-slot pool, which at 60 fps is exactly that point. Tune `rate` by eye against the pool size rather than treating it as an exact count.
+`ParticleSystem::new(max_particles)` allocates a fixed pool of GPU slots once and recycles dead slots in place. On each frame, every dead slot independently respawns with probability `rate * dt / max_particles`. Emission naturally throttles as the pool fills: empty pools emit near `rate` per second, while 90%-full pools emit about a tenth as fast. Once `rate * dt >= max_particles`, every free slot refills on the very next frame (for example, `480_000.0` at 60 fps saturates an 8,000-slot pool). Tune `rate` visually relative to `max_particles` rather than expecting an exact per-second count.
 
 ## Particle properties
 
@@ -64,16 +66,16 @@ The shape modifiers produce the `EmitterShape` values `Point`, `Rect { width, he
 | `life(min, max)` | Lifetime in seconds |
 | `speed(min, max)` | Initial speed magnitude |
 | `angle(min, max)` | Initial direction in radians |
-| `size(min, max)` | Sprite radius, as a fraction of the frame's shorter side |
-| `spin(min, max)` | Rotation speed in radians per second; each particle also starts at a random rotation |
-| `color(start, end)` | Tint at birth and at death |
-| `softness(value)` | Edge falloff, `0.0` hard to `1.0` soft (default `0.5`) |
-| `shape(ParticleShape)` | `Circle` (default) or `Rect` SDF sprite |
-| `stretch_with_velocity()` | Stretch the sprite along its velocity vector |
+| `particle_size(min, max)` | Sprite radius as a fraction of the frame's shorter side |
+| `spin(min, max)` | Angular velocity in radians/sec (with random initial angle) |
+| `color(start, end)` | Tint interpolated from birth to death |
+| `softness(value)` | SDF edge falloff, `0.0` (hard) to `1.0` (soft), default `0.5` |
+| `shape(ParticleShape)` | `Circle` (default) or `Rect` SDF sprite (`#[non_exhaustive]`) |
+| `stretch_with_velocity()` | Elongate sprites along their velocity vector |
 
-`color` takes anything that converts to a `Color` signal, and the colors resolve against the environment, so theme colors work alongside hex literals. Every particle in a system shares the same pair and fades from `start` to `end` over its own lifetime, so one system draws one color ramp; layer several systems in a `zstack` for a multicolored effect. Without `color`, particles fade from opaque white to transparent.
+`color` accepts any signal convertible to `Color` and resolves against the view's environment, so theme tokens work alongside hex literals. Every particle in a system shares one start-to-end color ramp (defaulting to opaque white fading to transparent). Layer multiple `ParticleSystem` views in a `zstack` when you need multicolored bursts.
 
-Rotation only shows on `ParticleShape::Rect`, since a circle looks the same at any angle. `Rect` sprites are drawn as narrow strips whose width also oscillates over time, which reads as confetti tumbling.
+Spin is only visible on `ParticleShape::Rect`, whose sprites draw as narrow strips with oscillating apparent width to mimic tumbling confetti:
 
 ```rust
 use core::f32::consts::{PI, TAU};
@@ -88,7 +90,7 @@ fn confetti() -> impl View {
         .life(0.8, 1.5)
         .speed(0.5, 3.0)
         .angle(0.0, TAU)
-        .size(0.003, 0.008)
+        .particle_size(0.003, 0.008)
         .spin(-PI, PI)
         .shape(ParticleShape::Rect)
         .softness(0.0)
@@ -98,14 +100,14 @@ fn confetti() -> impl View {
 
 ## Forces
 
-`life`, `speed`, `angle`, `size`, and `spin` are fixed per particle at birth. Forces then act on every live particle each frame.
+Spawn properties (`life`, `speed`, `angle`, `particle_size`, `spin`) are chosen once per particle at birth. Forces apply to every active particle on every simulation step:
 
 | Modifier | Meaning |
 |---|---|
-| `gravity(x, y)` | Constant acceleration |
-| `wind(x, y)` | Constant acceleration added alongside gravity |
-| `turbulence(value)` | Strength of a random horizontal velocity jitter applied each frame |
-| `drag(factor)` | Velocity retained per 60 fps frame (`1.0` = none), frame-rate independent |
+| `gravity(x, y)` | Constant acceleration vector |
+| `wind(x, y)` | Additional constant acceleration vector |
+| `turbulence(value)` | Random horizontal velocity jitter per frame |
+| `drag(factor)` | Frame-rate-independent velocity retention normalized to 60 fps (`1.0` = no drag) |
 
 ```rust
 use waterui::particle::ParticleSystem;
@@ -127,7 +129,7 @@ fn drifting_dust() -> impl View {
 
 ## Blending
 
-`additive()` makes overlapping particles brighten each other, which is what fire, sparks, and glow need. The default is `BlendMode::Alpha`; `BlendMode` is `#[non_exhaustive]` and `additive()` is the modifier that selects the other variant.
+`additive()` switches from the default `BlendMode::Alpha` to `BlendMode::Additive` (`BlendMode` is `#[non_exhaustive]`). Overlapping particles brighten each other, which suits fire, sparks, and glow effects:
 
 ```rust
 use core::f32::consts::PI;
@@ -142,7 +144,7 @@ fn flame() -> impl View {
         .life(0.4, 0.8)
         .speed(0.5, 1.2)
         .angle(PI * 1.4, PI * 1.6)
-        .size(0.03, 0.06)
+        .particle_size(0.03, 0.06)
         .color(
             Color::srgb_hex("#FFB433").with_opacity(0.6),
             Color::srgb_hex("#FF2A0D").with_opacity(0.0),
@@ -157,12 +159,12 @@ fn flame() -> impl View {
 
 | Modifier | Meaning |
 |---|---|
-| `collide_with_viewport()` | Keep particles inside the normalized `[0,0]..[1,1]` rectangle |
-| `collide_with_rect(x, y, width, height)` | Keep particles inside a rectangle whose top-left corner is `(x, y)` |
-| `collide_with_circle_obstacle(x, y, radius)` | Bounce off a disk centered on `(x, y)`; call it again for more obstacles |
-| `bounce(restitution)` | Fraction of normal velocity kept on impact (default `1.0`) |
-| `surface_friction(value)` | Fraction of tangential velocity kept on impact (default `1.0`) |
-| `collide_with_particles(radius, strength)` | Particle-to-particle repulsion on the GPU |
+| `collide_with_viewport()` | Keep particles inside `[0, 0]..[1, 1]` |
+| `collide_with_rect(x, y, width, height)` | Keep particles inside a normalized rectangle with top-left `(x, y)` |
+| `collide_with_circle_obstacle(x, y, radius)` | Bounce off a disk centered at `(x, y)`; call repeatedly to add more obstacles |
+| `bounce(restitution)` | Normal velocity fraction retained on impact (default `1.0`) |
+| `surface_friction(value)` | Tangential velocity fraction retained on impact (default `1.0`) |
+| `collide_with_particles(radius, strength)` | GPU neighbor-grid particle-to-particle repulsion |
 
 ```rust
 use waterui::particle::ParticleSystem;
@@ -184,11 +186,11 @@ fn pinball() -> impl View {
 }
 ```
 
-A collision rectangle clamps every particle back inside it, so nothing escapes it. A circle obstacle is tested only where a particle lands each frame, so keep obstacles large relative to a particle's per-frame travel (`speed * dt`); a fast particle can step through a small one. `collide_with_particles` makes every particle walk the neighbor grid around it each frame, a cost that grows as particles crowd together, so leave it off unless the clumping is visible.
+Bounding rectangles clamp particles back inside so none escape. Circle obstacles are tested at each particle's stepped position per frame, so keep obstacle radii large enough relative to `speed * dt` that fast particles do not tunnel through. `collide_with_particles` scans a GPU neighbor grid each frame; leave it off unless particle-to-particle clumping matters visually.
 
 ## Live parameters
 
-Every numeric builder argument and both `color` arguments are signals. Literals become constants; a `Binding` or `Computed` stays live. The view samples each signal once per frame, so the surrounding view is never rebuilt and particles already in flight keep their trajectories. Numeric signals convert freely, so a `Binding<f64>` from a slider feeds an `f32` parameter directly.
+Every numeric argument and both `color` arguments accept reactive signals (`IntoSignalF32` / `IntoSignal<Color>`). Literals become constants, while `Binding` and `Computed` signals are sampled each frame without rebuilding the view or resetting particles already in flight:
 
 ```rust
 use core::f32::consts::PI;
@@ -207,7 +209,7 @@ fn snowfall() -> impl View {
             .life(4.0, 7.0)
             .speed(0.05, 0.12)
             .angle(PI * 0.45, PI * 0.55)
-            .size(0.004, 0.01)
+            .particle_size(0.004, 0.01)
             .gravity(0.0, 0.05)
             .wind(drift.clone(), 0.0)
             .softness(0.8),
@@ -217,17 +219,17 @@ fn snowfall() -> impl View {
 }
 ```
 
-`density.map(...)` derives the emission rate without reading the binding, which keeps the dependency visible to the system. See [Reactive state](../02-core/02-reactive.md) for why you derive instead of snapshot.
+Deriving with `density.map(...)` preserves the reactive dependency instead of snapshotting the binding once (see [Reactive state](../02-core/02-reactive.md)).
 
-Which parameters respond, and when:
+When a live parameter changes, its effect depends on which stage reads it:
 
-- **Immediately, for all live particles:** `gravity`, `wind`, `turbulence`, `drag`, collision bounds, obstacle positions and radii, `bounce`, `surface_friction`, interaction `radius` and `strength`, `color`, `softness`.
-- **For the next spawns only:** `at`, `rate`, the emitter shape and its extent, `life`, `speed`, `angle`, `size`, `spin`; particles already alive keep where and how they were born.
-- **Fixed when the system is built:** `max_particles`, `shape`, `additive`, `stretch_with_velocity`, the *number* of circle obstacles, and whether bounds collision or particle interaction is switched on at all. These take plain values, not signals; changing one means constructing a new `ParticleSystem`.
+- Applied immediately to all live particles: `gravity`, `wind`, `turbulence`, `drag`, collision bounds, obstacle positions and radii, `bounce`, `surface_friction`, interaction `radius` and `strength`, `color`, and `softness`.
+- Applied to newly spawned particles only: `at`, `rate`, emitter shape/extents, `life`, `speed`, `angle`, `particle_size`, and `spin`.
+- Fixed at construction: `max_particles`, `shape`, `additive`, `stretch_with_velocity`, the count of circle obstacles, and whether bounds collision or particle-particle interaction is enabled. Changing these requires building a new `ParticleSystem`.
 
 ## Placing a system in a layout
 
-`ParticleSystem` is a `View` whose body is a `GpuContentView` (see [GPU content](02-gpu-surface.md)). It reports no intrinsic size, so it stretches on both axes, takes whatever size it is offered, and composes like any other view:
+`ParticleSystem` lowers to a [`GpuView`](02-gpu-surface.md) with no intrinsic size, so it expands to fill whatever space its parent offers:
 
 ```rust
 use waterui::particle::ParticleSystem;
@@ -241,7 +243,7 @@ fn celebration_card() -> impl View {
             .rate(120_000.0)
             .life(1.4, 2.4)
             .speed(0.3, 0.6)
-            .size(0.005, 0.012)
+            .particle_size(0.005, 0.012)
             .gravity(0.0, 0.6),
         vstack((
             text("Order placed"),
@@ -252,25 +254,22 @@ fn celebration_card() -> impl View {
 }
 ```
 
-On an axis its parent leaves unspecified, such as a scroll view's scrolling axis, it measures zero. Pin its dimensions with a frame (see [Layout](../03-ui/02-layout.md)):
+Along an unconstrained axis (such as inside a scroll view), a bare `ParticleSystem` measures zero unless you give it a frame. Because sprite radius uses `.particle_size(min, max)`, `ViewExt::size(width, height)` works directly on both wrapped and bare particle systems:
 
 ```rust
+use waterui::particle::particles;
 use waterui::prelude::*;
 
-fn pinned_celebration() -> impl View {
-    celebration_card().size(320.0, 180.0)
+fn pinned_burst() -> impl View {
+    particles(2_000)
+        .particle_size(0.004, 0.01)
+        .size(320.0, 180.0)
 }
-
-# fn celebration_card() -> impl View {
-#     text("Order placed")
-# }
 ```
-
-On a bare `ParticleSystem`, `.size(min, max)` is its own sprite-radius modifier and takes precedence over the frame modifier of the same name, so pin a bare system with `.width(320.0).height(180.0)` instead.
 
 ## Rendering offscreen
 
-For snapshots and visual review, `ParticleSystem::render_offscreen` simulates the system without a window and returns the pixels. It is synchronous and takes a `&GpuRuntime`, which owns the GPU device and queue, so create the runtime once and reuse it. `OffscreenRenderer` renders scenes, pictures, and drawings, and `GpuRuntime::render_content` renders a single frame of `GpuContent` you own; a simulation needs many frames and `ParticleSystem` keeps its renderer private, so it has this entry point of its own.
+For visual tests and snapshot review, `ParticleSystem::render_offscreen` steps the simulation headlessly on a shared `&GpuRuntime` without opening a window. Because `ParticleSystem` keeps its internal `GpuContent` renderer private and requires multiple simulation steps before particles spread out, it exposes this dedicated method:
 
 ```rust
 use core::f32::consts::TAU;
@@ -292,7 +291,7 @@ async fn export_burst(path: &str) -> Result<(), Box<dyn core::error::Error>> {
         .life(0.8, 1.5)
         .speed(0.5, 3.0)
         .angle(0.0, TAU)
-        .size(0.003, 0.008)
+        .particle_size(0.003, 0.008)
         .render_offscreen(
             &runtime,
             size,
@@ -306,10 +305,10 @@ async fn export_burst(path: &str) -> Result<(), Box<dyn core::error::Error>> {
 }
 ```
 
-The caller supplies the simulation interval: an initial frame sets the simulation up, then `frames` steps of `frame_interval` advance it, with no wall-clock waiting. At 1/60 s per step, 8 frames is about 133 ms of simulated time. The pool starts empty and new particles appear at the emitter, so a capture after one or two steps shows little more than a cluster at `at`; choose `frames` times `frame_interval` to reach the moment you want to see.
+One setup frame initializes the GPU buffers, then `frames` deterministic steps of `frame_interval` advance the simulation with no wall-clock sleep. Because the pool starts empty, pick `frames * frame_interval` large enough for particles to leave the emitter and reach the state you want to inspect.
 
-The system renders into a 16-bit float target, and the returned `Readback` holds its premultiplied linear Display P3 pixels as `f32`, so bright additive overlaps keep values above `1.0`. `OffscreenImage::from_readback` converts them to straight-alpha sRGB8 for a PNG, clipping what falls outside sRGB. Emission is seeded randomly each frame, so two runs of the same configuration look alike but are not identical; review the images by eye rather than comparing hashes. The testing tools for views are covered in [Testing](../07-tools/03-testing.md).
+`render_offscreen` returns a `Readback` of premultiplied linear Display P3 floats (`Rgba16Float`), so HDR values above `1.0` from additive blending stay intact. `OffscreenImage::from_readback` converts to straight-alpha sRGB8 for PNG export. Particle spawning is randomized per frame, so inspect snapshots visually rather than comparing hashes (see [Testing](../07-tools/03-testing.md)).
 
 ## Next
 
-[Animated gradients](06-gradients.md) covers the other end of the GPU component range: full-surface color fields that animate without any per-element simulation.
+[Animated gradients](06-gradients.md) covers full-surface reactive and self-animating color fields that need no per-particle simulation.

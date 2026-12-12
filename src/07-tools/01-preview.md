@@ -2,21 +2,21 @@
 
 > **In this chapter, you will:**
 >
-> - Mark a view function with `#[preview]` and render it to a PNG with `water preview`
-> - Pick the platform and backend a preview renders through
-> - Add the `dev` feature that preview builds link against
-> - Capture interaction timelines and assert on a preview with `water preview test`
-> - Know what a repeated preview rebuilds and what it reuses
+> - Mark view functions with `#[preview]` (including defaults, frame sizes, and catalog tags) and render them with `water preview`
+> - Pick the target platform, backend, and Hydrolysis theme (`material3` or `glass`)
+> - Render a full light-and-dark gallery with `water preview --all` and compare backends using FLIP heatmaps
+> - Capture interaction timelines and run semantic assertions with `water preview test`
+> - Understand how `.wmeta` records, `waterui-dylib`, and `stow` keep repeated previews fast
 
-Spinning up a device, navigating five screens deep and waiting for a full app build is too much friction for a two-pixel adjustment. A preview shortcuts that loop: annotate a function, run one command, read a PNG.
+Booting a device, navigating five screens deep, and waiting for a full app bundle is too much friction for a two-pixel adjustment. A preview cuts that loop down to one command: annotate a view function, run `water preview`, and open the PNG.
 
-`water preview` is a one-shot command. There is no file watcher and no patching of a running view tree: you save, you run it again, and the build cache decides how much work that costs. On a desktop host each run builds a small generated preview binary that links your crate, mounts your view in that binary's own process, and writes the PNG. On Android the same kind of build is shipped to a preview host on the device, which renders it there (see [Where each platform renders](#where-each-platform-renders)).
+`water preview` is one-shot. There is no file watcher and no live tree patching: you edit, run the command again, and the build cache determines how little work runs. On desktop hosts each run compiles a small generated preview binary that links your crate, mounts the view in its own process, and writes the PNG. On Android the build is pushed to a preview host running on the device (see [Where each platform renders](#where-each-platform-renders)).
 
 ## The `#[preview]` attribute
 
-Mark a free function returning `impl View` with `#[preview]`. The macro is part of `waterui::prelude`.
+Apply `#[preview]` to any free function that returns `impl View`. The macro is exported from `waterui::prelude` (and `waterui::preview`).
 
-```rust,ignore
+```rust
 use waterui::prelude::*;
 
 #[preview]
@@ -26,68 +26,77 @@ fn sidebar() -> impl View {
         text("Content"),
     ))
 }
+# fn main() {}
 ```
 
-The macro leaves your function in place and adds an exported companion that builds the view, wraps it in `AnyView` and hands back a boxed pointer. `#[preview]` applies to free functions only; a method with `self` is a compile error.
+The macro keeps your function intact and generates a C-exported companion that constructs the view, wraps it in `AnyView`, and returns a boxed raw pointer. `#[preview]` applies to free functions only; putting it on a method with `self` is a compile error.
 
-### Default arguments
+### Default arguments and frame size
 
-A preview has nothing to invent argument values from, so every parameter takes a default through the attribute:
+A preview host has no arguments to pass at runtime, so every function parameter must receive a default in the attribute. You can also set a default logical frame size with `width` and `height` (both are required if you provide either, and `--frame` on the command line overrides them):
 
-```rust,ignore
+```rust
 use waterui::prelude::*;
 
-#[preview(count = 5, name = "John Appleseed")]
+#[preview(width = 320, height = 140, count = 5, name = "John Appleseed")]
 fn user_card(count: i32, name: &str) -> impl View {
     vstack((
         text!("Name: {name}"),
         text!("Count: {count}"),
     ))
 }
+# fn main() {}
 ```
 
-A missing default, an unknown parameter name and a duplicated one are all compile errors pinned to the offending identifier. Parameters must be plain identifiers.
+Missing defaults, unknown attribute keys, duplicate arguments, and non-identifier parameter patterns are all compile errors pinned to the offending identifier.
 
-> **Tip:** Pick defaults that look like real data. A card previewed with an empty name tells you nothing about wrapping or typography. When the data includes Chinese, include Japanese and Korean too, so the preview covers CJK shaping.
+> **Tip:** Pick defaults that look like real data. A card previewed with an empty string tells you nothing about wrapping or line height. When your data includes Chinese, include Japanese and Korean strings too so CJK shaping is exercised.
 
-### The exported symbol
+### Catalog tagging and `catalog_cases!`
 
-Each preview function exports one symbol:
+Component libraries, backend galleries, and style packages can tag a preview with the framework catalog entry it demonstrates using `component` and an optional `variant` string:
 
-```text
-waterui_preview_{crate_name}_{function_name}
+```rust
+use waterui::prelude::*;
+
+#[preview(component = waterui::catalog::button, variant = "disabled")]
+pub fn button_disabled() -> impl View {
+    button("Continue").bordered().action(|| {}).disabled(true)
+}
+# fn main() {}
 ```
 
-`crate_name` is `CARGO_PKG_NAME` with dashes turned into underscores. `function_name` is the bare function name: the macro never sees the module path, so the module contributes nothing.
+`component` must resolve to an item in `waterui::catalog`, and `variant` requires `component`. Invoke `waterui::catalog_cases!();` once at the crate root to emit the framework catalog record alongside your previews. When you run `water preview --all`, the CLI reads both records and includes a `CatalogCoverageReport` in `report.json` and `index.html`, showing which components have passing cases, failed renders, or missing coverage.
 
-| Crate name     | Function                 | Export symbol                       |
-|----------------|--------------------------|-------------------------------------|
-| `my_app`       | `sidebar`                | `waterui_preview_my_app_sidebar`    |
-| `together-app` | `dashboard::admin::card` | `waterui_preview_together_app_card` |
+### Exported symbols and `.wmeta` records
 
-Preview function names must therefore be unique within a crate: two previews with the same bare name export the same unmangled symbol, which a debug build rejects as defined twice. On the command line you may write the module path (`dashboard::admin::card`), but only the last segment is used to find the symbol.
+Each `#[preview]` emits two debug-only items gated on `cfg(debug_assertions)`:
 
-The export exists in **debug builds only** (it is gated on `debug_assertions`). A release build carries neither the entry point nor the view it would force into the binary, so previews cost a shipped app nothing. The CLI's preview builds always keep it: the Hydrolysis development profile, which optimizes and turns debug assertions off, turns them back on for your crate alone.
+1. A C-exported entry symbol named `waterui_preview_<module_path>::<function_name>`, where `<module_path>` comes from `module_path!()`.
+2. A metadata record named `waterui_meta_preview_<module_path>::<function_name>` placed in the `.wmeta` linker section (`__DATA,__wmeta` on Apple debug builds). The record stores the symbol name, bare function name, `module_path!()`, source `file!()` and `line!()`, optional `(width, height)`, and optional `component` and `variant` tags.
 
-### Previews are found in the compiled artifact
+Because the symbol includes `module_path!()`, sibling modules can both define `#[preview] fn card()` without colliding:
 
-The CLI never reads your `.rs` files to find previews. A named target becomes a symbol name, and the generated binary links against that symbol; `water preview test --all` opens the compiled library and lists its `waterui_preview_*` exports. Both see only what the compiler produced, so a preview behind a `cfg` or emitted by a macro exists exactly when it is compiled, and a function that is `cfg`'d out of the build is not previewable.
+| Crate name     | Module and function      | Export symbol                                     |
+|----------------|--------------------------|---------------------------------------------------|
+| `my_app`       | `sidebar`                | `waterui_preview_my_app::sidebar`                 |
+| `together-app` | `dashboard::admin::card` | `waterui_preview_together_app::dashboard::admin::card` |
 
-## Project requirements
+When you pass a target on the command line, the CLI inspects the `.wmeta` records in the compiled artifact and matches in order: exact export symbol, exact crate-qualified path (with optional `crate::` or `<crate>::` prefix), or a unique suffix or short name such as `card` or `admin::card`. If a short name matches multiple previews across modules, the CLI stops and lists every matching path with its `file:line`.
 
-Your crate declares a `dev` feature that turns on dynamic linking of the WaterUI runtime:
+Both the exports and the `.wmeta` records are omitted when `debug_assertions` is off, so release builds carry zero preview symbols, metadata, or dead preview views. The CLI keeps them active during optimized preview builds by leaving debug assertions enabled for your crate.
 
-```toml
-# Cargo.toml
-[features]
-dev = ["waterui/dynamic_linking"]
-```
+### Discovery happens on the compiled artifact
 
-Projects from `water create` already carry it. The CLI turns this feature on for its dynamically linked development builds, previews included; Windows and Android builds link the runtime statically and leave it off. The Apple preview path (`--platform macos` and `--platform ios` with the Apple backend) also checks it before building and stops with the exact line to add if `dev` is missing or does not include `waterui/dynamic_linking`. The generated binary links the shared WaterUI runtime dylib instead of embedding a second copy, which is also what keeps rebuilds short (see below).
+The CLI never parses your `.rs` files to find previews. Single-target previews and `--all` both inspect the compiled library's `.wmeta` records and exports. A preview behind a `#[cfg(...)]` or generated by a macro exists if and only if the compiler emitted it for that build.
 
-The generated binary also needs your crate's `app` function, the one `water create` scaffolds as `pub fn app(env: Environment) -> App`. A preview resolves under the `Environment` that `app(env)` returns, so themes, fonts and realizations your app installs there apply to previews too.
+## Project setup
 
-Monorepo examples set `waterui_path = "../.."` in `Water.toml` so previews build against the local checkout. See [Project structure](../01-getting-started/04-project-structure.md).
+No special Cargo feature is required in your `Cargo.toml`. On macOS and Linux, the generated preview launcher crates link against the shared `waterui-dylib` runtime automatically using your app's resolved feature set; Windows and Android launchers link the runtime statically.
+
+`water preview` works on applications, component libraries without `pub fn app`, and Hydrolysis style packages. When your crate exports `pub fn app(env: Environment) -> App`, previews resolve under the `Environment` returned by `app(env)` so themes, fonts, and custom services you install there apply to previews as well.
+
+Monorepo examples set `waterui_path = "../.."` in `Water.toml` so previews build against the local framework checkout. See [Project structure](../01-getting-started/04-project-structure.md).
 
 ## The `water preview` command
 
@@ -95,73 +104,94 @@ Monorepo examples set `waterui_path = "../.."` in `Water.toml` so previews build
 water preview sidebar --platform macos --path ./my-app --output preview.png
 ```
 
-| Argument / flag       | Description                                                          | Default                    |
-|-----------------------|----------------------------------------------------------------------|----------------------------|
-| `target`              | `#[preview]` function name, or an expression with `--expr`           | required                   |
-| `--expr`              | Treat the target as a Rust expression returning `impl View`          | off                        |
-| `--platform`, `-p`    | `ios`, `macos`, `android`, `linux` or `windows`                      | the host's own platform    |
-| `--backend`           | `apple` or `hydrolysis`                                              | from `Water.toml`/platform |
-| `--theme`             | Hydrolysis theme package; `material3` is the only one                | `material3` on Hydrolysis  |
-| `--frame`, `-f`       | Logical size as `WIDTHxHEIGHT`                                       | `375x667`                  |
-| `--output`, `-o`      | Output PNG path                                                      | `preview.png`              |
-| `--content-timeout`   | Seconds a capture waits for content views still owe                  | `10`                       |
-| `--scenario`          | Hydrolysis scenario TOML for an interaction timeline                 | none                       |
-| `--output-dir`        | Directory for scenario frames; required with `--scenario`            | none                       |
-| `--device`, `-d`      | Android serial or AVD name; only with `--platform android`           | remembered or picked       |
-| `--offline`           | Build like `cargo build --offline`; a declared font missing from the font cache fails instead of being fetched | off |
-| `--path`              | Project directory                                                    | `.`                        |
+| Argument / flag       | Description                                                                        | Default                           |
+|-----------------------|------------------------------------------------------------------------------------|-----------------------------------|
+| `target`              | `#[preview]` function path, or a Rust expression with `--expr`                     | required (unless `--all`)         |
+| `--all`               | Render every `#[preview]` in light and dark into `--output-dir` with HTML report   | off                               |
+| `--expr`              | Treat `target` as a Rust expression returning `impl View`                          | off                               |
+| `--platform`, `-p`    | `ios`, `macos`, `android`, `linux`, or `windows`                                   | host OS                           |
+| `--backend`           | Backend declared in `preview-backends` (`apple`, `hydrolysis`, `gtk4`, `winui`, `tui`) | from `Water.toml` or platform |
+| `--theme`             | Hydrolysis widget theme: `material3` or `glass`                                    | `material3` on Hydrolysis         |
+| `--color-scheme`      | Override appearance: `light` or `dark` (omitted with `--all`)                      | host default                      |
+| `--scale`             | Display scale factor applied to captured output                                    | `2.0`                             |
+| `--frame`, `-f`       | Logical size `WIDTHxHEIGHT` (overrides `#[preview(width = ..., height = ...)]`)    | declared frame or `375x667`       |
+| `--output`, `-o`      | Output PNG path for single-frame captures                                          | `preview.png`                     |
+| `--content-timeout`   | Seconds to wait for pending images or `Suspense` futures                           | `10`                              |
+| `--scenario`          | Scenario TOML path for interaction timeline capture                                | none                              |
+| `--output-dir`        | Output directory for `--all` gallery artifacts or `--scenario` PNG frames          | none                              |
+| `--video`             | Hardware-encoded MP4 video output path (requires `--scenario`)                     | none                              |
+| `--fps`               | Fixed frame rate for `--video`                                                     | `60`                              |
+| `--hdr`               | Capture 16-bit Display P3 PQ PNGs (and 10-bit PQ HEVC with `--video`)              | off                               |
+| `--device`, `-d`      | Android serial or AVD name (only with `--platform android`)                        | remembered or picked              |
+| `--offline`           | Build offline (`cargo build --offline`); missing cached fonts fail                 | off                               |
+| `--path`              | Project directory                                                                  | `.`                               |
 
 A target that is not a plain Rust path is treated as an expression even without `--expr`.
 
-### Where each platform renders
+### Preview backends and where each platform renders
 
-No preview boots an iOS simulator. Each platform renders inside a generated binary on this machine, or inside a preview host on an Android device:
+Preview backends are declared in the framework's `[package.metadata.waterui.preview-backends]` table rather than hardcoded into the CLI. The framework currently declares `apple` (`macos`, `ios`), `hydrolysis` (`macos`, `linux`, `windows`, `android`), `gtk4` (`linux`), `winui` (`windows`), and `tui` (`macos`, `linux`, `windows`).
 
-| Platform  | Backend      | How the PNG is produced                                                                  |
-|-----------|--------------|------------------------------------------------------------------------------------------|
-| `macos`   | `apple`      | Generated preview binary; the AppKit realization                                         |
-| `ios`     | `apple`      | The same binary built for Mac Catalyst; the UIKit realization on this Mac, iPad idiom    |
-| `macos`   | `hydrolysis` | Generated Hydrolysis binary                                                              |
-| `linux`   | `hydrolysis` | Generated Hydrolysis binary                                                              |
-| `windows` | `hydrolysis` | Generated Hydrolysis binary                                                              |
-| `android` | `hydrolysis` | Hydrolysis preview host's instrumentation on a connected device, driven over `adb`       |
+| Platform  | Backend      | How the capture is produced                                                             |
+|-----------|--------------|-----------------------------------------------------------------------------------------|
+| `macos`   | `apple`      | Generated `aarch64-apple-darwin` preview binary rendering the AppKit realization        |
+| `ios`     | `apple`      | Generated `aarch64-apple-ios-sim` preview binary running headlessly against the installed Xcode iOS Simulator runtime without booting CoreSimulator or opening a window |
+| `macos`, `linux`, `windows` | `hydrolysis` | Generated Hydrolysis preview binary                                                     |
+| `android` | `hydrolysis` | Hydrolysis preview host instrumentation on a connected device or emulator over `adb`    |
 
-The backend comes from `--backend`, else from `[platforms.<platform>] backend` in `Water.toml`, else the platform's default: `apple` on macOS and iOS, `hydrolysis` on Android and Windows, `gtk4` on Linux. An explicit `--backend` that contradicts the declaration fails before any build, and a combination outside the table above is rejected by name. GTK has no preview renderer, so a Linux project that declares nothing needs `--backend hydrolysis` or a `hydrolysis` declaration, and one that declares `gtk4` must change the declaration, since the flag would conflict with it. Desktop platforms must match the host: you cannot preview `--platform windows` from a Mac.
+Backend resolution checks `--backend`, then `[platforms.<platform>] backend` in `Water.toml`, then the platform default (`apple` on macOS and iOS, `hydrolysis` on Android and Windows, `gtk4` on Linux). An explicit `--backend` that disagrees with `Water.toml` fails before building. Desktop platforms must match the host OS: you cannot run `--platform windows` on macOS.
 
-`--platform ios` builds for the `aarch64-apple-ios-macabi` target and runs on this Mac under the iPad idiom, so you see the iOS look. Its capture replays the layer tree offscreen rather than through the window compositor, so backdrop filters are not evaluated: a material background shows its tint but not the blur behind it. Check materials on a device with `water run --platform ios`; see [Platforms](../01-getting-started/05-platforms.md).
+On macOS, `--platform ios` compiles for `aarch64-apple-ios-sim` (install the target with `water doctor --fix`) and runs against the Xcode iOS Simulator runtime directly without booting SpringBoard. To verify interactive device behavior or full compositor effects on hardware, use `water run --platform ios` ([Platforms](../01-getting-started/05-platforms.md)).
 
-On Android the preview runs on a real device or emulator, so you get device fonts, the device GPU and the device's own realizations. `--device` takes a serial or AVD name; without it the last device you used wins while it is still connected, then a single candidate is taken, and several candidates bring up a picker (a non-interactive terminal fails instead, naming them). `--device` with any other platform is an error.
-
-The Android preview host is the one exception to a fresh process per run. It stays alive on the device between runs and serves each run as a new render request. The CLI pushes only the payload parts whose content changed, and a changed payload restarts the host, since a loaded library cannot be swapped.
+On Android, previews render on a real device or emulator using the device's GPU and system fonts. `--device` accepts a serial or AVD name; omitting it reuses the last connected device, selects a lone candidate automatically, or prompts when several devices are attached (non-interactive shells fail listing every candidate). Passing `--device` with any other platform is an error. Unlike desktop previews, the Android preview host stays alive between runs; the CLI pushes only changed payload parts and restarts the host only when the payload changes.
 
 ```bash
-# AppKit, through the Apple backend
+# AppKit through the Apple backend
 water preview my_view --platform macos
 
-# UIKit through Mac Catalyst, phone-sized frame
+# UIKit headlessly against the iOS Simulator runtime
 water preview profile_card --platform ios --frame 390x844
 
-# The self-drawn renderer on this host
-water preview my_view --backend hydrolysis --theme material3
+# Hydrolysis with the glass theme in dark mode
+water preview my_view --backend hydrolysis --theme glass --color-scheme dark
 
-# An Android device over adb
+# Android device over adb
 water preview home_screen --platform android --device emulator-5554
 
-# An inline expression instead of a function
+# Inline expression instead of a #[preview] function
 water preview 'vstack((text("A"), text("B")))' --expr
 ```
 
-`--expr` compiles the expression into generated preview code with `waterui::prelude::*` and your crate's root items (`use your_crate::*`) in scope, so it can call your public view functions. It is a real compile, not an interpreter, so a type error is a compiler error.
+`--expr` compiles the expression inside generated Rust code with `waterui::prelude::*` and your crate's root items in scope, so type errors surface as regular Rust compiler errors.
 
-`--theme` is rejected with the Apple backend; it selects a Hydrolysis style package ([Styling](../03-ui/11-styling.md)).
+`--theme` selects a Hydrolysis style package (`material3` or `glass`; see [Styling](../03-ui/11-styling.md)) and is rejected on non-Hydrolysis backends.
 
-### Waiting for owed content
+### Batch galleries and FLIP comparisons
 
-A capture is taken after the view tree mounts. Content a view still owes at that point, such as a decoding image or a `Suspense` future ([Suspense](../06-advanced/03-suspense.md)), is waited for up to `--content-timeout` seconds. If it never lands, the preview fails naming what is still pending instead of writing a half-loaded frame. Raise the bound for a slow fetch; a positive finite number of seconds is required.
+`water preview --all --output-dir <dir>` builds one batch preview binary for the crate and renders every discovered `#[preview]` in both light and dark appearance:
 
-### Interaction scenarios
+```bash
+water preview --all --output-dir gallery/
+water preview --all --output-dir gallery/ --backend hydrolysis --theme material3 --reference apple
+```
 
-On the Hydrolysis backend a scenario captures a timeline instead of a single frame. It is a TOML file of capture times and input events:
+Each capture is written to `<suite>/<case>/<appearance>.png`, alongside a machine-readable `report.json` (including blank-frame analysis and `CatalogCoverageReport` when catalog metadata is present) and a self-contained `index.html` gallery.
+
+Pass `--reference <backend>` to render the same previews on a second backend and compute NVIDIA LDR-FLIP perceptual diffs and heatmaps between them:
+
+- `--reference-platform <platform>` and `--reference-theme <theme>` configure the reference backend independently.
+- `--flip-mean-max <f64>` and `--flip-p95-max <f64>` fail the run if any case exceeds the perceptual error ceiling.
+- `--case-timeout <seconds>` sets the per-case render timeout (default `60`).
+
+`water preview --all` cannot be combined with a positional target, `--expr`, `--scenario`, `--video`, `--color-scheme`, or `--platform android`.
+
+### Waiting for pending content
+
+Capture runs after the view tree mounts. Asynchronous work a view is waiting on, such as a decoding image or a `Suspense` future ([Suspense](../06-advanced/03-suspense.md)), blocks capture for up to `--content-timeout` seconds. If it does not settle in time, the preview fails and names what is still pending instead of writing a half-rendered frame.
+
+### Interaction scenarios and video
+
+A scenario TOML captures a timeline of frames (or an MP4 with `--video`) driven by synthetic input events:
 
 ```toml
 captures_ms = [0, 120, 400]
@@ -181,81 +211,52 @@ y = 240.0
 
 ```bash
 water preview checkout --backend hydrolysis --scenario press.toml --output-dir frames/
+water preview checkout --backend hydrolysis --scenario press.toml --video press.mp4 --fps 60
 ```
 
-Capture times must be non-empty and unique. Event kinds are `pointer_move` (alias `hover`), `pointer_down`, `pointer_up`, `pointer_cancel` and `scroll` (alias `wheel`). Every event except `pointer_cancel` needs `x` and `y`; `scroll` also needs a non-zero `dx` or `dy` and may set `is_line_delta`; `button` is `primary` (the default), `secondary` or `middle`. One PNG per capture time lands in `--output-dir`, named like `frame-0120ms.png`, so you see a ripple mid-flight rather than only its resting state. `--scenario` and `--output-dir` are accepted only with the Hydrolysis backend, and each requires the other.
+Capture times must be non-empty and unique. Supported event kinds are `pointer_move` (alias `hover`), `pointer_down`, `pointer_up`, `pointer_cancel`, and `scroll` (alias `wheel`). Every event except `pointer_cancel` requires `x` and `y`; `scroll` also requires a non-zero `dx` or `dy` and accepts `is_line_delta`; `button` defaults to `primary` (`secondary` and `middle` are also accepted). Each capture writes a PNG named like `frame-0120ms.png` into `--output-dir`.
 
 ## Asserting on a preview
 
-`water preview test` reuses the same target resolution, builds the view without a render target and runs a Rust automation body against its accessibility tree:
+`water preview test` resolves targets the same way as `water preview` and runs a Rust automation body against the preview's accessibility tree:
 
 ```bash
 water preview test sidebar \
     --code 'app.query().role(Role::BUTTON).label("Save").assert_exists();'
 ```
 
-The body receives `app: &mut waterui_testing::SemanticApp`, with `waterui_testing::*` and the WaterUI prelude in scope. Use `--code-file` for anything longer than a line; `--code` and `--code-file` are mutually exclusive. `--all` tests every `#[preview]` function in the crate and cannot be combined with a target or `--expr`.
+The automation body receives `app: &mut waterui_testing::SemanticApp`, with `waterui_testing::*` and `waterui::prelude::*` in scope. Pass `--code-file <path>` for multi-line checks (`--code` and `--code-file` are mutually exclusive). Use `--all` to test every `#[preview]` in the crate (mutually exclusive with a positional target, `--expr`, and `--video`). You can also record the test timeline with `--video <path>` and `--fps <fps>`.
 
-`water preview test` runs on desktop Hydrolysis only: it forces that backend, so a `Water.toml` declaring Apple for the platform conflicts, and `--platform android` is refused. `--theme` defaults to `material3`. A failing assertion usually means an accessibility defect rather than a harness problem, since the tree under test is the accessibility tree. For the full test API see [Testing](03-testing.md).
-
-`--all` finds its targets with a probe build, then reads the `waterui_preview_{crate}_*` exports from the compiled library. The probe compiles the same crate graph the per-target builds then reuse, so discovery costs one warm build.
-
-Frame-time and counter budgets belong to `water bench`, not preview; see [Benchmarks](04-benchmarks.md).
+`water preview test` works with any backend that declares `session-entry` in `[package.metadata.waterui.preview-backends]` (`apple` on macOS/iOS and `hydrolysis` on desktop). `--platform android` is rejected because Android runs through instrumentation rather than a host session. For the full testing API, see [Testing](03-testing.md); for frame-time budgets, see [Benchmarks](04-benchmarks.md).
 
 ## What a repeated preview rebuilds
 
-Previewing again after an edit costs one incremental cargo build of the generated binary, then a render.
+Running `water preview` again after an edit triggers one incremental Cargo build of the generated preview crate, then executes the capture:
 
-- **Your crate rebuilds; the runtime does not.** With `dev = ["waterui/dynamic_linking"]` the WaterUI runtime is a shared dylib on macOS and Linux; Windows and the Android launcher link it statically. The Apple preview binary is built under the same development configuration `water run` uses for the Apple backend, so it reuses the runtime unit `water run` already compiled rather than relinking a variant on every switch.
-- **A repeated target is free to the build.** The generated target module is rewritten only when its content changes, so previewing the same function twice leaves the binary's own compilation unit alone. Switching to another `#[preview]` function changes that module and rebuilds the generated crate that holds it, but not your crate, which it depends on.
-- **Each function is its own entry.** Mark as many functions as you like; each exports its own symbol, and one build of your crate carries all of them:
+- Your crate rebuilds while the runtime stays cached. On macOS and Linux, the generated launcher links the shared `waterui-dylib` runtime, reusing compiled runtime units across `water run` and `water preview`. Windows and Android link statically.
+- Repeating the same target skips rewriting the generated target module (`write_file_if_changed`), leaving its compilation unit untouched. Switching to another `#[preview]` function rebuilds only the small generated target crate, not your crate.
+- Each run starts with fresh state. No `Binding`, `Computed`, or `Environment` carries over between runs, so initialize the state you want to inspect inside the preview function or via `#[preview(...)]` defaults.
 
-```rust,ignore
-use waterui::prelude::*;
+### Build caching with `stow`
 
-#[preview]
-fn sidebar() -> impl View { text("Sidebar") }
+The CLI integrates with [`water-rs/stow`](https://github.com/water-rs/stow), a signed prebuilt artifact cache and copy-on-write local compilation cache for Rust and C/C++. Run `water doctor --fix` to install and wire `stow` into `$CARGO_HOME/config.toml`. When `stow` is installed but not yet wired globally, the CLI configures it automatically per build invocation.
 
-#[preview]
-fn header() -> impl View { text("Header") }
-
-#[preview(count = 3)]
-fn notification_list(count: usize) -> impl View {
-    text!("{count} notifications")
-}
-```
-
-```bash
-water preview sidebar
-water preview header
-water preview notification_list
-```
-
-- **State never carries over.** Every run constructs a new view, on desktop in a new process. Nothing from the previous run, no `Binding`, `Computed` or `Environment`, survives, so set up the data shape you want to inspect inside the preview function or through `#[preview(...)]` defaults.
-
-### Build caching with sccache
-
-When `sccache` is installed, the CLI routes preview builds through it. If it cannot find the binary, each run prints a warning with the install command for your host; on macOS:
-
-```text
-sccache not found. Build efficiency may be reduced. Install with: brew install sccache
-```
-
-The CLI skips sccache, and says so, when `RUSTC_WRAPPER` is already set or `WATERUI_DISABLE_SCCACHE` is `1`, `true`, `yes` or `on`.
+To bypass `stow` for a command, set `WATERUI_DISABLE_STOW=1` (also accepts `true`, `yes`, `on`), or set an explicit non-stow `RUSTC_WRAPPER`.
 
 ### Debug output
 
-The CLI's diagnostics go through `tracing` and are printed only when `RUST_LOG` is set: run `RUST_LOG=debug water preview ...` to see them on stderr. A failing preview binary's own stderr is carried in the error the CLI reports.
+CLI diagnostics go through `tracing` and print only when `RUST_LOG` is set (for example `RUST_LOG=debug water preview ...`). If the generated preview binary fails, its stderr is attached to the error the CLI prints.
 
 ## Troubleshooting
 
-- **Preview requires `<crate>/dev` feature**: add `dev = ["waterui/dynamic_linking"]` to your `[features]`.
-- **Preview backend … does not support platform …**: the message lists the valid combinations; fix the flag or the `Water.toml` declaration.
-- **Explicit backend … conflicts with Water.toml backend …**: drop `--backend`, or change `[platforms.<platform>] backend`.
-- **No `waterui_preview_*` exports found** (from `--all`): the compiled library has no `#[preview]` function of this crate, for example because a `cfg` removed it.
-- **A named target is not found**: the build fails to resolve the `waterui_preview_*` symbol the name maps to. Check the spelling of the function's last path segment.
-- **The preview waits then fails naming pending content**: raise `--content-timeout`, or give the preview function data it can show without a network.
+| Error | Fix |
+|---|---|
+| `Preview backend ... is not declared` / `does not support platform ...` | Check `--backend`, `--platform`, and `[platforms.<platform>]` in `Water.toml`. |
+| `Explicit backend ... conflicts with Water.toml backend ...` | Drop `--backend`, or update `[platforms.<platform>] backend`. |
+| `Preview target ... is ambiguous` | Two modules define `#[preview]` functions with the same bare name. Pass the module-qualified path printed in the error (for example `alpha::card`). |
+| `No #[preview] functions found` | The compiled library contains no `.wmeta` preview records for this crate, usually because a `#[cfg(...)]` excluded them. |
+| `Preview timed out waiting for pending content` | Raise `--content-timeout`, or pass local synthetic data instead of waiting on a live network fetch. |
 
 ## Next
 
-Assert on the same views in a test that runs headless in `cargo nextest`: [Testing](03-testing.md). To look at a running app's tree live, see [Inspector](05-inspector.md); to drive previews and tests from an agent, see [MCP](06-mcp.md).
+Write automated behavioral checks against the same views in `cargo nextest`: [Testing](03-testing.md). To inspect a running app's live frames, tree, and tasks, see [The inspector](05-inspector.md); to let an agent drive previews and live sessions, see [Driving your app from an agent](06-mcp.md).

@@ -2,49 +2,50 @@
 
 > **In this chapter, you will:**
 >
-> - Follow a view from a Rust struct to a platform widget or a recorded draw command
-> - Tell leaves, composite views and metadata apart, and know what a backend does with each
-> - Choose between mandatory and ignorable metadata when you define your own
-> - See why a signal change touches one widget or one recorded value and never diffs a tree
-> - Know how stretch-axis negotiation and measurement fit into the render path
+> - Follow a view from a Rust struct through static dispatch to a platform widget or a recorded draw command
+> - Tell composite views, native leaves, and metadata wrappers apart
+> - Understand how `NativeBackend`, `.wreach` reachability markers, and `erased-dispatch` keep shipped binaries small
+> - See how Hydrolysis drives Cherenkov (GPU and CPU), Filtrate filters, and Android HWUI
+> - Know how fine-grained signal updates, offscreen capture, and realized stretch axes fit into the render path
 
-You do not need this chapter to build apps. You need it to debug a view that renders wrong, to write a backend or a component port, or to understand why a metadata type you invented panics with "not caught by your renderer".
+You do not need this chapter to build applications. Read it when you are debugging a view that renders wrong, authoring a backend or component library, or investigating why a leaf type tripped a contract violation at mount.
 
-Your application code produces a tree of Rust values implementing `View`. A backend turns that tree into something that draws. Everything between your code and the backend, the dispatch, the leaf types and the metadata wrappers, is Rust, in one process, with no C ABI in the middle.
+Your application builds a tree of Rust values implementing `View`. A backend turns that tree into platform widgets or draw commands. Everything between your code and the backend (dispatch, leaf payloads, metadata wrappers, and layout) runs in Rust inside one process with no C ABI in the middle.
 
 ## The pipeline
 
 ```text
-Rust view tree  (your View types)
+Rust view tree (your View types)
      |
-     |  body() expansion, until a leaf or a metadata wrapper
+     |  View::dispatch<B: Backend> (monomorphized expansion)
      v
-Native<T> leaves  +  Metadata<T> / IgnorableMetadata<T> wrappers
+Realize<'_, B>  ->  NativeBackend methods (native payloads + Metadata<K, C>)
      |
-     +-- Apple backend ------> AppKit / UIKit views, built from Rust through objc2
+     +-- waterui-apple ---> AppKit / UIKit views via objc2
      |
-     +-- Hydrolysis ---------> retained render tree
-                                  |
-                                  +-- Cherenkov GPU painter
-                                  +-- HWUI painter on Android: RenderNode display lists
+     +-- hydrolysis ------> retained RenderNode tree + per-node Mount layers
+                               |
+                               +-- Cherenkov GPU (cherenkov-gpu on wgpu)
+                               +-- Cherenkov CPU (cherenkov-cpu SIMD rasterizer)
+                               +-- Android HWUI (RenderNode display lists)
 ```
 
-The tree is the same for every backend; backends differ in what they build from it. Per the repository's supported-platform policy, Apple (macOS, iOS) and Android are the tier-1 platforms, Windows and Linux are tier 2, and the GTK, WinUI and TUI backends are experimental and live in their own repositories. See [Platforms](../01-getting-started/05-platforms.md) and [Backends](04-backends.md) for what ships where.
+Every backend receives the same view tree and realizes it in its own way. Apple (macOS, iOS) and Android are tier-1 platforms tested on real hardware, Windows and Linux are tier 2, and the GTK4, WinUI 3, and TUI backends are tier-3 experiments maintained in their own repositories. See [Platforms](../01-getting-started/05-platforms.md) and [Backends](04-backends.md) for platform details.
 
-| Backend | Lives in | Realizes a leaf as |
-|---------|----------|--------------------|
-| Apple | `backends/apple` | An AppKit or UIKit view, composed in Rust through objc2 |
-| Hydrolysis | `backends/hydrolysis` | A node of a retained tree, painted by Cherenkov or, on Android, HWUI |
+| Backend | Crate | Realizes a leaf as |
+|---------|-------|--------------------|
+| Apple | `waterui-apple` (`backends/apple`) | An AppKit or UIKit view built in Rust through `objc2` |
+| Hydrolysis | `hydrolysis` (`backends/hydrolysis`) | A node in a retained tree painted by Cherenkov (GPU or CPU) or Android HWUI |
 
-`backends/core` (`waterui-backend-core`) holds the infrastructure backends share: the `ViewDispatcher`, gesture recognition, scroll math, input events, frame triggers and the main-loop executor contract. The Swift package under the Apple backend (`Sources/WaterUI/Embedding.swift`) is a thin host that binds the backend's exported entry points; component rendering and layout stay in Rust.
+`waterui-backend-core` (`backends/core`) holds the contracts backends share: `NativeBackend` and `Realize`, child slots, hook decorators, dynamic-view receivers, gesture recognition, scroll math, input events, frame signals, and the main-loop executor contract. The Swift package under the Apple backend (`Sources/WaterUI/Embedding.swift`) is a thin host for embedding WaterUI inside an existing native app; component rendering and layout stay in Rust.
 
 ## Three kinds of node
 
-Expansion stops at one of three things.
+View expansion stops at one of three shapes.
 
 ### Composite views
 
-A composite view has a `body()` that returns another view:
+A composite view implements `View::body` and returns another view:
 
 ```rust
 use waterui::prelude::*;
@@ -61,100 +62,91 @@ impl View for Greeting {
 }
 ```
 
-The backend calls `body()` and looks at what comes back, again and again, until the result is a leaf or a metadata wrapper. `body` consumes the view (`self`, not `&self`), and the `&Environment` it receives is the one in scope at that position of the tree. See [the View chapter](../02-core/01-view.md) and [the Environment chapter](../02-core/03-environment.md).
+`View::dispatch` defaults to `self.body(env).dispatch(backend, env, cx)`. Because `body` returns a concrete `impl View` and `dispatch` is generic over `B: Backend`, a chain of composite views monomorphizes and expands directly down to leaves without boxing. `body` consumes `self` by value and reads the `&Environment` in scope at that point in the tree. See [the View chapter](../02-core/01-view.md) and [the Environment chapter](../02-core/03-environment.md).
 
 ### Native leaves
 
-A leaf is a view whose type a backend claims. Components declare themselves with `raw_view!` (a plain leaf) or `configurable!` (a view plus a config struct). Both end with the view's `body()` returning `Native<T>`:
+A leaf is a payload type that a backend claims directly. Components define leaves with `raw_view!` (a plain leaf) or `configurable!` (a view wrapping a config struct, with an optional `resolve` step against the environment). Both end with `Native<T>`:
 
 ```rust,ignore
 // waterui-core, core/src/components/native.rs
-pub struct Native<T: NativeView> { /* native: T, fallback: Option<AnyView> */ }
+pub struct Native<T: NativeView> {
+    native: T,
+}
 
 pub trait NativeView {
     fn stretch_axis(&self) -> StretchAxis { StretchAxis::None }
+
+    fn realize_provided(
+        self,
+        context: &mut dyn core::any::Any,
+        env: &Environment,
+    ) -> Result<(), Self>
+    where
+        Self: Sized,
+    {
+        let _ = (context, env);
+        Err(self)
+    }
 }
 ```
 
-`Native<T>` is the sentinel that says "stop here, hand this payload to the backend". A backend registers a handler for `Native<TextConfig>`, `Native<Color>`, `Native<Spacer>` and so on, and never sees `Text` or `Button` themselves, only the config they resolved to. The payload carries the signals the widget reads (`Computed`, `Binding`), so the backend keeps the live inputs rather than a snapshot of them.
+`Native<T>` overrides `View::dispatch` to call `backend.native(self.native, env, cx)`. A backend never sees `Text` or `Button` directly; it receives `TextConfig` or `ButtonConfig<C>` with the live `Computed` and `Binding` signals inside. `Native<T>` has no runtime fallback view. Its `body()` is unreachable and panics if called directly, because every backend must realize every native leaf it can receive.
 
-`Native<T>::body()` returns the fallback attached with `with_fallback`. Without one, reaching it is a contract violation that names the type: a debug build panics, and a release build logs the error and renders nothing. A leaf nobody claimed fails loudly at the first render instead of silently drawing nothing.
-
-`configurable!` adds one step before `Native`: when the environment holds a `Hook<Config>`, the hook receives the config and returns the view to use instead. That is how a style package or an application re-renders a component without forking it. Without a hook, the config becomes `Native<Config>`, optionally rewritten against the environment first. [Hooks in the Environment chapter](../02-core/03-environment.md#hooks-intercepting-component-configuration) shows them from the application side.
+When a subtree needs to intercept a component (for example, to apply a custom button style or plug in a custom realization), it wraps the subtree with `.hooks(...)` (`Hooks<V, H>`). That modifier routes through `Backend::scoped`, decorating the backend with `Hooked<B, H, E>` so every payload below is offered to the active `Hook` list before reaching the inner backend. On statically dispatched paths, each hook's target check folds to a constant at compile time, so unhooked leaves pay zero runtime cost.
 
 ### Metadata wrappers
 
-Modifiers that do not add a widget, such as opacity, scale, offsets, accessibility attributes and environment overrides, wrap their content instead:
+Modifiers that attach attributes without adding a separate control (opacity, transforms, offsets, accessibility properties, environment overrides, lifecycle hooks, capture scopes) wrap their content in `Metadata<T, C>`:
 
 ```rust,ignore
 // waterui-core, core/src/components/metadata.rs
-pub struct Metadata<T: MetadataKey> {
-    pub content: AnyView,
+pub struct Metadata<T: MetadataKey, C> {
+    pub content: C,
     pub value: T,
 }
-pub struct IgnorableMetadata<T: MetadataKey> {
-    pub content: AnyView,
-    pub value: T,
-}
+
+pub trait MetadataKey: 'static {}
 ```
 
-A backend claims `Metadata<Opacity>` the way it claims a leaf: it applies the value to the child it renders from `content` and continues into it. Metadata is transparent to layout. Both wrappers forward `stretch_axis()` to their content, so wrapping a view never changes how a stack sizes it.
+`Metadata<T, C>` keeps its child's concrete type `C` instead of erasing it to `AnyView`. Its `View::dispatch` wraps `self.content` in the backend's `ChildSlot` and calls `backend.metadata(...)`.
 
-## Mandatory and ignorable metadata
+Every metadata key is strict. There is no separate ignorable-metadata wrapper: every backend implements every `NativeBackend` metadata method explicitly, either realizing the attribute or intentionally ignoring it in its own code. A custom key that no `NativeBackend` method names lands in `NativeBackend::provided_metadata` (or `provided_metadata_dyn` on an erased path). Unless the backend claims that key as a backend-provided metadata type, it calls `report_unprovided`, which panics in debug builds and logs an error through `tracing` in release builds.
 
-The two wrappers differ in what happens when no backend claims them.
-
-| Wrapper | When a backend does not catch it |
-|---------|----------------------------------|
-| `Metadata<T>` | `body()` reports a contract violation: a debug build panics with "is not caught by your renderer", a release build logs the error and renders nothing |
-| `IgnorableMetadata<T>` | `body()` returns the content unchanged, so the effect silently disappears |
-
-Choose per modifier. Dropping an offset or a scale would draw the wrong thing, so those are mandatory. A platform-specific nicety, such as a material background that only some backends can draw, is ignorable: the content still renders everywhere. Define your own through the `waterui::metadata` module:
+`Retain` is a built-in metadata key that keeps an arbitrary value (such as a watcher guard or subscription) alive for the lifetime of the view it wraps:
 
 ```rust
-use waterui::metadata::{IgnorableMetadata, MetadataKey};
+use waterui::metadata::{Metadata, Retain};
 use waterui::prelude::*;
 
-/// A hint backends may use. Not drawing it is harmless.
-struct DebugLabel(&'static str);
+struct Guard;
 
-impl MetadataKey for DebugLabel {}
-
-fn labelled(content: impl View) -> impl View {
-    IgnorableMetadata::new(content, DebugLabel("profile card"))
+fn with_guard(content: impl View) -> impl View {
+    Metadata::new(content, Retain::new(Guard))
 }
 ```
 
-If you swapped `IgnorableMetadata` for `Metadata` here, every backend would hit the contract violation, because none of them knows `DebugLabel`. Making the key meaningful means adding a handler in a backend; see [Library authoring](05-library-authoring.md) and [Backends](04-backends.md). `Retain` is a built-in mandatory key that only keeps a value, such as a watcher guard, alive for as long as the view lives.
+`Retain::resolved` constructs the retained value lazily from the environment the content resolves in, so environment installs on either side of the modifier chain are visible to it.
 
-## Dispatch is by Rust type
+## Static dispatch and reachability
 
-A backend identifies what it holds by its `TypeId`. There is no hashed name and no table of exported ID functions. The unit of dispatch is the concrete type in the tree: `Native<TextConfig>`, `Metadata<Opacity>`, a composer a port takes before `body()`.
+WaterUI dispatches views statically. `View::dispatch<B: Backend>` resolves composites, native payloads, and metadata wrappers through monomorphized code, and `waterui-backend-core` bridges that trait to backends through `Realize<'_, B>` and `NativeBackend`.
 
-`waterui-backend-core` provides the reusable form of this loop as `ViewDispatcher<T, C, R>`: a table from `TypeId` to handler, plus state `T`, a context `C` handlers receive (a parent widget, say) and a result `R` they return.
+`NativeBackend` declares one required method for each WaterUI component and metadata key, with no default implementations. Feature-gated components are guarded by `waterui_feature` cfgs derived from the application's enabled features. A backend that omits a component fails to compile rather than failing at runtime.
 
-```rust,ignore
-let mut dispatcher: ViewDispatcher<(), Ctx, Widget> = ViewDispatcher::new();
+Inside `Realize`, `route_native` and `route_metadata` match the generic payload type against each `NativeBackend` method using `waterui_core::backend::cast`, a `TypeId` check that folds to a constant after monomorphization. Each payload type compiles down to a single direct call to its backend method. Any component method that no view in your application instantiates is never reached, so LTO and linker dead stripping (`--gc-sections`, `-dead_strip`, `/OPT:REF`) drop its implementation from the final binary.
 
-dispatcher.register::<Native<TextConfig>>(|state, ctx, native, env| {
-    // build a widget from native.as_inner()
-});
+Type erasure happens only at an explicit `AnyView`, reserved for genuinely open runtime sets such as the TypeScript view runtime or an explicit `AnyView::new`. When dispatch hits an `AnyView`, it enters `Backend::erased` (`DynBackend`), expands the erased view's own subtree statically through `Erased`, and hands its leaves back as `ErasedPayload` values matched by `TypeId` at runtime.
 
-let widget = dispatcher.dispatch(view, &env, ctx);
-```
+Reachability is verified directly on linked release binaries through `.wreach`. Every `NativeBackend` method invokes `mark_reached!("<name>")` from `waterui-meta`, which emits a NUL-terminated static in the `.wreach` section (`__DATA,__wreach` on Apple) without `#[used]` and references it through `core::hint::black_box`. Because the static is not forced live, linker garbage collection removes the marker if and only if it removes the realization code, even when `strip = true` strips the symbol table. Tests inspect `.wreach` on linked release binaries to confirm unused components were actually stripped.
 
-`dispatch` looks up the view's `TypeId`. A hit invokes the handler; a miss calls `body()` and dispatches the result. A concrete view stays on the stack and the handler receives it through a typed slot; an `AnyView` is unwrapped and dispatched by its inner type. Set `WATERUI_DISPATCH_DEBUG` in the environment and the dispatcher logs an indented trace of every type it walks through `tracing::debug!`, which is the fastest way to learn what your view expanded to.
+Static monomorphization produces the smallest, fastest release binaries, while debug builds care more about compile time. Enabling the `erased-dispatch` Cargo feature routes `View::dispatch`, `ViewSequence`, `Metadata`, and `Hooks` through `AnyView` so debug builds compile less monomorphized IR. The `water` CLI enables `erased-dispatch` automatically for development builds (`debug` and `optimized` profiles) and leaves it off for release, profiling, and packaging builds. Public types and runtime behavior stay identical either way.
 
-At this revision neither in-tree backend instantiates `ViewDispatcher`; it is the shared building block for Rust-side backends, and each in-tree backend runs the same idea in its own form:
-
-- **Apple** owns its dispatch in `backends/apple/src/dispatch.rs`. A `Dispatcher` is built once from `registry.rs`, which installs one module per component from `components/` (`text`, `button`, `slider`, `list`, `map` and many more), each behind its own Cargo feature so an unused component compiles out. Handlers come in two shapes: `register_native::<C>` claims `Native<C>` and receives the payload, and `register_view::<T>` claims a type as it appears in the tree, which is how metadata wrappers are taken. The loop is the one you would write: if a handler claims the view's type, run it, otherwise replace the view with its `body()` and look again. A handler answers with a `NativeLeaf`, a platform view together with the layout face a container lays out with. Registering a second handler for one type is an assertion failure, so no two ports can silently fight over a type.
-- **Hydrolysis** builds a retained tree, described below. Its builder downcasts each view onto a closed set of node kinds (`Native<Color>`, `Native<TextConfig>`, containers, `Metadata<Opacity>` and so on) and expands anything else through `body()` once.
-
-Both treat a claimed type as the end of that branch and expansion as the default.
+Proc macros that need to pass compile-time facts (such as `#[preview]` coordinates or catalog tables) to the `water` CLI use a sibling linker section in `waterui-meta`, `.wmeta` (`__DATA,__wmeta` in Apple debug builds, `__DWARF,__wmeta,regular,debug` in Apple release builds). See [Library authoring](05-library-authoring.md#conveying-metadata-to-tooling) for the record format.
 
 ## Fine-grained updates
 
-The walk above runs once per subtree. After that, WaterUI does not compare trees. A reactive value in a leaf's payload is subscribed to by the node that draws it:
+Tree dispatch runs once per mounted subtree. After mount, WaterUI does not diff view trees. Each leaf stores the live `Computed` or `Binding` signals from its payload and subscribes directly to them:
 
 ```rust
 use waterui::prelude::*;
@@ -170,68 +162,68 @@ fn counter() -> impl View {
 }
 ```
 
-When `count` changes, the one text node that reads it is told; nothing above it re-runs, and `counter` itself is not called again. That is the reason for the golden rule in [the Reactive chapter](../02-core/02-reactive.md): a snapshot taken in a body has no subscription, so the node never hears about the change.
+When `count` changes, only the text leaf reading it receives a notification. `counter` does not run again, and the surrounding stack is untouched unless the text's new size invalidates layout. That is why snapshotting a signal with `.snapshot()` inside a view body freezes the output: no subscription is created. See [Reactive state](../02-core/02-reactive.md).
 
-How "the node is told" plays out depends on the backend:
+On Apple (`AppleBackend`), each realized `NativeLeaf` owns a `KeepAlive` list holding watcher guards and Objective-C targets or delegates. A signal update writes one property on one `NSView` or `UIView`. Dropping the leaf drops its guards in reverse insertion order so watchers disconnect before the platform view is released.
 
-- **Apple.** A handler subscribes to the signals of its payload and keeps the watcher guards in the `KeepAlive` that belongs to the leaf. A change sets one property on one AppKit or UIKit object. Dropping the leaf drops its guards, in reverse order of insertion, so a watcher stops before the object it writes to is released.
-- **Hydrolysis.** A node stores the live `Computed` or `Binding`, not a copy, and watches it. A signal that affects size, such as a text node's content, marks the node's layout dirty. No `body()` runs again; the next frame re-reads the node's inputs and re-measures and re-places from the retained tree. Some widgets already go further: a toggle records its parts once with every animated value as a live operand, so its press, hover and drag retarget those operands and the engine animates the recorded commands in place. The window pump itself has not caught up yet. At this revision `refresh_window_scene` in `src/runner/window.rs` still re-reads every reactive input, runs layout and re-encodes the whole retained tree on every awake frame. The Hydrolysis engine contract names that as the state being replaced. Its target is that a paint-only change (a color, an opacity, a transform, the content of a text run) reaches the engine as a live operand of the recorded command, with no tree walk and no layout pass. Treat that as a goal, not a guarantee, and read the crate's `AGENTS.md` for the current state.
+On Hydrolysis (`HydroBackend`), nodes keep their live signals and mark layout or paint dirty when a signal fires. Several interactive widgets (toggles, tabs, progress indicators, segmented controls) record their visual parts once with animated values bound as live Cherenkov operands, so press, hover, and drag retarget those operands in place. The window pump (`refresh_window_scene` in `backends/hydrolysis/src/runner/window.rs`) is still migrating away from re-reading reactive inputs and re-encoding the retained tree on awake frames as more widgets move onto live operands.
 
-Structural change is handled where it happens. A `Dynamic` host rebuilds only its own child subtree, and a collection such as `ForEach` or `List` reconciles membership by item id rather than rebuilding every row. That is why a reactive collection keeps per-row state such as focus, animation and accessibility, and why wrapping a `Vec` in `watch(...)` does not. See [Lists](../03-ui/05-lists.md) and [Conditional views](../03-ui/06-conditional.md).
+Structural changes stay local to the node that owns them. A `Dynamic` host replaces only its own child subtree, and collections such as `VStack::for_each` and `List::for_each` reconcile rows by `Identifiable` id rather than rebuilding siblings. Wrapping a `Vec` in `watch(...)` forces a full subtree rebuild and drops per-row focus and animation state. See [Lists](../03-ui/05-lists.md) and [Conditional views](../03-ui/06-conditional.md).
 
-## Hydrolysis: a retained tree over an engine
+## Hydrolysis: retained tree, Cherenkov, Filtrate, and HWUI
 
-Hydrolysis is the self-drawn backend, and it is the Android backend. It does not use the platform's widgets: it draws its components itself, and a style package decides what a button or a slider looks like. Platform objects it cannot draw, such as a system web view, are hosted beside the drawn content rather than imitated. See [Styling](../03-ui/11-styling.md).
+Hydrolysis is WaterUI's self-drawn backend and its Android backend. It draws controls itself using a style package (`hydrolysis-style`, implemented by crates such as `hydrolysis-m3` and `hydrolysis-glass`) and hosts platform views only for surfaces that cannot be self-drawn, such as a system web view or an `AndroidView`. See [Styling](../03-ui/11-styling.md).
 
-Its render path has three layers.
+Its render path is split into three stages. First, `HydroBackend` implements `NativeBackend` to build a retained `RenderNode` tree (`src/renderer/tree`) once per window; each awake frame runs `patch` (structural updates), `layout` (re-measuring and re-placing dirty subtrees with cached child placements), and `flush` (recording each node's draw program). Next, every node that draws, places children, clips, or carries a visual effect owns one engine layer through `Mount` (`src/renderer/mount`), which drives live opacity, transform, clip, and backdrop material scopes without tearing down neighboring layers. Finally, `Mount` commits layers through a `LayerTarget` selected by Cargo features at build time:
 
-1. **The retained render tree** (`src/renderer/tree`). `RenderNode::build` runs once for the window's root view and keeps the result for the window's lifetime. Each frame the window flush runs three steps: `patch` applies pending structural changes, `layout` re-reads signals, re-measures and re-places what changed, caching each container's child frames, and `flush` records each node into its program from the cached placements. A value change that alters a leaf's size therefore reflows its ancestors without calling any `body()` again.
-2. **Mounts** (`src/renderer/mount`). A node that draws, places children or carries an effect owns one engine layer for its lifetime, so a frame touches only what changed. Each node records its content into a program, and the window commits the layers through one `Mount`.
-3. **A painter.** The mount commits through a layer target: the Cherenkov GPU engine, or HWUI on Android.
+| Painter | Feature | What it runs |
+|---------|---------|--------------|
+| Cherenkov GPU (`cherenkov-gpu`) | `gpu` (default) | 2D GPU engine on `wgpu` targeting 120fps (8.33 ms budget) on phones, tablets, and desktops |
+| Cherenkov CPU (`cherenkov-cpu`) | `cpu` | Multi-core SIMD rasterizer with full-frame and 16-row banded targets; presents desktop windows via `softbuffer` and links no `wgpu` in `cpu`-only builds |
+| Android HWUI | `hwui` (Android only) | Records the layer tree into Android `RenderNode` display lists replayed by the Kotlin host, with text shaped by Android's `StaticLayout` |
 
-The two painters:
+Painters combine where useful. Building Hydrolysis with both `gpu` and `cpu` renders on the GPU when a usable hardware adapter exists and falls back to `cherenkov-cpu` when the host has no hardware GPU. On Android, enabling `hwui` alongside `gpu` keeps HWUI as the UI painter while retaining the GPU stack for hosted `GpuView` content; `--no-default-features --features hwui` strips the GPU stack out completely.
 
-| Painter | Selected by | What it does |
-|---------|-------------|--------------|
-| Cherenkov GPU (`cherenkov-gpu`) | always on every target but Android; on Android, the `gpu` feature (on by default) without `hwui` | The 2D engine's GPU backend, on `wgpu`, for phones, tablets and desktops |
-| HWUI | the `hwui` feature, Android only | Records the layer tree into Android `RenderNode` display lists, which a Kotlin decoder replays, one `RenderNode` per layer (two for a scrolled layer) |
+View filters and shader effects run through Filtrate (`graphics/filtrate/`). A `Filter` is pure data describing WGSL stages composed by `cherenkov-shader` and typed as either a `ColorFilter` or a `SpatialFilter`. On GPU targets, Cherenkov and Filtrate's `Executor` run those stages on `wgpu` textures (and on Apple, `waterui-apple` fuses filter chains across views). On `cherenkov-cpu`, supported filters execute across raster bands through Filtrate's CPU lane executor (`lanes` feature); arbitrary GPU-only effects or `GpuView` leaves reaching a CPU-only build report a contract violation at mount.
 
-The painter is chosen at build time, per target, never at run time. On Android, enabling `hwui` together with `gpu` keeps HWUI as the painter while the GPU crates stay linked for hosted GPU content; an Android build with neither feature has no painter, and the build script warns about it. Cherenkov also has a CPU backend (`cherenkov-cpu`, a banded rasterizer that the `waterui-graphics` raster path uses), but at this revision Hydrolysis has no CPU layer target: the CPU and microcontroller design points in the engine contract are not yet a Hydrolysis painter. The self-drawn path is a deliberate backend, not a runtime fallback for the Apple one, and an Apple build never switches to it on failure.
+Hosts own the native event loop directly (Hydrolysis does not use `winit`): Win32 with DirectComposition on Windows, native Wayland and X11 on Linux, `cocoa-ui` AppKit/UIKit on macOS and iOS, the JNI/Kotlin host on Android, `wasm-bindgen`/`web-sys` on the web, and `HeadlessRuntime`/`SemanticRuntime` for tests and offscreen captures. Every host installs a `LocalExecutor` bound to its own loop rather than calling a blocking `start_main_executor`.
 
-Hydrolysis never draws a stand-in. A leaf nobody realized, such as a `Native<MapConfig>` with no map hook installed, is a programmer error that panics at measure or node build with a message naming the missing piece. If you see that panic, install the realization the message names.
+## Offscreen view capture (`waterui-capture`)
 
-Hosts own the event loop: the winit and browser runners, the headless runner used by tests and offscreen rendering, and the Android host each hand their own executor to the framework. A host that owns its loop must install an executor bound to that loop rather than calling a blocking `start_main_executor`; the module docs of `waterui-backend-core` explain why. [Testing](../07-tools/03-testing.md) uses the headless runner.
+Backends also support rendering a view offscreen to RGBA pixels through `waterui-capture`. Every backend implements `ViewRenderer` and exposes it from `NativeBackend::offscreen`:
+
+- `ViewRenderer::render_to_rgba<V: View>(&self, view: V, env: &Environment, request: RenderRequest)` is generic over `V`, preserving static dispatch without boxing the view or storing an erased renderer in the environment.
+- Before rasterizing, the renderer installs a fresh `ContentLedger` and waits (up to `request.content_deadline()`) for asynchronous content such as decoding images or `Suspense` futures to settle. If content is still pending when the deadline expires, it returns `RenderError::ContentPending` instead of returning a half-drawn frame.
+- Application code that needs to capture a view from inside a running app enables the `capture` feature, attaches a typed `CaptureHandle<V>` to the tree with `view.capture(&handle)`, and calls `handle.render_to_rgba(...)` from a handler or async task.
 
 ## Stretch axis and measurement
 
-Every view says how it fills space with a `StretchAxis`, read from `View::stretch_axis()` or `NativeView::stretch_axis()` before `body()` runs and without an environment:
+Every leaf and container reports how it expands into spare space through `StretchAxis`:
 
 | Value | Meaning | Example |
 |-------|---------|---------|
 | `None` | Content-sized | Text, buttons |
-| `Horizontal` | Fills width, intrinsic height | Text field |
-| `Vertical` | Fills height, intrinsic width | A vertically scrolling container |
-| `Both` | Fills all offered space | `Color`, shapes, `List` |
+| `Horizontal` | Fills width, intrinsic height | Text field, segmented picker |
+| `Vertical` | Fills height, intrinsic width | Vertically scrolling container |
+| `Both` | Fills all offered space | `Color`, shapes, `List`, `Absolute` |
 | `MainAxis` | Fills along the parent stack's main axis | `Spacer` |
 | `CrossAxis` | Fills along the parent stack's cross axis | `Divider` |
 
-Because the answer is static, a composite view whose `body` produces a stretching leaf has to declare that axis itself; a backend cannot find it out by expanding. A container claims nothing of its own and takes the union of its children's axes. Wrappers (padding, background, overlay, metadata) report their content's axis.
+`stretch_axis` lives on `NativeView`, `SubView`, and `Layout`, not on `View`. Because a `SubView` is a realized node, the stretch axis is derived after `body()` runs with the environment available. A leaf answers from its resolved payload, a container asks its `Layout::stretch_axis(&[StretchAxis])` over its realized children, and layout-transparent wrappers (metadata, padding, background, overlay) forward their content's axis. A composite view never has to declare `stretch_axis` by hand.
 
-A parent negotiates with each child through a `ProposalSize`, per axis: `None` asks for the ideal extent, `Some(0.0)` for the minimum, `Some(f32::INFINITY)` for the maximum and `Some(v)` for "fit into `v`". The child answers with `ViewDimensions`. The three probes satisfy `min <= ideal <= max`, and the container decides allocation from them. A stretch axis never changes the answer a child gives. It only allows a container's allocation rule to give the child more than it measured, and each container applies that rule for itself.
+A parent negotiates with each `SubView` using `ProposalSize`, independently per axis: `None` asks for the ideal size, `Some(0.0)` for the minimum, `Some(f32::INFINITY)` for the maximum, and `Some(v)` to fit within `v`. The child answers with `ViewDimensions`, obeying `min <= ideal <= max`. `SubView::measure` is pure within one pass and may be called repeatedly with different proposals, so expensive measurements such as text shaping must cache inside the `SubView`, never inside `Layout`. Measurement runs single-threaded on the layout thread.
 
-A container is a `Layout` (`size_that_fits` and `place`). It sees each child as a `SubView`, whose `measure(proposal)` may be called many times in one pass, with different proposals, and is pure within the pass. Because of that, expensive measurements, text shaping above all, must be cached, and the cache belongs to the `SubView` implementation, never to the `Layout`. `SubView` is neither `Send` nor `Sync`: measurement runs on the thread that drives layout.
-
-Layout semantics are frozen and specified in `docs/layout-spec.md` of the framework repository. The proposal protocol, the stack allocation rules and the leaf contracts every backend implements all live there. A backend that disagrees with the document has a bug. For the container-by-container tour, read [the Layout chapter](../03-ui/02-layout.md) and [the layout engine](03-layout-engine.md).
+Layout semantics are frozen as of 0.5.0 (with one 0.6.0 amendment adding response geometry) and specified normatively in `docs/layout-spec.md`. See [the Layout chapter](../03-ui/02-layout.md) and [The layout engine](03-layout-engine.md) for the full contract.
 
 ## Reading a render problem
 
-A few checks cover most surprises:
-
-- **A panic naming `Metadata<...>` or `Native<...>`**, or in a release build the same message logged and nothing drawn. No backend claimed that type. Install the hook or feature that realizes it, or use `IgnorableMetadata` if the effect is optional.
-- **A value that never updates.** Something snapshotted a signal in a body. Pass the signal itself, as in `text!("{count}")`.
-- **A view that stretches or collapses wrongly.** Check the `stretch_axis` of the leaf and of any composite that wraps it, then check the spec's rule for the container involved.
-- **Seeing what your view expanded to.** The [inspector](../07-tools/05-inspector.md) shows the live tree; `WATERUI_DISPATCH_DEBUG` traces a `ViewDispatcher` walk.
+| Symptom | Where to look |
+|---------|---------------|
+| Contract violation naming a native payload or metadata key | Debug builds panic with the type name; release builds log through `tracing` and render nothing. Check whether the required facade feature (`map-gpu`, `webview`, `capture`) is enabled or whether a backend-provided view (`AppleView`, `AndroidView`) reached the wrong backend. |
+| Value never updates | Search the view body for `.snapshot()`. Pass the signal directly (`text!("{count}")` or `.opacity(fade.clone())`). |
+| View stretches or collapses unexpectedly | Check the leaf's `NativeView::stretch_axis` and the enclosing container's allocation rule in [The layout engine](03-layout-engine.md). |
+| Frame drops or unexpected bounds | Attach [the inspector](../07-tools/05-inspector.md) to inspect live nodes and bounds, or pass `--env WATERUI_HYDROLYSIS_RENDER_DIAG` with `WATERUI_HYDROLYSIS_RENDER_DIAG=1` to `water run` for periodic Hydrolysis frame-phase diagnostics. |
 
 ## Next
 
-[Layout engine](03-layout-engine.md) goes through the proposal protocol and container rules in detail, and [Backends](04-backends.md) covers what a backend has to provide.
+[The layout engine](03-layout-engine.md) walks through the proposal protocol, response geometry, and custom `Layout` implementations, and [Backends](04-backends.md) covers how each backend implements `NativeBackend`.
