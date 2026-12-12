@@ -1,15 +1,15 @@
 # Reactive state
 
 > **In this chapter, you will:**
-> - Hold mutable state in `Binding<T>` and derived, read-only state in `Computed<T>`, and follow the golden rule that keeps the UI updating: never snapshot in a body
-> - Derive signals with `map`, `zip` and the rest of `SignalExt`, and write through two-way helpers such as `toggle`, `clamp` and `Binding::mapping`
-> - Format reactive text with `s!` and `text!`, and split a struct binding with `#[derive(Project)]`
-> - Render changing collections with `List<T>` and `Lazy::for_each`, and know when `watch` and `Dynamic` are the escape hatch
-> - Drive a binding from a background thread through its mailbox
+> - Hold mutable state in `Binding<T>` and derived, read-only state in `Computed<T>`, while keeping views updating by never snapshotting in a body
+> - Derive signals with `map`, `zip`, `SignalTuple::zip`, `scan`, and the rest of `SignalExt`, and write back through two-way `Binding` helpers
+> - Format reactive text with `s!` and `text!`, and project struct fields with `#[derive(Project)]`
+> - Render changing collections with `BindingList<T>`, `ElementBindings`, `SignalCollection`, and `VStack::for_each` or `List::for_each`
+> - Use `watch` and `Dynamic<V>` only when view structure changes, and update UI state from background threads through a mailbox
 
-You change the data; the UI follows. WaterUI does that with fine-grained signals: a change to one value updates exactly the labels, colors and attributes that read it, without rebuilding the surrounding view tree.
+You change the data; the UI follows. WaterUI tracks dependencies at the granularity of individual signals: modifying one value updates only the labels, colors, and properties that read it, without rebuilding the surrounding view tree.
 
-The engine is the [`nami`](https://crates.io/crates/nami) crate (0.13, on top of `nami-core` 0.5), re-exported as `waterui::reactive`. Its main types are in the prelude: `Binding`, `Computed`, `Signal` and `SignalExt`, plus the `binding` constructor function.
+The reactive engine is [`nami`](https://crates.io/crates/nami) (0.14, built on `nami-core` 0.6), re-exported as `waterui::reactive`. Its core vocabulary is in `waterui::prelude::*`: `Binding`, `Computed`, `Signal`, `SignalExt`, `IntoSignal`, `IntoSignalF32`, `binding`, `BindingList`, `CollectionExt`, `ElementBindings`, `SignalCollection`, `Identifiable`, `Project`, `DynamicHandler`, `watch`, and `ForEach`.
 
 ```rust
 use waterui::prelude::*;
@@ -26,11 +26,11 @@ fn counter() -> impl View {
 }
 ```
 
-The button's handler writes the binding, and the label, which names `count` inside `text!`, shows the new value on its own. The rest of this chapter is about the pieces of that loop: what a signal is, how to derive one from another, and how to keep a view subscribed.
+The button handler writes to `count`, and the label referencing `count` inside `text!` updates on its own. The rest of this chapter covers the pieces of that loop: reading and writing signals, deriving new ones, handling collections, and bridging background threads.
 
 ## The `Signal` trait
 
-Everything reactive implements `Signal`. These are the three methods you will meet:
+Every reactive value implements `Signal`. You interact with three methods directly:
 
 ```rust,ignore
 pub trait Signal: Clone + 'static {
@@ -39,20 +39,22 @@ pub trait Signal: Clone + 'static {
 
     fn snapshot(&self) -> Self::Output;
     fn with_ref<R>(&self, f: impl FnOnce(&Self::Output) -> R) -> R;
-    // identity() is omitted: backends use it, applications rarely do
+    // identity() is omitted: backends use it for renderer keys
     fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard;
 }
 ```
 
-- `snapshot()` returns the current value. It is a one-off, untracked read: the value is detached from reactivity and no dependency is recorded.
-- `with_ref()` lends the current value to a closure. A container `Binding`, a constant, or a `Computed` wrapping one of them lends it without cloning; mapped and zipped signals fall back to a snapshot.
-- `watch()` registers a callback and returns a guard. Dropping the guard unsubscribes. `Context<T>` carries the new value plus metadata such as an animation hint; `ctx.into_value()` unwraps it.
+`Signal` has no `.get()` method. Instead, read operations name their cost explicitly:
 
-Because every signal shares this trait, the combinators below are universal: any signal can be mapped, zipped or combined with any other.
+- `snapshot()` returns an owned copy of the current value. It is a one-off, untracked read with no subscription attached.
+- `with_ref()` lends `&Self::Output` to a closure without cloning when backed by a container `Binding`, a constant, or a `Computed` wrapping one of them. Copy-on-write storage keeps mutations inside the closure safe (the closure keeps reading the lent snapshot). Derived signals such as `Map` and `Zip` fall back to taking a snapshot.
+- `watch()` registers a callback and returns a guard that unsubscribes when dropped. `Context<T>` carries the new value alongside change metadata such as an animation hint; call `ctx.into_value()` to unwrap the value.
+
+Because every signal shares this trait, the combinators on `SignalExt` work uniformly across bindings, constants, and derived signals.
 
 ## `Binding<T>`: mutable state
 
-`Binding<T>` is a signal you can also write to. Cloning one clones a handle, not the value, so a clone is cheap and every clone sees every write.
+`Binding<T>` is a writable signal. Cloning a binding clones a handle to the same underlying state rather than copying the value, so clones are cheap and every clone sees every write.
 
 ### Creating
 
@@ -64,11 +66,11 @@ let count = Binding::i32(0);
 let ratio = Binding::f64(3.14);
 let flag = Binding::bool(true);
 
-// container() for everything else
+// container() for any other Clone + 'static type
 let name = Binding::container(String::from("Alice"));
 let title = Binding::container(Str::from("Welcome"));
 
-// Default value, and an explicit type for an empty optional
+// Default value, and an explicit type for an empty Option
 let items: Binding<Vec<String>> = Binding::default();
 let selection = Binding::<Option<String>>::container(None);
 
@@ -76,9 +78,9 @@ let selection = Binding::<Option<String>>::container(None);
 let heading: Binding<Str> = binding("Inbox");
 ```
 
-The typed constructors exist for `i32`, `i64`, `isize`, `u32`, `u64`, `usize`, `f32`, `f64` and `bool`. Everything else, such as `String`, `Str`, `Vec<T>`, `Option<T>` or your own types, goes through `Binding::container(value)`. The type parameter belongs to `Binding`, not to `container`: write `Binding::<Option<String>>::container(None)`.
+There is no `Binding::new`. Typed constructors exist for `i32`, `i64`, `isize`, `u32`, `u64`, `usize`, `f32`, `f64`, and `bool`. Other types (`String`, `Str`, `Vec<T>`, `Option<T>`, custom structs) use `Binding::container(value)`. Put the turbofish on `Binding`, not on `container`: write `Binding::<Option<String>>::container(None)`.
 
-`binding(value)` takes `impl Into<T>`, so Rust cannot infer `T` from the argument alone. It works when something else pins the type: a `let` annotation, a turbofish, or a control that takes `&Binding<Str>`.
+`binding(value)` takes `impl Into<T>`, so Rust cannot infer `T` from the argument alone. Use it when downstream context pins `T` (a `let` annotation, a turbofish, a struct field, or a control such as `toggle("Dark", &flag)`).
 
 ### Writing
 
@@ -88,7 +90,7 @@ use waterui::prelude::*;
 let count = Binding::i32(0);
 count.set(42);
 
-// In-place mutation: the guard writes back when it drops
+// Guard-based mutation: commits and notifies when the guard drops
 *count.get_mut() += 1;
 
 // Arithmetic helpers
@@ -103,9 +105,9 @@ name.append(" Smith");
 assert_eq!(name.snapshot(), "Bob Smith");
 ```
 
-`*binding.get_mut() += 1` is the idiom for a one-line edit. Keep it a one-liner: the guard commits the write and notifies watchers when it drops, so binding it to a named variable delays the notification until the end of the scope. A guard that is only read, never written through, commits nothing and notifies no one.
+`*binding.get_mut() += 1` is convenient for scalar one-liners. Do not bind the guard to a local variable: it snapshots on creation and writes back on drop, so keeping it alive delays notification until the end of the block. A guard that is only read and never mutably dereferenced commits nothing.
 
-For multi-step edits, `with_mut` mutates the container in place and notifies once:
+For containers and multi-step edits, prefer `with_mut`: it edits container and projected bindings in place without cloning, and notifies watchers once when the closure returns:
 
 ```rust
 use waterui::prelude::*;
@@ -126,13 +128,13 @@ let drained = items.take();
 assert_eq!(drained.len(), 3);
 ```
 
-`Binding::custom` wraps your own `CustomBinding` implementation (a `Signal` plus a `set`) when a binding has to write somewhere other than an in-memory container.
+When a binding must read and write outside an in-memory container, implement `CustomBinding` (`waterui::reactive::CustomBinding`) and wrap it in `Binding::custom`.
 
 ## The golden rule
 
 > **Never snapshot in a body.**
 
-`snapshot()` returns a plain value, a copy with no subscription attached. A view body that snapshots a signal renders once with that number and never hears about the next one. This is the most common cause of "my UI is not updating".
+`snapshot()` returns a plain value detached from the reactive graph. Calling it while building a view freezes that widget at the value it saw on mount; future writes never reach it, and nothing fails at compile time.
 
 ```rust
 use waterui::prelude::*;
@@ -148,22 +150,31 @@ fn live(count: Binding<i32>) -> impl View {
     text!("Count: {count}")
 }
 
-// GOOD: derive a new signal and hand it to a signal-aware modifier
+// GOOD: derive a new signal and pass it to a signal-aware modifier
 fn dimmed(count: Binding<i32>) -> impl View {
     let is_high = count.gt(10);
     text!("Count: {count}").opacity(is_high.select(1.0_f32, 0.5))
 }
 ```
 
-`snapshot()` is correct wherever a view body is *not* running: event handlers, watcher closures, async tasks and tests. A handler runs outside the reactive graph, so reading a value there is exactly what you want.
+Use `snapshot()` outside view construction: inside `.action()` handlers, watcher callbacks, async tasks, and tests.
 
-## `Computed<T>`: derived, read-only
+## `Computed<T>`, `IntoSignal`, and `IntoSignalF32`
 
-`Binding` is state you own; `Computed<T>` is a type-erased, read-only signal. Reach for it when you need to store a signal in a struct field or accept one across an API boundary:
+`Computed<T>` is a type-erased, read-only signal. Use it when storing a signal in a struct field or exposing one across an API boundary.
+
+Component inputs accept three standard parameter shapes:
+
+| Parameter bound | Accepts |
+|-----------------|---------|
+| `impl IntoSignal<T>` | A plain `T` (or anything `T: From<U>`), a `Binding`, a `Computed`, or any `Signal`. Provides `.into_signal()` and `.into_computed()`. |
+| `impl IntoSignalF32` | Any primitive number (`f32`, `f64`, integers) or a signal producing one, converted to an `f32` signal. Used by `.opacity(...)`, `.width(...)`, `.scale(...)`, and filter parameters. |
+| `&Binding<T>` | A writable binding specifically, used by two-way controls (`toggle`, `slider`, `stepper`, `field`, `Picker`). |
+
+Both `IntoSignal` and `IntoSignalF32` live in `waterui::prelude::*`:
 
 ```rust
 use waterui::prelude::*;
-use waterui::reactive::signal::IntoComputed;
 
 let count = Binding::i32(5);
 
@@ -174,30 +185,32 @@ assert_eq!(computed.snapshot(), 5);
 assert_eq!(always_42.snapshot(), 42);
 assert_eq!(zero.snapshot(), 0);
 
-// A component input that accepts a plain value, a binding or any signal
 struct Meter {
-    level: Computed<f64>,
+    level: Computed<f32>,
 }
 
-fn meter(level: impl IntoComputed<f64>) -> Meter {
+fn meter(level: impl IntoSignalF32) -> Meter {
     Meter {
-        level: level.into_computed(),
+        level: level.into_signal_f32().computed(),
     }
+}
+
+fn tagged(label: impl IntoSignal<Str>) -> Computed<Str> {
+    label.into_computed()
 }
 
 let fixed = meter(0.5);
 let live = meter(Binding::f64(0.2));
-assert_eq!(fixed.level.snapshot(), 0.5);
-assert_eq!(live.level.snapshot(), 0.2);
+assert!((fixed.level.snapshot() - 0.5).abs() < f32::EPSILON);
+assert!((live.level.snapshot() - 0.2).abs() < 1e-6);
+assert_eq!(tagged("Ready").snapshot(), "Ready");
 ```
-
-Most component inputs take `impl IntoComputed<T>` or `impl Signal<Output = T>`, so a `Binding`, a mapped signal or a plain value all work without an explicit conversion. Two-way controls such as `toggle`, `slider` and `field` take `&Binding<T>` instead, because they write back.
 
 ## Deriving signals
 
-`SignalExt` is implemented for every signal, and its methods take `&self`, so you never clone the source first. Two combinators carry most of the weight.
+`SignalExt` is implemented for every signal and takes `&self`, cloning handles internally so you do not have to clone before calling a combinator.
 
-**`map`** transforms one signal:
+`map` transforms one signal:
 
 ```rust
 use waterui::prelude::*;
@@ -210,29 +223,45 @@ count.set(10);
 assert_eq!(doubled.snapshot(), 20);
 ```
 
-**`zip`** combines two signals and emits whenever either changes:
+`zip` combines two signals and emits whenever either changes. For three to fourteen signals, import `SignalTuple` from `waterui::reactive` to zip a flat tuple without nested pairs:
 
 ```rust
 use waterui::prelude::*;
+use waterui::reactive::SignalTuple;
 
 let width = Binding::f32(100.0);
 let height = Binding::f32(50.0);
+let depth = Binding::f32(2.0);
 
 let area = width.zip(&height).map(|(w, h)| w * h);
 assert_eq!(area.snapshot(), 5000.0);
 
-// Chaining left-associates, so the closure destructures nested pairs
-let depth = Binding::f32(2.0);
-let volume = width
-    .zip(&height)
-    .zip(&depth)
-    .map(|((w, h), d)| w * h * d);
+// Flat tuple zip for 2..=14 signals via SignalTuple
+let volume = (&width, &height, &depth)
+    .zip()
+    .map(|(w, h, d)| w * h * d);
 assert_eq!(volume.snapshot(), 10000.0);
 ```
 
-Past three inputs the values probably belong in a struct with `#[derive(Project)]`, covered below. Call `.computed()` at the end when you need a nameable `Computed<T>` to store.
+When a derived signal needs stateful accumulation across updates, `scan(initial_state, |state, value| ...)` runs once on the current value and once per change, and caches the latest output:
 
-The rest of `SignalExt` is a shorthand layer over `map`, grouped by the output type you are working with:
+```rust
+use waterui::prelude::*;
+
+let delta = Binding::i32(10);
+let running_total = delta.scan(0_i32, |total, next| {
+    *total += next;
+    *total
+});
+assert_eq!(running_total.snapshot(), 10);
+
+delta.set(5);
+assert_eq!(running_total.snapshot(), 15);
+```
+
+Call `.computed()` at the end of a chain when you need a concrete `Computed<T>` type to store.
+
+The rest of `SignalExt` groups convenience combinators by output type:
 
 | Group | Methods |
 |-------|---------|
@@ -242,10 +271,10 @@ The rest of `SignalExt` is a shorthand layer over `map`, grouped by the output t
 | `Option` | `is_some`, `is_none`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `some_equal_to`, `flatten`, `map_some`, `and_then_some` |
 | `Result` | `is_ok`, `is_err`, `ok`, `err`, `unwrap_or_result`, `unwrap_or_else_result`, `map_ok`, `map_err` |
 | String-like | `str_is_empty`, `str_len`, `str_contains` |
-| Plumbing | `map_into`, `inspect`, `distinct`, `cached`, `computed`, `with` |
+| Plumbing | `map`, `map_into`, `scan`, `zip`, `inspect`, `distinct`, `cached`, `computed`, `with` |
 | Timing | `debounce`, `throttle` |
 
-The string methods carry a `str_` prefix so they do not shadow `Vec::is_empty` and `slice::contains` on the many types that can be a constant signal. `with(metadata)` attaches metadata such as an animation to a signal; see [Animation](../06-advanced/01-animation.md).
+The string helpers carry a `str_` prefix so they never shadow `Vec::is_empty` or `slice::contains` on constant signals. `with(metadata)` attaches change metadata such as an `Animation`; see [Animation](../06-advanced/01-animation.md).
 
 ```rust
 use waterui::prelude::*;
@@ -264,13 +293,13 @@ let label = can_vote.select("adult", "minor");
 assert_eq!(label.snapshot(), "adult");
 ```
 
-Two of the plumbing and timing methods deserve a call-out. `distinct()` suppresses emissions when the value did not actually change, so put it after an expensive `map` and downstream work does not re-run. `debounce(Duration)` waits for a pause in input, which is what a search-as-you-type field wants, and `throttle(Duration)` caps the update rate for scroll and resize handlers. Both need the `timer` feature of `nami`, which is on by default.
+`distinct()` suppresses notifications when consecutive outputs compare equal (`PartialEq`), which keeps downstream work idle after an expensive `map`. `debounce(Duration)` waits for input to settle (for search-as-you-type fields), and `throttle(Duration)` caps update frequency (for resize or pointer streams). Both live behind `nami`'s `timer` feature:
 
 ```rust
 use std::time::Duration;
 use waterui::prelude::*;
 
-// The field writes `query` on every keystroke; the search reads the debounced copy
+// The text field writes `query` on every keystroke; search observes the debounced copy
 fn settled_query(query: &Binding<String>) -> Computed<String> {
     query.debounce(Duration::from_millis(300)).computed()
 }
@@ -278,7 +307,7 @@ fn settled_query(query: &Binding<String>) -> Computed<String> {
 
 ### Constants
 
-A plain value is already a constant signal wherever `impl IntoComputed<T>` is expected. `constant(value)` lifts a value into the signal graph explicitly, and its `watch()` is a no-op, so it costs nothing:
+Any constant signal works wherever `impl IntoSignal<T>` is expected. `constant(value)` lifts a value into the signal graph explicitly with a no-op `watch()`:
 
 ```rust
 use waterui::prelude::*;
@@ -290,12 +319,11 @@ let total = price.zip(&tax_rate).map(|(p, r)| p * (1.0 + r));
 assert_eq!(total.snapshot(), 108.0);
 ```
 
-nami pre-declares the numeric primitives, `bool`, `char`, `&'static str`, `String`, `Duration`, `Vec<T>`, `BTreeMap`, `BTreeSet`, arrays and `&'static [T]` as constant signals, and `Str` is one too. For your own `Clone` type, `impl_constant!` closes the gap; without it, passing a plain value of a custom enum where `impl IntoComputed<T>` is expected fails to compile:
+`nami` pre-declares numeric primitives, `NonZero*` integers, `bool`, `char`, `&'static str`, `String`, `Cow<'static, str>`, `Duration`, `Range*`, `Vec<T>`, `BTreeMap`, `BTreeSet`, arrays, and `&'static [T]` as constant signals, and `Str` is one as well. For your own `Clone` type, invoke `impl_constant!` so plain values satisfy `impl IntoSignal<T>`:
 
 ```rust
 use waterui::prelude::*;
 use waterui::reactive::impl_constant;
-use waterui::reactive::signal::IntoComputed;
 
 #[derive(Clone)]
 enum ChartMode {
@@ -305,7 +333,7 @@ enum ChartMode {
 
 impl_constant!(ChartMode);
 
-fn chart_mode(mode: impl IntoComputed<ChartMode>) -> Computed<ChartMode> {
+fn chart_mode(mode: impl IntoSignal<ChartMode>) -> Computed<ChartMode> {
     mode.into_computed()
 }
 
@@ -316,11 +344,11 @@ assert!(matches!(fixed.snapshot(), ChartMode::Bar));
 assert!(matches!(live.snapshot(), ChartMode::Line));
 ```
 
-`waterui::reactive::constant::Lazy::new(closure)` is the deferred version: the closure runs on the first `snapshot()` and the result is cached. It is a different type from the `Lazy` layout helper in `waterui::component::lazy`.
+For deferred initialization, `waterui::reactive::constant::Lazy::new(closure)` evaluates the closure on the first `snapshot()` and caches the result.
 
 ## Two-way helpers on `Binding`
 
-`Binding` adds helpers whose results stay *writable*, unlike the read-only `SignalExt` versions. Where an inherent method and a `SignalExt` method share a name (`equal_to`, `condition`, `then_some`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `some_equal_to`, `negate`, `sign`), the `Binding` method wins and returns a `Binding`.
+`Binding` defines inherent helpers whose outputs remain writable. When an inherent method shares a name with a `SignalExt` method (`equal_to`, `then_some`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `some_equal_to`, `negate`, `sign`), Rust picks the inherent `Binding` method and returns a writable `Binding`:
 
 ```rust
 use waterui::prelude::*;
@@ -329,7 +357,7 @@ let dark_mode = Binding::bool(false);
 
 dark_mode.toggle();
 let light = dark_mode.reverse();       // Binding<bool>, always the opposite
-let also_light = !dark_mode.clone();   // the same, through the Not operator
+let also_light = !dark_mode.clone();   // same, through the Not operator
 let theme = dark_mode.bidirectional_select("dark", "light");
 assert!(!light.snapshot());
 assert!(!also_light.snapshot());
@@ -339,13 +367,15 @@ assert_eq!(theme.snapshot(), "dark");
 theme.set("light");
 assert!(!dark_mode.snapshot());
 
-// Some(value) while true, None while false; setting Some or None writes the bool
+// Some(value) while true, None while false; setting Some/None writes the bool
 let signed_in = Binding::bool(false);
-let username = signed_in.then(Str::from("alice"));
+let username = signed_in.then_some(Str::from("alice"));
 assert!(username.snapshot().is_none());
+username.set(Some(Str::from("alice")));
+assert!(signed_in.snapshot());
 ```
 
-Validation and correction are two different jobs:
+Validation, clamping, and equality projections behave differently on writes:
 
 ```rust
 use waterui::prelude::*;
@@ -368,11 +398,13 @@ let valid_age = age.filter(|&a| (0..=150).contains(&a));
 valid_age.set(200);
 assert_eq!(age.snapshot(), 25);
 
-// condition and equal_to give a read-only Binding<bool>: writes to it are ignored
-let is_adult = age.condition(|&a| a >= 18);
-let is_twenty_five = age.equal_to(25);
-assert!(is_adult.snapshot());
-assert!(is_twenty_five.snapshot());
+// equal_to returns a Binding<bool>: setting `true` writes the target value;
+// setting `false` leaves the source unchanged
+let mode = Binding::container(Str::from("light"));
+let is_dark = mode.equal_to(Str::from("dark"));
+assert!(!is_dark.snapshot());
+is_dark.set(true);
+assert_eq!(mode.snapshot(), "dark");
 
 // unwrap_or turns Binding<Option<T>> into a writable Binding<T>
 let nickname = Binding::<Option<Str>>::container(None);
@@ -382,7 +414,7 @@ shown.set(Str::from("Kai"));
 assert!(nickname.snapshot().is_some());
 ```
 
-`clamp` only clamps against inclusive bounds (`a..=b`, `a..`, `..=b`); the exclusive end of `a..b` is not enforced, so use `range` for that. `Binding::mapping` builds any other two-way derived binding. It is an associated function, and its setter receives the *source binding* to write back through, not a `&mut` slot:
+`clamp` only clamps against inclusive bounds (`a..=b`, `a..`, `..=b`); exclusive upper bounds like `a..b` are not enforced, so use `range` when you need them. For any custom two-way transform, use the associated function `Binding::mapping`: its setter receives the source binding to write back through:
 
 ```rust
 use waterui::prelude::*;
@@ -401,7 +433,7 @@ assert_eq!(celsius.snapshot(), 100.0);
 
 ## `s!`: reactive string formatting
 
-`s!` produces a signal of `String`, capturing reactive variables from scope by name. It is not in the prelude; import it from `waterui::reactive`:
+`s!` builds a `Signal<Output = String>` that captures reactive variables from scope by name. It is not in the prelude; import it from `waterui::reactive`:
 
 ```rust
 use waterui::prelude::*;
@@ -410,7 +442,7 @@ use waterui::reactive::s;
 let name = Binding::container("Alice".to_string());
 let age = Binding::i32(30);
 
-// Named placeholders are captured from scope
+// Named placeholders capture variables from scope
 let greeting = s!("Hello {name}, you are {age} years old");
 assert_eq!(greeting.snapshot(), "Hello Alice, you are 30 years old");
 
@@ -418,19 +450,19 @@ assert_eq!(greeting.snapshot(), "Hello Alice, you are 30 years old");
 let value = s!("Value: {}", age);
 assert_eq!(value.snapshot(), "Value: 30");
 
-// Named arguments rename a slot
+// Named arguments alias a slot
 let hello = s!("Hello {who}", who = &name);
 assert_eq!(hello.snapshot(), "Hello Alice");
 
-// Wrap the result to render it
+// Pass a Computed<String> to text(...) when displaying non-localized strings
 let view = text(greeting.computed());
 ```
 
-Mixing positional and named placeholders in one string is a compile error, and so is an argument the format string never uses.
+Mixing positional and named placeholders in one string is a compile error, as is passing an unused argument. Use `s!` for non-localized reactive strings (keys, IDs, log output); use `text!` for user-visible copy so translations still work.
 
 ## `text!`: localized reactive text
 
-`text!` builds a `Text` view and routes the string through the i18n catalog. Placeholder names are translation slot keys, which is why `text!` accepts identifiers and explicit `name = expr` aliases but not arbitrary expressions:
+`text!` builds a `Text` view and routes the format string through the translation catalog. Placeholder names act as translation slot keys, so `text!` accepts bare identifiers or explicit `name = expr` aliases rather than arbitrary inline expressions:
 
 ```rust
 use waterui::prelude::*;
@@ -439,11 +471,11 @@ fn labels(name: Binding<String>, count: Binding<i32>) -> impl View {
     vstack((
         // Looked up in i18n/*.toml, shown as-is when no entry exists
         text!("Hello, World!"),
-        // A reactive placeholder captured from scope
+        // Reactive placeholder captured from scope
         text!("Hello, {name}"),
-        // An explicit alias when the local name is not the slot name
+        // Explicit alias when the local variable name differs from the slot key
         text!("Hello, {who}", who = name.clone()),
-        // Plural: {#count} marks the plural source
+        // Pluralization: {#count} marks the plural source
         text!("I have {#count} apple"),
         // Context disambiguation
         text!("Right" @ "direction"),
@@ -451,7 +483,7 @@ fn labels(name: Binding<String>, count: Binding<i32>) -> impl View {
 }
 ```
 
-Translations are TOML files under `i18n/`:
+Translations live in TOML files under `i18n/`:
 
 ```toml
 # i18n/en.toml
@@ -471,11 +503,11 @@ Translations are TOML files under `i18n/`:
 "I have {#count} apple" = { other = "사과가 {count}개 있습니다" }
 ```
 
-A placeholder can also carry a format spec, as in `{blur:.1}`. `text("...")` with a string literal is also looked up in the catalog, at run time, while `text(String)` and `text(Str)` show the value verbatim; reach for `text!` when the string has placeholders. The catalog format and locale resolution are in [Internationalization](../06-advanced/06-i18n.md).
+Format specifiers like `{blur:.1}` work inside placeholders. `text("...")` with a string literal also resolves through the catalog at runtime, whereas `text(String)` and `text(Str)` render verbatim. See [Internationalization](../06-advanced/06-i18n.md) for catalog structure and locale resolution.
 
 ## `#[derive(Project)]`
 
-A `Binding<Struct>` is awkward to hand to child views one field at a time. `Project` decomposes it into per-field bindings that stay connected in both directions, each built on `Binding::mapping`:
+Passing a whole `Binding<Struct>` down to child controls forces every child to know about the parent type. `Project` splits a struct or tuple binding into per-field lenses built on `Binding::field`:
 
 ```rust
 use waterui::prelude::*;
@@ -499,12 +531,12 @@ assert_eq!(person.snapshot().name, "Bob");
 assert_eq!(person.snapshot().age, 31);
 ```
 
-For a struct with named fields, the derive generates a `<Name>Projected` struct with one public `Binding<T>` per field and the same visibility as your struct. A tuple struct projects to a tuple of bindings and a unit struct to `()`; enums and unions are rejected. Tuples of two to fourteen elements implement `Project` natively:
+For a struct with named fields, `#[derive(Project)]` generates `<Name>Projected` with the same visibility as the struct, and each projected field keeps the visibility of its source field so private fields remain private outside their module. A tuple struct projects to a tuple of bindings and a unit struct to `()`; enums and unions are rejected. Tuples of two to fourteen elements implement `Project` directly:
 
 ```rust
 use waterui::prelude::*;
 
-let pair = Binding::container((42i32, "hello".to_string()));
+let pair = Binding::container((42_i32, "hello".to_string()));
 let (num, label) = pair.project();
 
 num.set(100);
@@ -513,18 +545,16 @@ assert_eq!(pair.snapshot().0, 100);
 assert_eq!(pair.snapshot().1, "world");
 ```
 
-Each field binding watches the whole source, so a write to one field also notifies the readers of the others, which re-read an unchanged value. Chain `.distinct()` on a field binding when its readers must skip those updates. Projecting is what makes form editing pleasant: project the model once and pass each field binding to its input control. `#[form]` derives `Project` for you; see [Forms](../03-ui/04-forms.md).
+Because `Project` uses `Binding::field`, reading one projected field borrows from the source without cloning sibling fields, and writing to one field mutates it in place and tags the notification with its field index so watchers of sibling fields are skipped. Whole-value writes to the parent binding (`person.set(...)`) still reach every field. `#[form]` derives `Project` automatically; see [Forms](../03-ui/04-forms.md).
 
 ## Reactive collections
 
-For a set of rows whose membership changes (todos, chat messages, search results), `Binding<Vec<T>>` is the wrong tool. It tells watchers *that* the vector changed but not *how*, so every row has to be rebuilt.
+For a sequence whose membership changes at runtime (todos, chat messages, search results), `Binding<Vec<T>>` is the wrong tool. It reports only that the vector changed, not which rows moved, arrived, or left, so containers have to rebuild everything.
 
-`List<T>` is a reactive vector that reports insertions, removals, moves and updates, aligned by item id. Its items implement `Identifiable`; `#[derive(Identifiable)]` writes the impl when you mark exactly one field with `#[id]`. The id type must be `Ord + Clone`. Import the trait explicitly, because the derive expands to an unqualified `Identifiable`.
+`BindingList<T>` (in `waterui::prelude::*`, defined at `waterui::reactive::collection::BindingList`) is a reactive sequence that emits identity-aware change patches. Items implement `Identifiable` (both the trait and derive macro are in the prelude): mark one field with `#[id]`, using any `Ord + Clone` key type:
 
 ```rust
-use waterui::Identifiable;
 use waterui::prelude::*;
-use waterui::reactive::collection::List as ReactiveList;
 
 #[derive(Clone, PartialEq, Identifiable)]
 struct Message {
@@ -535,72 +565,74 @@ struct Message {
 
 let message = |id: u64, text: &'static str| Message { id, text: Str::from(text) };
 
-let mut messages: ReactiveList<Message> = ReactiveList::new();
-messages.push(message(1, "first"));
+let mut messages = BindingList::from(vec![message(1, "first")]);
 messages.insert(0, message(0, "zeroth"));
 messages.extend([message(2, "second"), message(3, "third")]);
+messages.move_item(0, 1);
+
+assert_eq!(messages.position(&0), Some(1));
 
 let removed = messages.remove(0);
 let last = messages.pop();
-assert_eq!(removed.id, 0);
+assert_eq!(removed.id, 1);
 assert_eq!(last.map(|m| m.id), Some(3));
 
 messages.update(0, |m| m.text = Str::from("edited"));
 messages.sort_by_key(|m| std::cmp::Reverse(m.id));
 
-// Swap the whole contents in one diffed update instead of N pushes
-let previous = messages.replace(vec![message(9, "fresh"), message(1, "edited")]);
+// Swap the whole list in one id-diffed update
+let previous = messages.replace(vec![message(9, "fresh"), message(0, "edited")]);
 assert_eq!(previous.len(), 2);
+
+// CollectionExt (in the prelude) provides reactive length and emptiness signals
+let count = messages.len_signal();
+let empty = messages.is_empty_signal();
+assert_eq!(count.snapshot(), 2);
+assert!(!empty.snapshot());
 
 let rows: Vec<Message> = messages.snapshot();
 assert_eq!(rows.len(), 2);
-assert_eq!(messages.len(), 2);
 ```
 
-`List<T>` is reference-counted: cloning gives a second handle onto the same data, and a write through any handle notifies every watcher. The mutators take `&mut self`, so a handler mutates its own clone. `replace` aligns old and new items by id and needs `PartialEq`, so a surviving id whose item changed is reported as an updated row rather than a remove plus an insert. The `Collection` trait that `List` implements (`waterui::reactive::collection::Collection`) also supports range-scoped watching (`messages.watch(1..4, |ctx, change| ...)` with the trait in scope), which is how virtualized backends observe only the visible window.
+`BindingList<T>` is reference-counted: clones share the same list, and mutators take `&mut self` so a handler can take `State(mut messages): State<BindingList<Message>>` and mutate its own clone. `replace` aligns old and new snapshots by id and requires `PartialEq`, reporting surviving items that changed as in-place updates rather than remove-plus-insert pairs. The underlying `Collection` trait (`waterui::reactive::collection::Collection`) also supports range-scoped watching (`messages.watch(1..4, |ctx, change| ...)`), which virtualized lists use to observe only the visible window.
 
-> **Note:** the prelude also exports a `List`, the *list component* from `waterui::component::list`. Alias the data type on import (`List as ReactiveList`) so the two never collide: one is data, the other is a view.
+### Rendering with `VStack::for_each`, `List::for_each`, and `ElementBindings`
 
-### Rendering with `Lazy::for_each`
+`ForEach` implements `Views` (a collection of views), not `View`, so a container must consume it. `VStack::for_each` and `HStack::for_each` virtualize automatically when placed inside a co-axial `ScrollView` (`scroll` or `scroll_horizontal`) and materialize eagerly outside one (or when `.eager()` is called). For platform-styled scrolling lists, use `List::for_each` (covered in [Lists](../03-ui/05-lists.md)).
 
-`ForEach` is a collection of views, not a view: a container has to consume it. `Lazy::for_each(data, generator)` is shorthand for `Lazy::vstack(ForEach::new(data, generator))` and builds a scrolling stack that realizes rows on demand; `Lazy::hstack` is the horizontal form. The list *component* has its own `List::for_each`, covered in [Lists](../03-ui/05-lists.md).
+When rows edit their own fields, call `todos.bindings()` to get an `ElementBindings<TodoItem>` (in the prelude). Each item arrives as a two-way `Binding<TodoItem>` tracked by id: projecting its fields and mutating one row updates only that row's watchers without emitting a structural list change or rebuilding sibling rows:
 
 ```rust
-use waterui::Identifiable;
-use waterui::component::lazy::Lazy;
 use waterui::prelude::*;
-use waterui::reactive::collection::List as ReactiveList;
 
-#[derive(Clone, Identifiable)]
+#[derive(Clone, Identifiable, Project)]
 struct TodoItem {
     #[id]
     id: u64,
     title: Str,
-    completed: Binding<bool>,
+    completed: bool,
 }
 
-fn todo_list(todos: ReactiveList<TodoItem>) -> impl View {
-    Lazy::for_each(todos, |item| {
+fn todo_list(todos: BindingList<TodoItem>) -> impl View {
+    scroll(VStack::for_each(todos.bindings(), |item: Binding<TodoItem>| {
+        let fields = item.project();
         hstack((
-            text(item.title),
-            Spacer::flexible(),
-            toggle("Completed", &item.completed),
+            text(fields.title),
+            spacer(),
+            toggle("Completed", &fields.completed),
         ))
-    })
+    }))
 }
 ```
 
-The framework matches rows across updates by id and moves, inserts or removes only what changed. Each row keeps its own `Binding<bool>`, so a toggle updates one row without touching the list.
+You can also store a `Binding` directly inside a row struct and pass `todos` itself to `VStack::for_each` or `List::for_each`; `todos.bindings()` lets the data model stay plain values while still giving every row fine-grained two-way bindings.
 
 ### Derived row sets
 
-A filtered, sorted or joined row set is not a `List`. Wrap any `Signal<Output = Vec<T>>` of `Identifiable + PartialEq` items in `SignalCollection`, which diffs each new snapshot against the previous one by id. This is the answer to "filter a list as the user types":
+A filtered, sorted, or joined sequence is not a `BindingList`. Wrap any `Signal<Output = Vec<T>>` of `Identifiable + PartialEq` items in `SignalCollection` (in the prelude), which diffs each new snapshot against the previous one by id:
 
 ```rust
-use waterui::Identifiable;
-use waterui::component::lazy::Lazy;
 use waterui::prelude::*;
-use waterui::reactive::collection::SignalCollection;
 
 #[derive(Clone, PartialEq, Identifiable)]
 struct Mail {
@@ -616,27 +648,26 @@ fn inbox(messages: Binding<Vec<Mail>>, query: Binding<Str>) -> impl View {
             .collect::<Vec<_>>()
     }));
 
-    Lazy::for_each(visible, |mail| text(mail.subject))
+    List::for_each(visible, |mail| text(mail.subject))
 }
 ```
 
 ### Fixed sets
 
-A fixed, known set needs no reactive collection. An array or `&'static [T]` works directly with `Lazy::for_each` and `ForEach::new`, and its rows are identified by index. To use a plain value as its own id, such as a tag string, wrap it in `SelfId` (`List<SelfId<String>>`); `UseId` and `.use_id(..)` derive the id from a function.
+A fixed, known set needs no `BindingList`. An array (`[T; N]`), `&'static [T]`, `Rc<[T]>`, or `Box<[T]>` works directly with `VStack::for_each`, `List::for_each`, and `ForEach::new`, identified by index. When plain values such as tag strings are their own identity in a `BindingList`, wrap them in `SelfId` (`BindingList<SelfId<String>>`), or derive an id from a closure with `UseId` and `.use_id(...)` (`waterui::reactive::{SelfId, UseId}`):
 
 ```rust
-use waterui::component::lazy::Lazy;
 use waterui::prelude::*;
 
-let names = Lazy::for_each(["First", "Second"], |name| text(name));
+let names = VStack::for_each(["First", "Second"], |name| text(name));
 
-// A fixed group of different children is just a tuple stack
+// A fixed group of different view types is just a tuple stack
 let screen = vstack((text("Header"), text("Body"), text("Footer")));
 ```
 
 ## Reacting to changes
 
-A side effect that is not a view (logging, analytics, syncing to disk) needs an explicit watcher. The subscription lives exactly as long as its guard, and a view body's locals are dropped when it returns, so tie the guard to the view with `.retain()`:
+A side effect outside the view tree (logging, analytics, disk persistence) registers a watcher. Subscriptions live as long as their guard, and locals in a view body drop when the body returns, so tie the guard to the view with `.retain(guard)`:
 
 ```rust
 use waterui::log::debug;
@@ -651,9 +682,9 @@ fn my_view(count: Binding<i32>) -> impl View {
 }
 ```
 
-Forgetting `.retain()` is a classic bug: the watcher unsubscribes immediately and the side effect silently never fires. Diagnostics go through `tracing` (re-exported as `waterui::log`), never `println!`.
+Forgetting `.retain()` unsubscribes the watcher immediately and the callback never runs. Emit diagnostics through `waterui::log` (the re-export of `tracing`), never `println!`.
 
-When a view only needs to react to a value, `.on_change(&signal, handler)` is shorter: the new value arrives first, by value, and any state extractors follow it:
+When a view reacts directly to a signal changing, `.on_change(&signal, handler)` manages the guard for you and collapses consecutive equal values. The new value arrives as the first parameter by value, followed by any environment extractors:
 
 ```rust
 use waterui::prelude::*;
@@ -672,7 +703,7 @@ fn mirrored(selection: Binding<i32>, last_seen: Binding<i32>) -> impl View {
 
 ## When the view's shape changes
 
-Everything above updates values in place. Occasionally the semantic structure has to change: a loading screen becomes a detail screen. That is what `watch` is for (`Dynamic::watch` is the same function under an associated name), and it is a deliberate exception:
+Everything above updates values or row membership in place. Occasionally the semantic structure itself must change (for instance, swapping a loading indicator for a detail form). That is what `watch` (`Dynamic::watch` under an associated name) is for:
 
 ```rust
 use waterui::prelude::*;
@@ -685,45 +716,46 @@ enum Phase {
 
 fn screen(phase: Binding<Phase>) -> impl View {
     watch(phase, |phase| match phase {
-        Phase::Loading => text("Loading").anyview(),
-        Phase::Ready => text("Ready").anyview(),
+        Phase::Loading => OneOf2::A(loading()),
+        Phase::Ready => OneOf2::B(text("Ready")),
     })
 }
 ```
 
-The closure takes the value by move and must return one uniform type, so arms with different view types are erased with `.anyview()` or `AnyView::new(..)`.
+The closure receives the value by move and must return one uniform type. Use `OneOf2`..`OneOf8` when the arms are a fixed set of distinct view types so dispatch stays static, or `AnyView::new(...)` when the set of types is open.
 
-`watch` **replaces the entire child subtree and discards its state**: focus, scroll position and anything owned below that point are lost. Reaching for it to update a number, a color or a list is the most expensive mistake you can make in a WaterUI view. Check these replacements first:
+`watch` replaces its entire child subtree and discards all state owned below it (focus, scroll position, local bindings). Reaching for `watch` to update a label, a style property, or a list is the most expensive mistake you can make in WaterUI. Check these alternatives first:
 
-| You want to update | Use this, not `watch` |
+| You want to update | Use instead of `watch` |
 |--------------------|------------------------|
 | Text content | `text!("{status}")` |
-| A view attribute | the signal-taking modifier, e.g. `photo.blur(amount)` |
-| Collection membership | `Lazy::for_each(rows, row_view)` or `List::for_each` |
-| A branch that is on or off | a conditional, see [Conditional views](../03-ui/06-conditional.md) |
+| A view property | Pass the signal to the modifier, e.g. `.opacity(fade)` or `.blur(radius)` |
+| Collection membership | `VStack::for_each`, `List::for_each`, or `SignalCollection` |
+| A reactive boolean branch | `when(...)` or `.visible(...)` (see [Conditional views](../03-ui/06-conditional.md)) |
 
-The other legitimate form is a handler-driven swap through `Dynamic::new()`, which returns a `DynamicHandler` and the view to place in the tree. The handler is `#[state]`-marked, so `.state(&handler)` injects it and a handler parameter reads it bare:
+The other structural tool is a handler-driven swap via `Dynamic::<V>::new()`, which returns a `(DynamicHandler<V>, Dynamic<V>)` pair. `DynamicHandler<V>` is `#[state]`-marked, so `.state(&handler)` injects it and a handler parameter extracts `DynamicHandler<V>` bare:
 
 ```rust
 use waterui::prelude::*;
+use waterui::text::Text;
 
 fn swappable() -> impl View {
-    let (handler, slot) = Dynamic::new();
+    let (handler, slot) = Dynamic::<Text>::new();
     handler.set(text("Initial"));
 
     let swap = button("Swap")
-        .action(|target: DynamicHandler| target.set(text("Swapped")))
+        .action(|target: DynamicHandler<Text>| target.set(text("Swapped")))
         .state(&handler);
 
     vstack((swap, slot))
 }
 ```
 
-Even there, keep the reactive properties reactive: build the replacement with `.blur(blur.clone())`, not `.blur(blur.snapshot())`, so the slider keeps working without another swap.
+Keep reactive properties outside the swap (apply `.blur(blur.clone())` to `slot` rather than baking a snapshot into each replacement) so sliders and animations keep updating in place.
 
 ## Updating from another thread
 
-`Binding<T>` is `!Send` and `!Sync`. To drive UI state from a background thread or task, take a mailbox. It owns a local task that applies queued jobs one after another on the UI thread, and the mailbox handle itself can cross threads:
+`Binding<T>` is `!Send` and `!Sync`. To drive UI state from a worker thread or multi-threaded async task, create a mailbox on the UI thread. The mailbox owns a local task that applies queued jobs sequentially on the UI thread, while the `BindingMailbox<T>` handle itself is `Send`:
 
 ```rust
 use waterui::prelude::*;
@@ -751,11 +783,11 @@ fn blink_from_thread(flag: &Binding<bool>) {
 }
 ```
 
-- `handle(job)` enqueues a `Send` closure that receives `&mut Binding<T>` and returns at once.
-- `snapshot()` and `set(value)` are async: they enqueue a job and await its reply. `snapshot_as::<T2>()` converts while it reads, which is how a `Binding<Str>` becomes an owned `String` on the other side of an `await`.
-- The receiving task holds its own clone of the binding and runs until the mailbox is dropped, so the state stays alive while a worker holds the mailbox. `handle`, `snapshot` and `set` panic if that task no longer runs.
-- Create the mailbox on the UI thread once the app is mounted, from a handler, `.task(..)` or `.on_appear(..)`, because it spawns its receiving loop on that thread's local executor. `mailbox_with_executor` takes an explicit one.
+- `handle(job)` enqueues a `Send` closure taking `&mut Binding<T>` and returns immediately.
+- `snapshot()` and `set(value)` are async and await completion on the UI thread. `snapshot_as::<T2>()` converts via `From` before crossing the channel, which lets a `Binding<Str>` cross an `await` as an owned `String`.
+- The receiving task holds its own clone of the binding and exits once all mailbox handles drop; calling `handle`, `snapshot`, or `set` after the executor stops panics.
+- Create the mailbox on the UI thread after mounting (inside a handler, `.task(...)`, or `.on_appear(...)`) because it spawns its loop on that thread's local executor. Use `mailbox_with_executor` when supplying an explicit `LocalExecutor`.
 
-Anything CPU-bound belongs on a worker; deliver its result back through the mailbox rather than touching the binding directly.
+Run CPU-bound work on background threads and send results back to the UI thread through a mailbox.
 
-Next: [The Environment](03-environment.md), which shares themes, locales and services across the view tree without threading parameters through every function.
+Next: [The Environment](03-environment.md), which shares themes, locales, and services across the view tree without threading parameters through every function.

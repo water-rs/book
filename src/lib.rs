@@ -7,38 +7,42 @@
 /// in sync with the pinned `waterui` submodule. If a chapter changes one of
 /// these patterns, update the source here and the chapter together.
 pub mod examples {
-    use waterui::SignalExt;
-    use waterui::State;
-    use waterui::component::button;
-    use waterui::layout::stack::{hstack, vstack};
-    use waterui::prelude::ViewExt;
-    use waterui::reactive::binding;
-    use waterui::{Binding, View, text};
+    use waterui::prelude::*;
 
-    /// A simple counter view showcasing bindings, derived signals, and the
-    /// `State<T>` extractor pattern used by buttons.
+    /// A simple counter view showcasing typed bindings, derived signals, and
+    /// `.state(...)` handler injection.
     pub fn counter_view() -> impl View {
-        let count: Binding<i32> = binding(0);
+        let count = Binding::i32(0);
         let doubled = count.map(|value| value * 2);
 
         vstack((
-            text!("Count: {count}"),
+            text!("Count: {count}").headline(),
             text!("Doubled: {doubled}"),
             hstack((
                 button("Increment")
+                    .bordered_prominent()
                     .action(|State(c): State<Binding<i32>>| *c.get_mut() += 1)
                     .state(&count),
                 button("Reset")
+                    .bordered()
                     .action(|State(c): State<Binding<i32>>| c.set(0))
                     .state(&count),
-            )),
+            ))
+            .spacing(8.0),
         ))
+        .spacing(12.0)
+        .padding()
     }
 
     /// Formats a greeting using the `text!` macro and a reactive name binding.
     pub fn greeting(name: &str) -> impl View + use<> {
-        let name: Binding<String> = binding(name.to_string());
+        let name = Binding::container(Str::from(name.to_owned()));
         text!("Hello, {name}!")
+    }
+
+    /// Canonical WaterUI 0.6 application entry point declaring one window.
+    pub fn app(env: Environment) -> App<impl Windows> {
+        App::new(env).window(Window::new("Counter", counter_view))
     }
 }
 
@@ -46,6 +50,7 @@ pub mod examples {
 mod tests {
     use super::examples;
     use waterui::{Binding, Signal, View};
+    use waterui_testing::{Role, SemanticApp};
 
     #[test]
     fn binding_updates_propagate() {
@@ -59,10 +64,38 @@ mod tests {
     }
 
     #[waterui::test(greeting_view)]
-    fn greeting_renders_reactive_text(app: &mut waterui_testing::SemanticApp) {
+    fn greeting_renders_reactive_text(app: &mut SemanticApp) {
         app.query()
-            .role(waterui_testing::Role::LABEL)
+            .role(Role::LABEL)
             .label("Hello, World!")
+            .assert_exists();
+    }
+
+    #[waterui::test(examples::counter_view)]
+    fn counter_increments_and_resets(app: &mut SemanticApp) {
+        app.query()
+            .role(Role::LABEL)
+            .label("Count: 0")
+            .assert_exists();
+        app.query()
+            .role(Role::LABEL)
+            .label("Doubled: 0")
+            .assert_exists();
+
+        app.query().role(Role::BUTTON).label("Increment").tap();
+        app.query()
+            .role(Role::LABEL)
+            .label("Count: 1")
+            .assert_exists();
+        app.query()
+            .role(Role::LABEL)
+            .label("Doubled: 2")
+            .assert_exists();
+
+        app.query().role(Role::BUTTON).label("Reset").tap();
+        app.query()
+            .role(Role::LABEL)
+            .label("Count: 0")
             .assert_exists();
     }
 }

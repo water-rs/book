@@ -1,30 +1,33 @@
 # Accessibility
 
 > **In this chapter, you will:**
-> - Rely on the labels WaterUI forces every control to carry
-> - Hide a label visually without removing it from the accessibility tree
-> - Describe custom widgets with `a11y_label`, `a11y_value`, `a11y_role`, and `a11y_state_signal`
-> - Choose which rectangle an accessibility element reports with `a11y_geometry`
-> - Honor reduced motion and assert on the accessibility tree in a UI test
+> - Rely on mandatory control labels and hide them visually with `.hide_label()` or `.icon_only()` without losing spoken text
+> - Describe views with `a11y_label`, `a11y_value`, `a11y_hint`, `a11y_role`, `a11y_state`, and `a11y_children`
+> - Announce dynamic updates with live regions (`.a11y_live`) and `AccessibilityAnnouncer`
+> - Expose custom rotor actions (`.a11y_action`) and adjustable controls (`.a11y_adjustable`)
+> - Honor `ReduceMotion` and verify accessibility semantics in UI tests
 
-WaterUI does not treat accessibility as an annotation you add later. Its
-control constructors put the accessible name in the signature, so the common
-path already produces a labeled control. The work left to you is the part the
-type system cannot do: describing custom composites and hiding decoration.
+WaterUI builds accessibility into its constructors instead of treating it as a
+post-hoc lint pass. Every interactive control requires a label in its signature,
+so the default code path already produces named nodes in the accessibility tree.
+The remaining work is what the type system cannot infer: describing custom
+composites, grouping child labels, announcing status changes, and hiding purely
+decorative visuals.
 
-The metadata types live in `waterui::accessibility`; the modifiers are on
-`ViewExt` and all start with `a11y_`.
+The metadata types live in `waterui::accessibility` (with `LiveRegion` and
+`AccessibilityAnnouncer` re-exported in the prelude); the view modifiers live on
+`ViewExt` and begin with `a11y_`.
 
 ## Labels are mandatory, visibility is not
 
-`button`, `slider`, `stepper`, `toggle`, and `field` all take an `impl
-IntoLabel` as their first argument. Screen readers, voice control, switch
-control, and command palettes read that label, so a control without one is an
-anonymous widget that assistive technology users cannot reach.
+`button`, `slider`, `stepper`, `toggle`, and `field` all take an
+`impl IntoLabel` as their first argument. Screen readers, voice control, switch
+control, and command palettes read that label, so a control cannot accidentally
+ship as an anonymous widget.
 
-Hiding the label is a separate, presentational decision. `.hide_label()`
-collapses the label's rendered view to zero size while keeping the semantic
-text in the accessibility tree:
+Whether the label is drawn on screen is a separate presentation decision.
+`.hide_label()` collapses the rendered label to zero size while keeping its
+semantic text in the accessibility tree:
 
 ```rust
 use waterui::prelude::*;
@@ -36,11 +39,10 @@ fn playback_position(progress: &Binding<f64>) -> impl View {
 ```
 
 `.hide_label()` is shorthand for `.label_style(LabelDisplayMode::Hidden)`.
-`LabelDisplayMode` has five variants: `Automatic` (the default),
-`TitleAndIcon`, `TitleOnly`, `IconOnly`, and `Hidden`. They choose what is
-drawn; no mode drops the semantic text. Install a
-`LabelDisplayMode` in the environment with `.install(...)` to set the mode for
-a whole subtree.
+`LabelDisplayMode` has five variants: `Automatic` (default), `TitleAndIcon`,
+`TitleOnly`, `IconOnly`, and `Hidden`. None of them removes the semantic text.
+Install a `LabelDisplayMode` with `.install(...)` to apply one mode across an
+entire subtree.
 
 ### Icon-only controls
 
@@ -55,17 +57,15 @@ fn search_button() -> impl View {
 }
 ```
 
-`Label::icon` takes any `View + Clone`, so an icon-pack crate works here. The
-icon crates and platform support are covered in
-[Icons](../03-ui/12-icons.md). `Label::system_icon` renders SF Symbols on Apple
-platforms and is explicitly unsupported elsewhere, so portable code uses
-`Label::icon` with an icon-set crate such as `waterui-icons-lucide`.
+`Label::icon` takes any `View + Clone`, including portable icons from
+`waterui-icons-lucide` or `waterui-icons-material-icon`, or Apple-only
+`SfSymbol` icons when targeting Apple platforms (see
+[Icons](../03-ui/12-icons.md)).
 
-### When the visible content is not the spoken text
+### When visible content differs from spoken text
 
-`Label::new(semantic_text, content)` is the general constructor. It takes the
-text assistive technology announces and a *view builder* (any closure that
-returns a view) for what is drawn:
+`Label::new(semantic_text, content)` separates what assistive technology speaks
+from what the control draws, taking the spoken text and a view builder closure:
 
 ```rust
 use waterui::prelude::*;
@@ -80,56 +80,52 @@ fn account_button() -> impl View {
 }
 ```
 
-A `Label::new` label owns its own layout, so the builders that shape a text
-label (`.icon()`, `.system_icon()`, `.leading()`, `.trailing()`, `.spacing()`,
-`.font()`) panic when called on it. Compose the icon, spacing, and font inside
-the builder instead.
+A `Label::new` label owns its own layout, so text-label builders (`.icon()`,
+`.leading()`, `.trailing()`, `.spacing()`, `.font()`) trigger a contract
+violation when called on it (panicking in debug builds, logging and ignoring in
+release); arrange those inside the builder closure instead.
 
 ## Describing any view
 
-Four modifiers describe a view for assistive technology. Label and value
-accept signals; id and role are constants. None of them rebuilds the subtree.
+Five core modifiers attach semantic identity and content to any view without
+rebuilding its subtree:
 
 | Modifier | Argument | Meaning |
 |---|---|---|
-| `a11y_label` | `impl IntoComputed<Str>` | The name: what the view is |
-| `a11y_value` | `impl IntoComputed<Str>` | The content: what it currently says, announced after the label |
-| `a11y_id` | `impl Into<Str>` | A constant automation key; never spoken |
-| `a11y_role` | `AccessibilityRole` | What kind of element it is |
+| `a11y_label` | `impl IntoText` | What the view is (name) |
+| `a11y_value` | `impl IntoText` | What the view currently says, announced after the label |
+| `a11y_hint` | `impl IntoText` | What happens when the user activates the view, announced last |
+| `a11y_id` | `impl Into<Str>` | Constant automation key for UI tests; never spoken |
+| `a11y_role` | `AccessibilityRole` | Semantic kind of element |
 
-Use `a11y_label` when the view is not a control and its visual content does not
-describe it. Keep it short and leave out prefixes like "Button:"; the role
-already communicates that.
-
-```rust
-use waterui::prelude::*;
-
-fn logo() -> impl View {
-    text("Acme").a11y_label("Acme, home")
-}
-```
-
-Label and value are signals, so text derived from app state stays current:
+Because `a11y_label`, `a11y_value`, and `a11y_hint` all accept `impl IntoText`,
+string literals automatically resolve through the active translation catalog in
+`Environment`, and arbitrary `Str` or `Text` signals stay current reactively:
 
 ```rust
 use waterui::prelude::*;
 
 fn inbox(unread: &Binding<i32>) -> impl View {
-    let label = unread
-        .clone()
-        .map(|count| Str::from(format!("{count} unread messages")));
+    let label = unread.map(|count| Str::from(format!("{count} unread messages")));
 
-    button("Inbox").action(|| {}).a11y_label(label)
+    button("Inbox")
+        .action(|| {})
+        .a11y_label(label)
+        .a11y_hint("Opens your inbox")
 }
 ```
 
-The value exists so that naming a view does not discard what it says. A chart
-can be labeled "Weekly revenue" and carry its summary as the value:
-`chart.a11y_label("Weekly revenue").a11y_value("Up 12 percent on last week")`.
-`a11y_id` is the odd one out: it is a plain string, not a signal, because a
-query key that changes with state defeats its purpose. It feeds
-`waterui-testing` selectors and native automation such as `XCUITest` and
-`UiAutomator`:
+Keep labels concise and omit role prefixes like `"Button:"`; assistive
+technology reads the role itself.
+
+Use `a11y_value` for the node's own data channel so naming a widget does not
+discard what it reports: a chart can carry `.a11y_label("Weekly revenue")`
+alongside `.a11y_value("Up 12 percent on last week")`, and math views publish
+spoken mathematics through the value channel.
+
+`a11y_id` is intentionally a plain string rather than a signal: an automation
+key that mutates with state breaks test queries. It feeds `waterui-testing`
+selectors, `XCUITest`, and Android `UiAutomator`:
 
 ```rust
 use waterui::prelude::*;
@@ -141,22 +137,23 @@ fn submit() -> impl View {
 
 ## Roles
 
-`AccessibilityRole` describes what a view *is*. Built-in controls set their own
-role; custom composites need one assigned. The enum is `#[non_exhaustive]`:
+`AccessibilityRole` tells assistive technology what kind of element a view is
+and which navigation shortcuts apply. Built-in controls set their own roles;
+assign one explicitly on custom composites. The enum is `#[non_exhaustive]`:
 
 | Category | Roles |
 |---|---|
 | Interactive | `Button`, `Link`, `Checkbox`, `RadioButton`, `Switch`, `Slider` |
-| Content | `Text`, `Image`, `Header`, `Footer`, `Article`, `ProgressBar` |
+| Content | `Text`, `Image`, `Header`, `Heading(u8)` (`1..=6`), `Footer`, `Article`, `ProgressBar` |
 | Landmarks | `Navigation`, `Main`, `Search` |
 | Structure | `Section`, `Group`, `Dialog` |
+| Live notifications | `Status`, `Alert` |
 | Collections | `List`, `ListItem`, `Tab`, `TabList`, `TabPanel` |
 | Menus | `Menu`, `MenuItem`, `MenuBar`, `MenuItemCheckbox`, `MenuItemRadio` |
 | Choice | `Combobox`, `Option` |
 
-Framework containers such as `NavigationView` report their own roles, but a
-sidebar you assemble from stacks and buttons does not know it is navigation.
-Say so:
+A sidebar built from stacks and buttons does not automatically declare itself as
+navigation:
 
 ```rust
 use waterui::accessibility::AccessibilityRole;
@@ -173,56 +170,100 @@ fn sidebar() -> impl View {
 }
 ```
 
+Use `AccessibilityRole::Status` for non-modal status indicators (save banners,
+snackbars) and `AccessibilityRole::Alert` for urgent errors that need immediate
+attention.
+
 ## States
 
-`AccessibilityState` carries what a label and role cannot express. It is a
-const builder, so a state is cheap to construct:
+`AccessibilityState` carries dynamic semantic flags. Every field is optional
+internally: any field left unset inherits from enclosing scopes, so nested
+state modifiers combine field by field instead of clobbering each other.
 
-| Builder | Meaning |
+| Builder method | Meaning |
 |---|---|
 | `disabled(bool)` | Visible but not interactive |
-| `selected(bool)` | The current selection within its group |
-| `checked(Option<bool>)` | `Some(true)` or `Some(false)`; `None` leaves it unset |
-| `mixed()` | The indeterminate state of a tri-state checkbox |
-| `expanded(Option<bool>)` | Disclosure controls |
+| `selected(bool)` | Currently selected within its group |
+| `checked(bool)` | Checked or unchecked state for checkable controls |
+| `mixed()` | Indeterminate / mixed state for a tri-state checkbox |
+| `expanded(bool)` | Expanded or collapsed disclosure state |
 | `busy(bool)` | Loading or processing |
-| `hidden(bool)` | Not exposed to assistive technology |
+| `hidden(bool)` | Hidden from assistive technology |
+| `invalid(Option<impl Into<Str>>)` | Validation error (`Some("msg")`) or explicitly valid (`None`) |
 
-Attach a fixed state with `.a11y_state(state)`, or a reactive one with
-`.a11y_state_signal(signal)`:
+Attach either a static `AccessibilityState` or a reactive signal of one through
+`.a11y_state(...)` (which accepts `impl IntoSignal<AccessibilityState>`):
 
 ```rust
 use waterui::accessibility::AccessibilityState;
 use waterui::prelude::*;
 
-fn disclosure(expanded: &Binding<bool>, content: impl View) -> impl View {
-    let state = expanded
-        .clone()
-        .map(|open| AccessibilityState::new().expanded(Some(open)));
-
-    content.a11y_state_signal(state)
+fn disclosure_region(expanded: &Binding<bool>, content: impl View) -> impl View {
+    let state = expanded.map(|open| AccessibilityState::new().expanded(open));
+    content.a11y_state(state)
 }
 ```
 
-### Modifiers that write state for you
+Higher-level modifiers update accessibility state automatically alongside
+visual and interaction behavior:
 
-Three `ViewExt` modifiers already write state for you:
+| Modifier | Visual and hit-testing effect | Accessibility effect |
+|---|---|---|
+| `.disabled(signal)` | Disables the subtree visually and blocks hit testing | Reports disabled; nested scopes OR-combine so an inner control cannot re-enable a disabled ancestor |
+| `.visible(signal)` | Hides the view visually and blocks hit testing | Sets `hidden` in the accessibility tree |
+| `.selected(signal)` | Sets `InteractionState::SELECTED` on the modified control | Reports selected without cascading into child controls |
 
-- `.disabled(signal)` installs a disabled scope over the subtree. Controls
-  render their platform disabled appearance, stop hit-testing, and report the
-  disabled state to assistive technology. Nested scopes OR-combine, so an
-  enclosing `.disabled(true)` cannot be undone by a child.
-- `.visible(signal)` sets `hidden` on the accessibility state while it sets the
-  view's opacity to zero and stops hit-testing, so an invisible view is not
-  announced.
-- `.selected(signal)` puts a control in its selected interaction state, which
-  assistive technology announces as selected. It applies to the control it
-  modifies, not to controls nested inside it.
+## Live regions and announcements
 
-## Hiding decoration
+Dynamic updates (a form validation error, a background save completing, a
+filtered result count) often happen away from the user's current focus. WaterUI
+provides both a declarative and an imperative path to announce them without
+stealing focus.
 
-Background patterns, dividers, and brand marks add noise to a screen reader.
-`a11y_hidden(true)` drops a view from the tree:
+### Declarative live regions
+
+Attach `.a11y_live(region)` with `LiveRegion::Polite` (wait until current speech
+finishes), `LiveRegion::Assertive` (interrupt immediately for urgent errors), or
+`LiveRegion::Off` (default; accepts a reactive signal too):
+
+```rust
+use waterui::accessibility::AccessibilityRole;
+use waterui::prelude::*;
+
+fn status_banner(message: &Binding<Str>) -> impl View {
+    text!("{message}")
+        .a11y_role(AccessibilityRole::Status)
+        .a11y_live(LiveRegion::Polite)
+}
+```
+
+### Imperative announcements with `AccessibilityAnnouncer`
+
+When an event has no dedicated visible status node (such as pressing an Upload
+button or copying a link), extract `AccessibilityAnnouncer` directly inside a
+handler. String literals and `Text` values resolve through the active
+translation catalog in the handler's environment:
+
+```rust
+use waterui::prelude::*;
+
+fn copy_button() -> impl View {
+    button("Copy link").action(|announcer: AccessibilityAnnouncer| {
+        announcer.announce("Link copied to clipboard");
+    })
+}
+```
+
+Use `announcer.announce(...)` for polite announcements,
+`announcer.announce_assertive(...)` for urgent interruptions, and
+`announcer.is_assistive_technology_active()` when you need to check whether a
+screen reader is currently running.
+
+## Hiding decoration and grouping children
+
+Purely decorative dividers, backgrounds, or glyphs clutter screen-reader
+navigation. Hide them with `.a11y_hidden(...)` (which accepts a `bool` or a
+reactive boolean signal):
 
 ```rust
 use waterui::prelude::*;
@@ -232,8 +273,15 @@ fn decoration() -> impl View {
 }
 ```
 
-When you have re-described a whole composite with one label, drop its children
-instead of hiding the container:
+For composite cards and summaries, `.a11y_children(...)` controls how
+descendants appear in the tree:
+
+- `AccessibilityChildren::Automatic` (default): lets the backend expose
+  children normally.
+- `AccessibilityChildren::ExcludeDescendants`: exposes only the parent node,
+  useful when you wrote one explicit `.a11y_label(...)` replacing the children.
+- `AccessibilityChildren::Combine`: merges descendants' labels in reading order
+  and lifts their actions onto the parent element as one single focus stop.
 
 ```rust
 use waterui::accessibility::AccessibilityChildren;
@@ -244,29 +292,72 @@ fn rating_summary() -> impl View {
         .a11y_label("Rated 4.8 out of 5, 120 reviews")
         .a11y_children(AccessibilityChildren::ExcludeDescendants)
 }
+
+fn stat_tile() -> impl View {
+    // Announced as a single combined element ("CPU", "42%") instead of two stops.
+    vstack((text("CPU").caption(), text("42%").headline()))
+        .a11y_children(AccessibilityChildren::Combine)
+}
 ```
 
-`AccessibilityChildren::Automatic` is the default and lets the backend decide.
+## Custom actions and adjustable controls
+
+Swipe-to-archive rows, drag handles, and custom star ratings are hard or
+impossible to operate with a screen reader unless their interactions are exposed
+semantically.
+
+### Custom actions
+
+`.a11y_action(name, handler)` registers a named action in VoiceOver's actions
+rotor and TalkBack's local context menu. Chaining multiple `.a11y_action(...)`
+calls appends them in declaration order, and each handler uses standard
+extractors:
+
+```rust
+use waterui::prelude::*;
+
+#[state]
+#[derive(Clone)]
+struct RowState {
+    archived: Binding<bool>,
+    pinned: Binding<bool>,
+}
+
+fn message_row(title: Str, state: &RowState) -> impl View {
+    text(title)
+        .padding()
+        .a11y_action("Archive", |row: RowState| {
+            row.archived.set(true);
+        })
+        .a11y_action("Pin", |row: RowState| {
+            row.pinned.set(true);
+        })
+        .state(state)
+}
+```
+
+### Adjustable controls
+
+`.a11y_adjustable(increment, decrement)` wires up VoiceOver swipe-up/swipe-down
+and TalkBack scroll-forward/scroll-backward gestures for custom value controls.
 
 ## Geometry
 
-An accessibility element reports a rectangle that screen readers outline and
-touch exploration hits. By default it is the response rectangle of the
-element's *geometry owner*, positioned in the frame its parent assigned. The
-[layout engine chapter](../08-internals/03-layout-engine.md#accessibility-geometry)
-states the rule; the practical consequence is that **modifier order decides
-which view owns the rectangle**. In `button("OK").padding_with(8.0).a11y_label("x")` the padded view owns
-the geometry; in `button("OK").a11y_label("x").padding_with(8.0)` the labeled button
-does.
+Every accessibility element reports a rectangle for screen-reader focus outlines
+and touch exploration. By default that rectangle is the response rectangle of
+the element's geometry owner, so modifier order matters:
+`button("OK").padding_with(8.0).a11y_label("Confirm")` uses the padded bounds,
+while `button("OK").a11y_label("Confirm").padding_with(8.0)` uses the button's
+inner bounds.
 
-`a11y_geometry` names another source when the element stands for something else
-than the view's own answer:
+Use `.a11y_geometry(...)` when the accessibility bounds should differ from the
+default response rectangle:
 
 | `AccessibilityGeometry` | Reports |
 |---|---|
 | `Response` (default) | The view's response rectangle |
-| `Allocation` | The whole frame the parent assigned, such as a canvas whose drawing fills its allocation |
-| `Region(Rect)` | An explicit rectangle in the owner's allocation-local coordinates |
+| `Allocation` | The full frame assigned by the parent (useful for canvases) |
+| `Region(Rect)` | An explicit rectangle in the owner's local coordinates |
 
 ```rust
 use waterui::accessibility::AccessibilityGeometry;
@@ -279,38 +370,32 @@ fn plot_surface(drawing: impl View) -> impl View {
 }
 ```
 
-The choice changes accessibility bounds only. Hit testing, focus, and drawing
-keep their own geometry.
+This changes only accessibility bounds; hit testing, focus, and drawing are
+unaffected.
 
 ## A custom control, end to end
 
-A star rating needs a role and a label on the container and on each star. The
-current rating is the container's *value*, read after its label, and each star
-reports `selected` through a state signal:
+Here is a star rating combining a group role, reactive value channel,
+adjustable increment/decrement actions on the container, and per-star selected
+states:
 
 ```rust
 use waterui::accessibility::{AccessibilityRole, AccessibilityState};
 use waterui::prelude::*;
 
 fn star_rating(rating: &Binding<i32>, max: i32) -> impl View {
-    let value = rating
-        .clone()
-        .map(move |r| Str::from(format!("{r} of {max}")));
+    let value = rating.map(move |r| Str::from(format!("{r} of {max}")));
 
     let stars = (0..max)
         .map(|i| {
-            let selected = rating
-                .clone()
-                .map(move |r| AccessibilityState::new().selected(r > i));
-            let opacity = rating
-                .clone()
-                .map(move |r| if r > i { 1.0_f32 } else { 0.3_f32 });
+            let selected = rating.map(move |r| AccessibilityState::new().selected(r > i));
+            let opacity = rating.map(move |r| if r > i { 1.0_f32 } else { 0.3_f32 });
 
             text("★")
                 .opacity(opacity)
                 .a11y_label(Str::from(format!("Rate {} of {max}", i + 1)))
                 .a11y_role(AccessibilityRole::Button)
-                .a11y_state_signal(selected)
+                .a11y_state(selected)
                 .on_tap(move |State(rating): State<Binding<i32>>| rating.set(i + 1))
                 .state(rating)
         })
@@ -320,37 +405,41 @@ fn star_rating(rating: &Binding<i32>, max: i32) -> impl View {
         .a11y_role(AccessibilityRole::Group)
         .a11y_label("Rating")
         .a11y_value(value)
+        .a11y_adjustable(
+            move |State(rating): State<Binding<i32>>| {
+                rating.set((rating.snapshot() + 1).min(max));
+            },
+            |State(rating): State<Binding<i32>>| {
+                rating.set((rating.snapshot() - 1).max(0));
+            },
+        )
+        .state(rating)
 }
 ```
 
-The glyph never changes; only its opacity and its accessibility state do, so
-the star views are built once and updated in place. For a plain numeric range,
-prefer a real `slider`, which reports its own value without any of this.
+For a continuous numeric range, use `slider`; it already handles adjustable
+gestures and value reporting.
 
 ## Reduced motion
 
-`ReduceMotion` is an environment flag, `ReduceMotion(pub bool)`, exported from
-`waterui`. Transitions on the Apple and Hydrolysis backends resolve it when they
-start their clock and map themselves to their declared reduced form. No backend
-sets it from the system accessibility preference yet, so install it yourself
-on the subtree that should reduce motion, the way a test harness does:
-`content.with(ReduceMotion(true))`.
+Platform hosts install `ReduceMotion` (in the prelude) from the operating
+system's accessibility setting at startup and update its underlying signal live
+when the user toggles reduced motion. Structural transitions check it
+automatically and fall back to their `Transition::reduced` form.
 
-For motion you drive yourself, read the flag and choose the animation:
+For custom signal animations, inspect `ReduceMotion::is_reduced(env)` (or
+subscribe to `env.get::<ReduceMotion>().map(ReduceMotion::signal)`):
 
 ```rust
 use waterui::animation::NoAnimation;
 use waterui::env::UseEnv;
 use waterui::prelude::*;
-use waterui::ReduceMotion;
 
 fn entrance(opacity: &Binding<f32>) -> impl View {
     let opacity = opacity.clone();
 
     UseEnv::new(move |env: &Environment| {
-        let reduced = env.get::<ReduceMotion>().is_some_and(|flag| flag.0);
-
-        if reduced {
+        if ReduceMotion::is_reduced(env) {
             AnyView::new(text("Welcome").opacity(opacity.with(NoAnimation)))
         } else {
             AnyView::new(text("Welcome").opacity(opacity.animated()))
@@ -359,24 +448,23 @@ fn entrance(opacity: &Binding<f32>) -> impl View {
 }
 ```
 
-`NoAnimation` applies the change on the next frame. See
-[Animation](01-animation.md) for the animation types.
+Override the preference for a subtree or test with
+`.with(ReduceMotion::new(true))`. See [Animation](01-animation.md) for how
+transitions and `NoAnimation` behave.
 
 ## Focus
 
-The `focused` binding drives keyboard focus; the chapter on
-[keyboard input and focus](09-keyboard-focus.md) covers it. On Hydrolysis a
-write to that binding also moves the accessibility tree's focus, while a screen
-reader moving its own focus onto a non-text element leaves the text caret where
-it was.
+The `.focused(&binding, value)` modifier drives keyboard focus; see
+[Keyboard input and focus](09-keyboard-focus.md). On Hydrolysis, writing to the
+focus binding also moves accessibility focus, whereas a screen reader exploring
+a non-text element leaves the text caret untouched.
 
 ## Testing the tree
 
-`waterui-testing` drives views through the Hydrolysis accessibility tree, so an
-interaction test is an accessibility test: query by role and label, then assert
-on the node. The [testing chapter](../07-tools/03-testing.md) covers the
-harness and its dev-dependency. This check pins down the icon-only button from
-earlier: nothing draws the word "Search", yet the button is still found by it.
+`waterui-testing` drives views through the Hydrolysis accessibility tree, so
+every interaction test doubles as an accessibility check: query elements by
+role and label, then assert or act on them. This test verifies that the icon-only
+search button keeps its spoken name even though `"Search"` is not drawn:
 
 ```rust
 use waterui::prelude::*;
@@ -393,15 +481,13 @@ fn icon_only_button_keeps_its_name(app: &mut SemanticApp) {
 # fn main() {}
 ```
 
-If a component cannot be reached by role and label, that is a bug in the
-component, not a reason to skip the test. Before shipping, also navigate your
-own app with a screen reader turned on, VoiceOver on Apple platforms and
-TalkBack on Android: it finds ordering and verbosity problems no assertion
-checks.
+If a control cannot be found by role and label, treat that as a bug in the
+control rather than weakening the test. Before shipping, also walk through your
+app with VoiceOver or TalkBack enabled: automated queries verify tree
+structure, while real screen-reader testing catches focus order and verbosity
+issues.
 
 ## What's next
 
-Your views now describe themselves to assistive technology. In the
-[next chapter](06-i18n.md) you
-will make it readable regardless of language, with translation catalogs and
-locale-aware formatting.
+In the [next chapter](06-i18n.md), you will localize these labels, values, and
+hints across languages with translation catalogs and locale-aware formatters.

@@ -2,104 +2,76 @@
 
 [![License: CC BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-lightgrey.svg)](http://creativecommons.org/licenses/by/4.0/)
 
-The complete guide to building cross-platform applications with WaterUI! This book takes you from beginner to advanced WaterUI developer, teaching you how to build sophisticated applications that run on desktop, web, mobile, and embedded platforms.
+Tutorial and reference book for building cross-platform applications with [WaterUI](https://github.com/water-rs/waterui) in Rust.
 
-## 📖 Read the Book
+Read it online at [book.waterui.dev](https://book.waterui.dev).
 
-The book is available online at: **[book.waterui.dev](https://book.waterui.dev)**
+## What the book covers
 
-Or build it locally:
+- **Getting started**: installing the `water` CLI, creating a project, understanding `Water.toml`, and choosing backends.
+- **Core concepts**: views, fine-grained reactive state (`Binding`, `Computed`, signals), `Environment`, and `ViewExt` modifiers.
+- **UI building blocks**: typography, layout, controls, forms, lists, conditional rendering, navigation, windows, menus, overlays, theming, and icons.
+- **Rich content and graphics**: assets, media, maps, WebView, barcodes, charts, canvas drawing, `GpuView`, shaders, filters, particles, and gradients.
+- **Advanced patterns and tooling**: animations, gestures, focus, drag and drop, suspense, error handling, accessibility, internationalization, plugins, TypeScript views, widgets, previews, UI testing, benchmarks, the inspector, and MCP automation.
+- **Internals**: rendering, the layout engine, backend architecture, and library authoring.
 
-```bash
-# Install mdBook if you haven't already
-cargo install mdbook
+## Prerequisites
 
-# Build and serve the book
-mdbook serve --open
-```
+You should be comfortable with basic Rust (ownership, borrowing, traits, and generics) and the command line. If you are new to Rust, start with [The Rust Programming Language](https://doc.rust-lang.org/book/).
 
-## 🚀 What You'll Learn
+## Building and testing locally
 
-- **Getting Started**: Set up your development environment and create your first WaterUI app
-- **Core Concepts**: Master views, reactive state management, and the environment system
-- **Basic Components**: Work with layouts, text, forms, media, and navigation
-- **Advanced Topics**: Animations, suspense, error handling, plugins, accessibility, i18n, canvas, and shaders
-- **Internals**: Deep dive into WaterUI's rendering engine, the preview pipeline, and layout system
-
-## 📋 Prerequisites
-
-- Basic Rust knowledge (ownership, borrowing, traits, generics)
-- Programming experience
-- Command line familiarity
-
-New to Rust? Start with [The Rust Programming Language](https://doc.rust-lang.org/book/) first.
-
-## 🛠️ Building the Book
-
-This book is built with [mdBook](https://rust-lang.github.io/mdBook/) and pins
-the upstream WaterUI source as a git submodule. Always clone recursively so
-the pinned `waterui/` tree is available for the example crate to compile
-against.
+This book is built with [mdBook](https://rust-lang.github.io/mdBook/) and pins the upstream WaterUI repository as a git submodule under `waterui/`. Clone recursively so the pinned source is available for the version preprocessor and code checks.
 
 ```bash
-# Clone the repository (with submodules)
+# Clone with submodules
 git clone --recurse-submodules https://github.com/water-rs/book.git
 cd book
 
-# If you forgot --recurse-submodules
+# Or initialize the submodule in an existing clone
 git submodule update --init --recursive
 
-# Install dependencies
+# Install mdBook
 cargo install mdbook
 
-# Build the book
+# Build the HTML book into book/
 mdbook build
 
 # Serve locally with live reload
-mdbook serve
+mdbook serve --open
 ```
 
-The built book will be in the `book/` directory.
+To verify the example crates, chapter code fences, and visual links against the pinned `waterui/` commit:
 
-## 🤝 Contributing
+```bash
+cargo test --workspace
+scripts/check-book-code
+```
 
-We welcome contributions! Found a typo, unclear explanation, or want to add content?
+## Contributing
 
-1. Fork this repository
-2. Create a new branch (`git checkout -b fix/typo-in-chapter-3`)
-3. Make your changes
-4. Commit your changes (`git commit -am 'Fix typo in chapter 3'`)
-5. Push to the branch (`git push origin fix/typo-in-chapter-3`)
-6. Open a Pull Request
+Bug reports, API corrections, and chapter improvements are welcome.
 
-### Guidelines
+1. Fork the repository and create a branch.
+2. Make your edits under `src/` (never edit files inside the `waterui/` submodule).
+3. Run `scripts/check-book-code` to verify every compiled code block, link, and rule check passes.
+4. Update `src/SUMMARY.md` if you add or retitle a chapter.
+5. Open a pull request.
 
-- Keep explanations clear and concise
-- Include code examples where appropriate
-- Test code examples to ensure they work
-- Follow the existing style and formatting
-- Update the table of contents in `SUMMARY.md` if adding new chapters
+See [AGENTS.md](AGENTS.md) for authoring conventions and the submodule-sync workflow.
 
-## 📄 License
+## License
 
 This work is licensed under a [Creative Commons Attribution 4.0 International License](http://creativecommons.org/licenses/by/4.0/).
 
 Copyright (c) 2025 Lexo Liu
 
-You are free to share and adapt this material for any purpose, even commercially, as long as you give appropriate credit.
+You are free to share and adapt this material for any purpose, including commercial use, with attribution.
 
-## 🔗 Links
+## Links
 
+- [Online Book](https://book.waterui.dev)
 - [WaterUI Repository](https://github.com/water-rs/waterui)
 - [WaterUI Website](https://waterui.dev)
-- [Roadmap](https://waterui.dev/roadmap)
-- [Community](https://github.com/water-rs/waterui/discussions)
-
-## 📞 Support
-
-- **Issues**: [GitHub Issues](https://github.com/water-rs/book/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/water-rs/waterui/discussions)
-
----
-
-Made with ❤️ by the WaterUI community
+- [Book Issues](https://github.com/water-rs/book/issues)
+- [Discussions](https://github.com/water-rs/waterui/discussions)

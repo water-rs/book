@@ -1,36 +1,40 @@
 # Maps and location
 
 > **In this chapter, you will:**
-> - Place a map, set its region, and drop annotations
-> - Drive the camera and the user-location marker from reactive signals
-> - Read the device location through `waterkit-location`, permission first
-> - Install and configure the GPU vector map that self-drawn backends render
+> - Place a `Map` with a two-way camera `Binding<Region>` or a one-way coordinate signal
+> - Drop typed `Annotation<T>` pins and bind two-way pin selection
+> - Observe load state with `MapStatus` and display reactive user locations
+> - Read the device location through `waterkit-location` after requesting permission
+> - Enable `map-gpu` and install the `MapGpu` plugin for Hydrolysis targets
 
-> **Dependencies:** The `waterui` facade has no `map` module or feature. The map is its own crate, so add it to `Cargo.toml` next to `waterui` and import from `waterui_map`:
->
-> ```toml
-> waterui-map = "0.5"
-> waterui-map-gpu = "0.3"      # only for platforms without a native map
-> waterkit-permission = "0.2"  # only to request the location permission
-> ```
+`waterui::map` gives you the semantic `Map` view and its geographic types. On Apple platforms, the native backend bridges `MKMapView` from MapKit. On Hydrolysis platforms (Android, Windows, Linux, and the web), `waterui-map-gpu` fetches MapLibre styles and vector tiles and draws them through the same GPU pipeline as the rest of your UI.
 
-`waterui-map` gives you the `Map` view and its geographic types. Device location comes from `waterkit-location`, which the map crate re-exports, so the location types need no second dependency:
+## Features and dependencies
 
-```rust,ignore
-use waterui_map::location;                                    // the whole waterkit-location crate
-use waterui_map::{Latitude, Location, Longitude, OutOfRange, Timestamp};
+`map` is not in `waterui`'s default feature set. Enable it explicitly, and add `map-gpu` when targeting Hydrolysis:
+
+```toml
+[dependencies]
+waterui = { version = "0.6", features = ["map", "map-gpu"] }
+waterui-map-gpu = "0.4"      # to configure and install the `MapGpu` plugin
+waterkit-permission = "0.4"  # only when requesting location permission at runtime
 ```
 
-`Permission` and `PermissionStatus` are re-exported by `waterkit_location` too, but the `request` function that shows the permission prompt lives in `waterkit-permission`.
+`waterui::map` re-exports `waterkit-location` as `waterui::map::location`, along with its core types (`Latitude`, `Location`, `Longitude`, `OutOfRange`, `Timestamp`), so reading device locations needs no separate `waterkit-location` dependency:
 
----
+```rust
+use waterui::map::location; // the waterkit-location crate
+use waterui::map::{Latitude, Location, Longitude, OutOfRange, Timestamp};
+```
+
+`Permission` and `PermissionStatus` are re-exported by `waterui::map::location`, while the `request` function that presents the system prompt lives in `waterkit-permission`.
 
 ## Coordinates and regions
 
-Latitude and longitude are validated newtypes, not bare `f64`. Build a coordinate from degrees and handle the range error:
+Latitude and longitude are validated newtypes rather than bare `f64` values. Build a `Coordinate` from degrees and handle `OutOfRange`:
 
-```rust,ignore
-use waterui_map::{Coordinate, OutOfRange};
+```rust
+use waterui::map::{Coordinate, OutOfRange};
 
 fn landmarks() -> Result<(Coordinate, Coordinate), OutOfRange> {
     let manhattan = Coordinate::from_degrees(40.7580, -73.9855)?;
@@ -39,21 +43,21 @@ fn landmarks() -> Result<(Coordinate, Coordinate), OutOfRange> {
 }
 ```
 
-`Coordinate::new` is the infallible constructor for values that are already `Latitude` and `Longitude`. A `Location` from the device carries exactly those, so converting one never fails:
+`Coordinate::new(latitude, longitude)` is infallible when you already hold validated `Latitude` and `Longitude` values. A `Location` from the device carries those directly, so converting one never fails:
 
-```rust,ignore
-use waterui_map::{Coordinate, Location};
+```rust
+use waterui::map::{Coordinate, Location};
 
 fn to_coordinate(location: &Location) -> Coordinate {
     Coordinate::from_location(location)
 }
-// `From<Location>` and `From<&Location>` do the same thing.
+// `From<Location>` and `From<&Location>` perform the same conversion.
 ```
 
-A `Region` is a center plus a span in degrees. Smaller deltas mean a tighter zoom. `center`, `latitude_delta` and `longitude_delta` are public fields:
+A `Region` combines a `center` coordinate with `latitude_delta` and `longitude_delta` spans in degrees (all three fields are public). Smaller deltas zoom in tighter:
 
-```rust,ignore
-use waterui_map::{Coordinate, Region};
+```rust
+use waterui::map::{Coordinate, Region};
 
 fn midtown(center: Coordinate) -> Region {
     Region::new(center, 0.030, 0.050)
@@ -64,50 +68,37 @@ fn close_up(center: Coordinate) -> Region {
 }
 ```
 
-`Region` implements `From<Coordinate>`, so `coordinate.into()` gives you that default span in one step. `Region::default()` is centered on 0,0 with a 0.1-degree span, so an app should start from a real region.
-
----
+`Region` implements `From<Coordinate>`, and `Region::default()` centers on `(0.0, 0.0)` with a 0.1-degree span, so start from a real region.
 
 ## Displaying a map
 
-```rust,ignore
+```rust
+use waterui::map::{Coordinate, Map, Region};
 use waterui::prelude::*;
-use waterui_map::{Coordinate, Map, Region};
 
 fn city_map() -> impl View {
     let paris = Coordinate::from_degrees(48.8566, 2.3522).expect("valid coordinate");
-    Map::new(Region::new(paris, 0.1, 0.1))
+    let region: Binding<Region> = binding(Region::new(paris, 0.1, 0.1));
+    Map::new(&region)
 }
 ```
 
-`Map` stretches on both axes, so it fills whatever space its parent offers. Constrain it with `.size(width, height)`, `.width(...)`, or `.height(...)`, or let it fill the window under an `absolute` layer. See [Layout](../03-ui/02-layout.md).
+`Map` stretches on both axes (`StretchAxis::Both`), filling whatever bounds its parent proposes. Constrain it with `.size(width, height)`, `.width(...)`, or `.height(...)`, or pin it full-bleed inside an `absolute` layer with floating controls on top (see [Layout](../03-ui/02-layout.md)).
 
-Every constructor takes `impl IntoComputed<_>`. `Region` and `Coordinate` are constant signals, so you can pass either a plain value or a signal for them. Pass a `Binding<Region>` and the camera follows it:
+`Map::new` (and the `waterui::map::map` free function) accepts `impl IntoMapRegion`, which supports two camera modes:
 
-| Constructor | Free function | Input |
-|---|---|---|
-| `Map::new(region)` | `map(region)` | `Region` or a signal of one |
-| `Map::centered_on(coordinate)` | `map_centered_on(coordinate)` | `Coordinate` or a signal of one, default zoom |
-| `Map::centered_on_location(location)` | `map_centered_on_location(location)` | a signal of `Location`, default zoom |
+| Input | Camera behavior |
+|---|---|
+| `&Binding<Region>` | Two-way camera binding: writing to the binding moves the camera, and user pan or pinch gestures write the settled region back |
+| `Coordinate`, `Location`, or a signal producing either | One-way centered camera at the default 0.05-degree span (`Region::from_coordinate`) |
 
-`Location` is not a constant signal, so a bare `Location` value does not compile where a location signal is expected. Wrap it in a `Binding<Location>` or `Computed<Location>`. The same applies to `.user_location(...)` and `.follows_location(...)` below.
+Because `binding(...)` takes `impl Into<T>`, annotate the binding type (`let region: Binding<Region> = binding(...)`) or use `Binding::container(...)` so Rust resolves the target type cleanly.
 
-```rust,ignore
+With a two-way `&Binding<Region>`, a zoom button scales whatever region the user actually panned or zoomed to:
+
+```rust
+use waterui::map::Region;
 use waterui::prelude::*;
-use waterui_map::{Map, Region};
-
-fn zoomable(region: Region) -> impl View {
-    let region: Binding<Region> = binding(region);
-    // Writing to `region` moves the camera; the map view is never rebuilt.
-    Map::new(region)
-}
-```
-
-Zooming is a handler that writes a region with scaled deltas:
-
-```rust,ignore
-use waterui::prelude::*;
-use waterui_map::Region;
 
 fn zoom(region: &Binding<Region>, scale: f64) {
     let current = region.snapshot();
@@ -119,128 +110,123 @@ fn zoom(region: &Binding<Region>, scale: f64) {
 }
 ```
 
-The map only reads the region and never writes it back. When the user pans or pinches, the camera moves but your binding keeps the last region you set. So `zoom` scales that region, not the view the user panned to.
+## Annotations and selection
 
----
+Each `Annotation<T>` carries an application-defined identifier `T: Ord + Clone + 'static` (an integer, string slice, or enum), a `Coordinate`, a title (`impl IntoText`), and an optional `.subtitle(...)`. Pass annotations as any `impl IntoSignal<Vec<Annotation<T>>>`, and attach `.selection(&selected)` for two-way pin selection:
 
-## Annotations
-
-```rust,ignore
+```rust
+use waterui::map::{Annotation, Coordinate, Map, Region};
 use waterui::prelude::*;
-use waterui_map::{Annotation, Coordinate, Map, Region};
 
 fn annotated_map() -> impl View {
     let sf = Coordinate::from_degrees(37.7749, -122.4194).expect("valid coordinate");
     let la = Coordinate::from_degrees(34.0522, -118.2437).expect("valid coordinate");
     let center = Coordinate::from_degrees(36.0, -120.0).expect("valid coordinate");
 
-    Map::new(Region::new(center, 5.0, 5.0)).annotations(vec![
-        Annotation::new(sf, "San Francisco"),
-        Annotation::new(la, "Los Angeles").subtitle("City of Angels"),
-    ])
+    let region: Binding<Region> = binding(Region::new(center, 5.0, 5.0));
+    let selected: Binding<Option<&'static str>> = binding(None);
+
+    Map::new(&region)
+        .annotations(vec![
+            Annotation::new("sf", sf, "San Francisco"),
+            Annotation::new("la", la, "Los Angeles").subtitle("City of Angels"),
+        ])
+        .selection(&selected)
 }
 ```
 
-An `Annotation` is built with `Annotation::new(coordinate, title)` and an optional `.subtitle(...)`. Its fields are private; read them back with `coordinate()`, `title()` and `get_subtitle()`. Because `.annotations()` accepts `impl IntoComputed<Vec<Annotation>>`, search results or live vehicle positions can be pushed straight in from a binding:
+Tapping a pin writes `Some(id)` into `selected`, and tapping the map background clears it to `None`. Calling `selected.set(Some("sf"))` selects the pin programmatically. Read an annotation's fields back with `id()`, `coordinate()`, `title()`, and `get_subtitle()`. Because `.annotations(...)` takes a signal, search results or live vehicle positions update in place without rebuilding the map:
 
-```rust,ignore
+```rust
+use waterui::map::{Annotation, Map, Region};
 use waterui::prelude::*;
-use waterui_map::{Annotation, Map, Region};
 
-fn search_results(region: Binding<Region>, results: Binding<Vec<Annotation>>) -> impl View {
-    Map::new(region).annotations(results)
+fn search_results(
+    region: &Binding<Region>,
+    results: Binding<Vec<Annotation<u64>>>,
+    selected: &Binding<Option<u64>>,
+) -> impl View {
+    Map::new(region).annotations(results).selection(selected)
 }
 ```
-
----
 
 ## Map styles
 
-```rust,ignore
+```rust
+use waterui::map::{Map, MapStyle, Region};
 use waterui::prelude::*;
-use waterui_map::{Map, MapStyle, Region};
 
-fn satellite_view(region: Region) -> impl View {
+fn satellite_view(region: &Binding<Region>) -> impl View {
     Map::new(region).style(MapStyle::Satellite)
 }
 ```
 
-`MapStyle::Standard` (the default) is a road map, `Satellite` is imagery, and `Hybrid` overlays roads on imagery.
+`MapStyle::Standard` (default) draws a road map, `Satellite` draws imagery, and `Hybrid` overlays roads on imagery.
 
-> **Platform difference.** On Apple platforms, MapKit draws all three. The GPU vector realization draws from MapLibre styles you name: `Standard` uses the main style URL, while `Satellite` and `Hybrid` need `MapGpuOptions::satellite_style_url` and `hybrid_style_url`. Asking for one without the matching URL does not fall back to the standard style; the map reports a load failure through [`MapStatus`](#load-status). See [How your map is realized](#how-your-map-is-realized).
-
----
+On Apple platforms, MapKit renders all three styles out of the box. The GPU vector map renders from MapLibre style URLs you provide in `MapGpu`: `Standard` uses the primary style URL, while `Satellite` and `Hybrid` require `.satellite_style_url(url)` and `.hybrid_style_url(url)`. Requesting `Satellite` or `Hybrid` without its matching URL does not fall back to `Standard`; the map reports a load failure through [`MapStatus`](#load-status).
 
 ## Load status
 
-A map that fetches its own tiles can be loading, ready, or failed. Pass a caller-owned binding to `.status(&binding)` and the map writes `MapStatus` into it, so you can draw a spinner or an error over the map instead of an empty rectangle:
+A map fetching remote styles or tiles transitions through loading, ready, and failed states. Pass a caller-owned `Binding<MapStatus>` to `.status(&status)` to render your own loading indicator or error banner:
 
-```rust,ignore
+```rust
+use waterui::map::{Map, MapStatus, Region};
 use waterui::prelude::*;
-use waterui_map::{Map, MapStatus, Region};
 
-fn observed_map(region: Region) -> impl View {
+fn observed_map(region: &Binding<Region>) -> impl View {
     let status: Binding<MapStatus> = binding(MapStatus::default()); // Loading
     let message = status.map(|status| match status.failure() {
         Some(reason) => reason.clone(),
-        None if status.is_loading() => Str::from("Loading map"),
-        None => Str::from(""),
+        None if status.is_loading() => Str::from_static("Loading map"),
+        None => Str::from_static(""),
     });
     vstack((Map::new(region).status(&status), text!("{message}").caption()))
 }
 ```
 
-`MapStatus` is `#[non_exhaustive]` with `Loading`, `Ready` and `Failed(Str)`. After a failure the map keeps drawing whatever it last had. Apple's MapKit realization reports the platform's own load callbacks.
-
----
+`MapStatus` is `#[non_exhaustive]` with `Loading`, `Ready`, and `Failed(Str)`. When a later tile or style refresh fails, the map keeps displaying its last rendered imagery rather than blanking the viewport. On Apple, MapKit bridges its own load callbacks into `MapStatus`.
 
 ## User location
 
-Four builders touch the location marker, and they differ in who supplies the coordinates:
+Four builders control the user-location marker depending on where the coordinates come from:
 
 | Method | Effect |
 |---|---|
-| `.shows_user_location(true)` | Turns the marker on and lets the platform's own location service feed it |
-| `.user_location(signal)` | Turns the marker on and draws `Location` values from your signal |
-| `.optional_user_location(signal)` | Same, but `None` draws no marker, which is the state to use while a permission prompt is pending |
-| `.follows_location(signal)` | Marker on, and the camera re-centers on every new value at the default 0.05-degree span. This replaces the region you passed to the constructor |
+| `.shows_user_location(true)` | Enables the marker using the platform's own location service (Apple MapKit / CoreLocation) |
+| `.user_location(signal)` | Enables the marker and renders `Location` values from your signal |
+| `.optional_user_location(signal)` | Same, except `None` draws no marker (the right shape while permission is pending) |
+| `.follows_location(signal)` | Enables the marker and re-centers the camera on every update at the default 0.05-degree span |
 
-```rust,ignore
+```rust
+use waterui::map::{Location, Map, Region};
 use waterui::prelude::*;
-use waterui_map::{Location, Map, Region};
 
-fn tracking_map(location: Binding<Option<Location>>, region: Binding<Region>) -> impl View {
+fn tracking_map(location: Binding<Option<Location>>, region: &Binding<Region>) -> impl View {
     Map::new(region).optional_user_location(location)
 }
 ```
 
-> **Supply the signal off Apple.** `shows_user_location(true)` alone leaves the location signal empty. MapKit fills it in from CoreLocation; the GPU realization has no platform location service to fall back on, so it draws nothing. Feed it `user_location` or `optional_user_location` if you want the marker everywhere.
-
-Supplying the signal yourself is also what keeps camera following, the marker, and the horizontal-accuracy circle driven by one source instead of drifting apart.
-
----
+Off Apple platforms, `.shows_user_location(true)` alone has no platform location service behind it and draws nothing. Pass `.user_location(...)` or `.optional_user_location(...)` so the blue dot, horizontal-accuracy ring, and camera updates all follow one reactive `Location` source on every platform.
 
 ## Interaction and chrome
 
-```rust,ignore
+```rust
+use waterui::map::{Map, Region};
 use waterui::prelude::*;
-use waterui_map::{Map, Region};
 
-fn thumbnail(region: Region) -> impl View {
+fn thumbnail(region: &Binding<Region>) -> impl View {
     Map::new(region)
-        .is_interactive(false) // no pan, no zoom: good for a list cell
+        .is_interactive(false) // disables pan and zoom for list cells or previews
         .shows_compass(false)
         .shows_scale(false)
 }
 ```
 
-All three default to on. With `is_interactive(false)`, the GPU realization does not install its drag and magnification gestures at all. Both realizations draw the compass and the scale bar. On Apple they are MapKit's own controls. The GPU realization paints them itself in the map's corners, and because its camera is always north-up, its compass needle never turns.
-
----
+All three default to enabled. With `.is_interactive(false)`, the GPU realization skips installing its drag and magnification gestures entirely. On Apple, the compass and scale bar come from MapKit; on Hydrolysis, `waterui-map-gpu` paints them in the map's corners (its camera is north-up, so the compass stays fixed north).
 
 ## Reading the device location
 
-`Location::get()` does **not** prompt. It assumes the permission is already granted, and returns `LocationError::PermissionDenied` otherwise. Ask first through `waterkit-permission`, which is a direct dependency because `waterui` does not re-export it. The app also has to declare the permission in `Water.toml` (see [Project structure](../01-getting-started/04-project-structure.md)):
+`Location::get()` never triggers a permission dialog on its own; without permission it returns `LocationError::PermissionDenied`. Declare the permission in `Water.toml` (see [Project structure](../01-getting-started/04-project-structure.md)) and ask at runtime via `waterkit-permission`:
 
 ```toml
 [permissions.location]
@@ -250,8 +236,8 @@ description = "Required to show user location on the map"
 
 ```rust,ignore
 use waterkit_permission::{Permission, PermissionStatus, request};
-use waterui_map::Location;
-use waterui_map::location::LocationError;
+use waterui::map::Location;
+use waterui::map::location::LocationError;
 
 async fn current_location() -> Result<Option<Location>, LocationError> {
     match request(Permission::Location).await {
@@ -268,11 +254,9 @@ async fn current_location() -> Result<Option<Location>, LocationError> {
 }
 ```
 
-`request` resolves to a `PermissionStatus`: `Granted`, `Denied`, `Restricted`, or `NotDetermined`. The enum is `#[non_exhaustive]`, so keep a catch-all arm. It returns a `PermissionError` (`Unsupported` or `Platform`) when the platform cannot ask at all. Treat "not granted" as a state to render, not an error to swallow.
+`request` returns a `PermissionStatus` (`Granted`, `Denied`, `Restricted`, or `NotDetermined`; `#[non_exhaustive]`) or a `PermissionError` when the platform cannot prompt. Treat non-granted statuses as UI states rather than fatal errors. `Location::get()` has no built-in timeout, so race it against a timer if you need a deadline.
 
-`Location::get()` has no deadline of its own. It resolves when the platform's location service answers, so if you want a bound, wrap the awaited future in a timeout.
-
-A `Location` exposes its data through accessors. `latitude()` and `longitude()` return the `Latitude`/`Longitude` newtypes; call `.get()` for the underlying `f64`:
+Read fields from `Location` through its accessors (`latitude()` and `longitude()` return validated `Latitude` / `Longitude` wrappers; call `.get()` on them to unwrap the `f64`):
 
 | Accessor | Type |
 |---|---|
@@ -281,45 +265,41 @@ A `Location` exposes its data through accessors. `latitude()` and `longitude()` 
 | `horizontal_accuracy()` / `vertical_accuracy()` | `Option<f64>` meters |
 | `timestamp()` | `Timestamp` |
 
-`LocationError` is reachable as `waterui_map::location::LocationError`. It is `#[non_exhaustive]` with `PermissionDenied`, `ServiceDisabled`, `NotAvailable`, `InvalidCoordinate(OutOfRange)`, and `Platform(String)`.
-
----
+`LocationError` (`waterui::map::location::LocationError`) is `#[non_exhaustive]` with `PermissionDenied`, `ServiceDisabled`, `NotAvailable`, `InvalidCoordinate(OutOfRange)`, and `Platform(String)`.
 
 ## How your map is realized
 
-`Map` is a semantic view; the backend you build against decides how it is drawn, and which backend draws it is not a choice in your view code.
+`Map` is a semantic view, and the active backend decides how to draw it.
 
-- **Apple platforms** bridge `MKMapView` from MapKit. Styles, compass, scale, and the CoreLocation-driven blue dot all come from the system. This is the platform's native map. Depending on `waterui-map` is the opt-in: the `water` CLI sees the crate in your dependency graph and compiles the MapKit bridge into the Apple backend.
-- **Self-drawn backends** (Hydrolysis, which also serves Android) have no map engine of their own. They realize a map only when the app installs one. `waterui-map-gpu` is that realization: it fetches a MapLibre style and vector tiles and draws them with the same GPU pipeline as the rest of your UI.
+On Apple platforms, the backend bridges `MKMapView` from MapKit. Once you enable `waterui`'s `map` feature, the `water` CLI compiles the MapKit bridge into the Apple backend automatically.
 
-WaterUI hosts no tile service, so the app does two things in its `app(env)` function: it inserts `MapGpuOptions` with a MapLibre style URL, and it calls `install`. Add `waterui-map-gpu` as a dependency; the `waterui` facade does not re-export it.
+On Hydrolysis platforms (Android, Windows, Linux, and the web), there is no platform map to bridge; they use WaterUI's GPU vector map (`waterui-map-gpu`). Enable `map-gpu` on `waterui` (or depend on `waterui-map-gpu` directly) so the `water` CLI enables `hydrolysis/map-gpu`. Building for Hydrolysis with `waterui/map` enabled but without `map-gpu` or `waterui-map-gpu` fails before compilation with an error telling you to enable `map-gpu`.
+
+WaterUI does not bundle a hosted tile server. Supply a MapLibre style URL by installing the `MapGpu` plugin (from `waterui-map-gpu`) on your `Environment` or on a view subtree with `.install(...)`:
 
 ```rust,ignore
 use waterui::Url;
-use waterui::app::App;
+use waterui::app::{App, Windows};
+use waterui::map::{Coordinate, Map};
 use waterui::prelude::*;
-use waterui_map::{Coordinate, Map};
-use waterui_map_gpu::{MapGpuOptions, install};
+use waterui_map_gpu::MapGpu;
 
 fn root_view() -> impl View {
     let paris = Coordinate::from_degrees(48.8566, 2.3522).expect("valid coordinate");
-    Map::centered_on(paris)
+    Map::new(paris)
 }
 
-pub fn app(mut env: Environment) -> App {
-    env.insert(MapGpuOptions::new(Url::new(
+pub fn app(mut env: Environment) -> App<impl Windows> {
+    env.install(MapGpu::new(Url::new(
         "https://tiles.openfreemap.org/styles/positron",
     )));
-    install(&mut env);
-    App::new(root_view, env)
+    App::new(env).window(Window::new("Map", root_view))
 }
 ```
 
-`install` yields to a native hook that is already registered, so on Apple the same code installs nothing and the MapKit bridge draws the map. You do not need a `cfg` gate.
+On Apple platforms, MapKit draws the map and ignores `MapGpu`, so no `cfg` gate is needed. On Hydrolysis, realizing a `Map` without `MapGpu` installed triggers a contract violation (panics in debug builds; logs an error and renders an empty view in release builds).
 
-Skipping either step fails fast instead of drawing a blank tile grid. Hydrolysis panics when it realizes a `Map` and no realization was installed, and the installed GPU hook panics when `MapGpuOptions` is missing from the environment.
-
-The GPU realization fetches over the network, so the app must declare the `internet` permission. Without it, Android refuses DNS resolution and every tile request fails. `waterui-map-gpu` declares that it needs the permission, so `water` warns during an Android build when your `Water.toml` lacks it:
+Because `waterui-map-gpu` downloads styles and vector tiles over HTTPS, declare the `internet` permission in `Water.toml` (Android refuses DNS lookups without it, and `water` warns when it is missing):
 
 ```toml
 [permissions.internet]
@@ -327,40 +307,40 @@ enable = true
 description = "Required to download map tiles"
 ```
 
-Beyond the style URL, `MapGpuOptions` is a builder over the resources the realization may consume: `satellite_style_url`, `hybrid_style_url`, `maximum_style_bytes`, `maximum_tilejson_bytes`, `maximum_tile_bytes`, `tile_cache_bytes`, `maximum_in_flight_tile_requests`, `request_timeout`, `network_retry_policy`, and `camera_animation`. The defaults are:
+`MapGpu` is also a builder for style URLs, network limits, caching, retries, and camera animation:
 
-- an 8 MiB style limit, a 2 MiB TileJSON limit and a 16 MiB per-tile limit
-- a 128 MiB tile cache and six tile requests in flight
-- a 20-second request timeout
-- a 240 ms ease-in-out camera animation
-
-Change them when you are on a metered connection or a tight memory budget.
+| Builder | Default / purpose |
+|---|---|
+| `.satellite_style_url(url)` / `.hybrid_style_url(url)` | Style URLs for `MapStyle::Satellite` and `MapStyle::Hybrid` |
+| `.maximum_style_bytes(...)` / `.maximum_tilejson_bytes(...)` / `.maximum_tile_bytes(...)` | Download size caps (8 MiB, 2 MiB, and 16 MiB) |
+| `.tile_cache_bytes(...)` / `.maximum_in_flight_tile_requests(...)` | Tile cache budget (128 MiB) and concurrency limit (6) |
+| `.request_timeout(...)` | Per-request timeout (20 s) |
+| `.network_retry_policy(MapNetworkRetryPolicy::new(attempts, initial_delay, maximum_delay))` | Retry policy (4 attempts, 250 ms initial, 4 s max) |
+| `.camera_animation(Animation)` | Programmatic camera transition (240 ms ease-in-out) |
 
 ```rust,ignore
 use std::num::NonZeroU64;
 use std::time::Duration;
 use waterui::Url;
-use waterui_map_gpu::MapGpuOptions;
+use waterui_map_gpu::MapGpu;
 
-fn options() -> MapGpuOptions {
-    MapGpuOptions::new(Url::new("https://tiles.openfreemap.org/styles/positron"))
+fn tile_provider() -> MapGpu {
+    MapGpu::new(Url::new("https://tiles.openfreemap.org/styles/positron"))
         .tile_cache_bytes(NonZeroU64::new(32 * 1024 * 1024).expect("non-zero"))
         .request_timeout(Duration::from_secs(10))
 }
 ```
 
-`MapNetworkRetryPolicy::new(attempts, initial_delay, maximum_delay)` builds the backoff policy, where `attempts` is a `NonZeroU32` that counts the first request. It panics if a delay is zero or the maximum is shorter than the initial delay. The default is four attempts starting at 250 ms and capped at 4 s.
-
----
+For accessibility, `waterui-map-gpu` publishes `AccessibilityRole::Image` and a reactive label describing the camera center and visible pin titles unless you override them with `.a11y_label(...)` or `.a11y_role(...)`.
 
 ## Putting it together
 
-A map centered on Manhattan, with a button that requests permission and then moves the camera to the user:
+A map centered on Manhattan with a button that requests permission and moves the camera to the user's current position:
 
 ```rust,ignore
 use waterkit_permission::{Permission, PermissionStatus, request};
+use waterui::map::{Coordinate, Location, Map, MapStyle, Region};
 use waterui::prelude::*;
-use waterui_map::{Coordinate, Location, Map, MapStyle, Region};
 
 fn located_map() -> impl View {
     let region: Binding<Region> = binding(Region::new(
@@ -371,7 +351,7 @@ fn located_map() -> impl View {
     let user_location: Binding<Option<Location>> = binding(None);
     let status: Binding<Str> = binding("Location not requested");
 
-    let map = Map::new(region.clone())
+    let map = Map::new(&region)
         .style(MapStyle::Standard)
         .optional_user_location(user_location.clone())
         .shows_compass(true)
@@ -410,10 +390,6 @@ fn located_map() -> impl View {
 }
 ```
 
-Note what does *not* happen here: no `watch`, no rebuild. Writing to `region` moves the camera, writing to `user_location` moves the marker, and the `Map` view itself is constructed once. The repository's `examples/map` is a fuller version of this, with floating zoom controls and a status panel.
+The `Map` view is constructed once. Writing to `region` animates the camera, user gestures write back into `region`, and writing to `user_location` moves the marker without rebuilding the view. See `waterui/examples/map` for a full-screen version with floating zoom controls and a status panel.
 
----
-
-## What's next
-
-Next up: [WebView](03-webview.md), where you embed web content in your app, JavaScript bridges, cookie management, and navigation controls included. For other data views, see [Charts](06-charts.md).
+Next: [WebView](03-webview.md), where you embed web pages and bundled web frontends with typed JavaScript bridges and navigation policies. For non-geographic data views, see [Charts](06-charts.md).

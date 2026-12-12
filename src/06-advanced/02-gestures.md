@@ -1,42 +1,38 @@
 # Gestures, hover, and haptics
 
 > **In this chapter, you will:**
-> - Predict which view receives a touch under WaterUI's pass-through hit-testing model
-> - Attach tap, long-press, drag, pinch, and rotation gestures, and read their event payloads
+> - Predict which view receives a press under WaterUI's pass-through hit-testing model
+> - Attach tap, long-press, drag, pinch, and rotation gestures and inspect their typed event payloads
 > - Compose gestures sequentially, simultaneously, and exclusively
-> - React to pointer hover and set the pointer cursor
-> - Drive pressed and hover visuals from the interaction state, and add haptic feedback
+> - React to pointer hover, cursor motion, and custom `CursorStyle` values
+> - Drive visuals from `InteractionState` and trigger haptic feedback with the `haptics` feature
 
-A gesture in WaterUI is a plain descriptor. You say what should be recognized
-and what to run when it is; each backend feeds the same recognizers the same
-input, so the thresholds, timing, and the way competing or composed gestures
-resolve are identical on every backend. A backend whose native recognizer
-differs is non-conforming and is fixed in the backend, not worked around in
-your view code.
+A gesture in WaterUI is a plain descriptor. You declare what interaction to
+recognize and supply a handler; every backend feeds the same recognizer
+contract, so thresholds, timing, and composition rules behave identically across
+platforms.
 
-The gesture types live in `waterui::gesture`, the cursor types in
-`waterui::cursor`, and the interaction-state types in `waterui::interaction`.
-The prelude brings `GestureObserver` and the `gesture` and `cursor` modules
-into scope; the examples below import the other types explicitly.
+The prelude brings the `gesture`, `cursor`, `event`, and `interaction` modules
+into scope, while the individual gesture, event, and cursor types are imported
+explicitly (`use waterui::gesture::TapGesture;`,
+`use waterui::cursor::CursorStyle;`).
 
 ## Hit-testing model
 
-WaterUI passes touches *through* views that have no interaction of their own:
+WaterUI uses pass-through hit testing: non-interactive views (plain `Text`,
+`Spacer`, layout stacks) let presses pass straight through to whatever lies
+behind them in Z-order. Interactive views (`Button`, sliders, fields, or any
+view carrying a gesture or draggable modifier) capture presses within their
+bounds.
 
-- Non-interactive views (plain `Text`, `Spacer`, layout containers) never
-  intercept a touch. It falls through to whatever is behind them in Z-order.
-- Interactive views (`Button`, anything carrying a gesture handler) capture
-  touches inside their bounds.
+In a `ZStack` or overlay, the topmost interactive view under the pointer wins,
+even when non-interactive views sit above it. When a tap misses a view you
+expected it to reach, check whether an interactive sibling sits above it.
 
-In a `ZStack` or an overlay, the topmost *interactive* view at the touch point
-wins, not simply the topmost view. If a tap is not reaching the view you
-expect, look for an interactive element in the overlay above it.
-
-`.hittable(enabled)` overrides this per view. It takes
-`impl IntoComputed<bool>`, so a plain `bool` or a signal both work. With
-`false`, touches pass through the view and everything inside it to whatever is
-behind; its appearance does not change. `true` is the default: it does not make
-a non-interactive view capture touches.
+`.hittable(enabled)` overrides hit testing per view and takes
+`impl IntoSignal<bool>`. Passing `false` makes the view and its entire subtree
+transparent to presses without changing how it draws. `true` is the default and
+never forces a non-interactive view to block touches.
 
 ```rust
 use waterui::prelude::*;
@@ -46,8 +42,8 @@ fn dismissible_banner() -> impl View {
 
     zstack((
         button("Underneath").action(|| waterui::log::info!("reached")),
-        // Once dismissed, the banner fades out and stops catching taps,
-        // so they reach the button underneath.
+        // Once dismissed, the banner fades out and stops catching taps
+        // so presses reach the button underneath.
         button("Dismiss banner")
             .action(|State(visible): State<Binding<bool>>| visible.set(false))
             .state(&visible)
@@ -57,92 +53,94 @@ fn dismissible_banner() -> impl View {
 }
 ```
 
-`.disabled(true)` is the heavier tool: it also disables every control in the
-subtree and stops hit-testing there. See
-[Controls](../03-ui/03-controls.md).
+`.disabled(true)` is stronger: it blocks hit testing, applies the platform
+disabled appearance, and marks controls in the subtree disabled for assistive
+technology. See [Controls](../03-ui/03-controls.md).
 
 ## Tap, long press, and drag
 
-`ViewExt::gesture` is the general form. Its first argument is anything that
-implements `Into<Gesture>`; its second is a handler, written the way
-`Button::action` is (see [Controls](../03-ui/03-controls.md)). A bare closure
-is a handler.
+`ViewExt::gesture(descriptor, handler)` attaches any gesture recognizer. The
+handler receives the gesture's typed event payload as its first parameter,
+followed by any environment extractors:
 
 ```rust
-use waterui::gesture::TapGesture;
+use waterui::gesture::{TapEvent, TapGesture};
 use waterui::prelude::*;
 
 fn tappable() -> impl View {
-    text("Tap me").gesture(TapGesture::new(), || waterui::log::info!("tapped"))
+    text("Tap me").gesture(TapGesture::new(), |event: TapEvent| {
+        waterui::log::info!(?event, "tapped");
+    })
 }
 ```
 
-The descriptors and their constructors:
+All five gesture descriptors are `#[non_exhaustive]` and built through their
+constructors:
 
 ```rust
+use core::num::NonZeroU32;
+use core::time::Duration;
 use waterui::gesture::{
     DragGesture, LongPressGesture, MagnificationGesture, RotationGesture, TapGesture,
 };
+use waterui::prelude::*;
 
-let single = TapGesture::new();               // one tap
-let double = TapGesture::repeat(2);           // two consecutive taps
-let press = LongPressGesture::new(500);       // hold for 500 ms
-let drag = DragGesture::new(5.0);             // 5 pixels of travel before it starts
-let pinch = MagnificationGesture::new(1.0);   // initial scale factor
-let rotation = RotationGesture::new(0.0);     // initial angle, radians
+let single = TapGesture::new();
+let double = TapGesture::repeat(NonZeroU32::new(2).unwrap());
+let default_press = LongPressGesture::new(); // platform long-press timeout
+let custom_press = LongPressGesture::new().minimum_duration(Duration::from_millis(500));
+let drag = DragGesture::new(5.0); // 5 logical points of travel before starting
+let pinch = MagnificationGesture::new(1.0); // initial scale factor
+let rotation = RotationGesture::new(Angle::ZERO); // initial angle
 ```
 
-`LongPressGesture::new` takes a `u32`, not a `Duration`. The type leaves the
-unit to the backend; the Apple and Hydrolysis backends both read it as
-milliseconds, which is what `.on_long_press_gesture` below documents.
-`DragGesture::new` takes the `f32` distance, in logical pixels, the pointer
-must travel before the drag begins. A drag *recognizer* only detects the
-motion; it moves no data. Moving data between views is
+`LongPressGesture::new()` follows the platform's standard long-press timeout;
+chain `.minimum_duration(Duration)` only when you need a specific hold time.
+`DragGesture::new(min_distance)` takes an `f32` travel threshold in logical
+points and only *detects* pointer movement; moving typed data between views uses
 [drag and drop](10-drag-drop.md).
 
-The shorthands cover the common cases:
+When you do not need the event payload, two `ViewExt` shortcuts take an
+ordinary `Handler`:
 
-| Modifier | Equivalent |
+| Modifier | Behavior |
 |---|---|
-| `.on_tap(action)` | `.gesture(TapGesture::new(), action)` |
-| `.on_tap_gesture(action)` | alias for `.on_tap` |
-| `.on_tap_gesture_count(n, action)` | `.gesture(TapGesture::repeat(n), action)` (a count of 0 becomes 1) |
-| `.on_long_press_gesture(ms, action)` | `.gesture(LongPressGesture::new(ms), action)` |
+| `.on_tap(handler)` | Single primary tap (`TapGesture::new()`), no event parameter |
+| `.on_long_press(handler)` | Platform-default long press (`LongPressGesture::new()`), no event parameter |
 
-Use `.on_tap` for tappable *content*. Use `button(..)` when the thing is
-semantically a button: the button brings platform chrome and the button
-accessibility role.
+Use `.on_tap` for tappable content such as cards or list rows. Reach for
+`button(..)` whenever an element is semantically a button so it gets platform
+chrome and the button accessibility role.
 
 ### Pointer buttons
 
-Tap, long-press, and drag respond to the primary button by default (a touch or
-pen contact counts as primary). `.buttons(..)` takes a `PointerButtons` set
-(`PRIMARY`, `SECONDARY`, `MIDDLE`, `BACK`, `FORWARD`). A gesture that accepts
-`SECONDARY` competes with a `.context_menu` at the same point, and the context
-menu wins where one is declared.
+Tap, long-press, and drag gestures listen to `PointerButtons::PRIMARY` by
+default (a touch or pen contact counts as primary). Call `.buttons(...)` with a
+`PointerButtons` bitflag (`PRIMARY`, `SECONDARY`, `MIDDLE`, `BACK`, `FORWARD`)
+to accept other mouse buttons. A pointer sequence belongs to the single button
+that started it, and a secondary-button gesture yields to a `.context_menu`
+attached at the same point.
 
 ```rust
-use waterui::gesture::{PointerButtons, TapGesture};
+use waterui::gesture::{PointerButtons, TapEvent, TapGesture};
 use waterui::prelude::*;
 
 fn closable_tab() -> impl View {
     text("Tab").gesture(
         TapGesture::new().buttons(PointerButtons::MIDDLE),
-        || waterui::log::info!("middle click closes the tab"),
+        |_: TapEvent| waterui::log::info!("middle click closes the tab"),
     )
 }
 ```
 
-## Getting state into a handler
+## Passing state to a handler
 
-A handler's parameters are extracted from the environment. Inject a value with
-`ViewExt::state`, then name it in the handler signature through `State<T>`.
-Chain `.state(..)` after the modifier that carries the handler,
-`view.gesture(..).state(&value)`, or install it on an ancestor. Values are
-keyed by type, so one injection serves every handler in the subtree.
+Every interaction callback uses WaterUI's extractor model: inject values into
+the environment with `.state(&value)` (either chained after the modifier on the
+same view or installed on an ancestor), then extract them with `State<T>` or a
+bare `#[state]` type:
 
 ```rust
-use waterui::gesture::TapGesture;
 use waterui::prelude::*;
 
 fn counter() -> impl View {
@@ -150,57 +148,56 @@ fn counter() -> impl View {
 
     text!("Tapped {count} times")
         .padding()
-        .gesture(
-            TapGesture::new(),
-            |State(count): State<Binding<i32>>| *count.get_mut() += 1,
-        )
+        .on_tap(|State(count): State<Binding<i32>>| *count.get_mut() += 1)
         .state(&count)
 }
 ```
 
-Because the label is a `text!`, it updates from the binding without rebuilding
-the view that owns the gesture. See [Reactive state](../02-core/02-reactive.md).
-
-To reuse a descriptor together with its handler, build a `GestureObserver` and
-attach it with `.gesture_observer(..)`. `GestureObserver::new(gesture, action)`
-is the constructor, and `GestureObserver::builder(gesture).action(action)` is
-the builder form.
+Because `text!` subscribes directly to `count`, tapping updates the label in
+place without rebuilding the view or re-registering the gesture. When using
+`.gesture(...)`, the event payload comes first and extractors follow it:
 
 ```rust
-use waterui::gesture::{GestureObserver, TapGesture};
+use core::num::NonZeroU32;
+use waterui::gesture::{TapEvent, TapGesture};
 use waterui::prelude::*;
 
 fn double_tap_counter() -> impl View {
     let count: Binding<i32> = binding(0);
 
     text!("Double-tap count: {count}")
-        .gesture_observer(GestureObserver::new(
-            TapGesture::repeat(2),
-            |State(count): State<Binding<i32>>| *count.get_mut() += 1,
-        ))
+        .gesture(
+            TapGesture::repeat(NonZeroU32::new(2).unwrap()),
+            |_: TapEvent, State(count): State<Binding<i32>>| *count.get_mut() += 1,
+        )
         .state(&count)
 }
 ```
 
+If a handler expects the wrong gesture's event type (for instance `DragEvent` on
+a `TapGesture`), compilation fails immediately.
+
 ## Event payloads
 
-When a backend recognizes a gesture it puts a payload into the environment.
-A handler reads it with the `Use<T>` extractor, which is in the prelude.
+Each gesture descriptor is paired with a concrete event type passed as the
+handler's first argument:
 
-| Event type | Accessors |
-|---|---|
-| `TapEvent` | `location()`, `count()`, `button()` |
-| `LongPressEvent` | `location()`, `duration()`, `button()` |
-| `DragEvent` | `phase()`, `location()`, `translation()`, `velocity()`, `button()` |
-| `MagnificationEvent` | `phase()`, `center()`, `scale()`, `velocity()` |
-| `RotationEvent` | `phase()`, `center()`, `angle()`, `velocity()` |
+| Descriptor | Event type | Accessors |
+|---|---|---|
+| `TapGesture` | `TapEvent` | `location()`, `count()`, `button()` |
+| `LongPressGesture` | `LongPressEvent` | `location()`, `duration()`, `button()` |
+| `DragGesture` | `DragEvent` | `phase()`, `location()`, `translation()`, `velocity()`, `button()` |
+| `MagnificationGesture` | `MagnificationEvent` | `phase()`, `center()`, `scale()`, `velocity()` |
+| `RotationGesture` | `RotationEvent` | `phase()`, `center()`, `angle()`, `velocity()` |
+| `Gesture` (composed) | `GestureEvent` | `Tap(..)`, `LongPress(..)`, `Drag(..)`, `Magnification(..)`, `Rotation(..)` |
 
-Points are `GesturePoint { x, y }` in logical pixels, in the view's own
-coordinate space. `LongPressEvent::duration()` is the hold the gesture
-required, in the same unit as `LongPressGesture::new`. Angles are in radians.
-`GesturePhase` is `Started`, `Updated`, `Ended`, or `Cancelled`: a drag, pinch,
-or rotation runs its handler at every phase, while a tap or long press runs it
-once, on recognition.
+Coordinates (`location()`, `translation()`, `velocity()`, `center()`) are
+`waterui::layout::Point` values in logical points relative to the view's own
+bounds. `LongPressEvent::duration()` returns a `Duration`, and
+`RotationEvent::angle()` returns an `Angle`. Continuous gestures (drag,
+magnification, rotation) invoke the handler across `GesturePhase::Started`,
+`Updated`, `Ended`, and `Cancelled`; discrete gestures (tap, long press) fire
+once upon recognition.
 
 ```rust
 use waterui::gesture::{DragEvent, DragGesture, GesturePhase};
@@ -213,7 +210,7 @@ fn drag_readout() -> impl View {
         text!("Horizontal travel: {dx}"),
         text("Drag me").padding().gesture(
             DragGesture::new(5.0),
-            |Use(event): Use<DragEvent>, State(dx): State<Binding<f32>>| {
+            |event: DragEvent, State(dx): State<Binding<f32>>| {
                 if event.phase() == GesturePhase::Cancelled {
                     dx.set(0.0);
                 } else {
@@ -226,27 +223,29 @@ fn drag_readout() -> impl View {
 }
 ```
 
-Here `.state(&dx)` wraps the whole stack, an ancestor of the gesture, which is
-also valid. Two injected values of the same type bind to same-typed parameters
-in `.state()` call order; bundling them in a struct of your own is clearer.
+Here `.state(&dx)` sits on the enclosing `vstack`, an ancestor of the gesture,
+which works just as well as chaining it directly on the child. Repeated
+parameters of the same state type bind positionally to `.state()` call order;
+wrapping related bindings in a `#[state]` struct avoids ambiguity.
 
 ## Combining gestures
 
-Every descriptor, and `Gesture` itself, carries four composition methods. Each
-returns the erased `Gesture` enum, which is itself `Into<Gesture>`, so a
-composition nests and goes straight into `.gesture(..)`:
+Every gesture descriptor and `Gesture` itself exposes three composition methods.
+Each returns the erased `Gesture` enum, which can be nested further and passed
+directly to `.gesture(...)`:
 
-| Method | Result |
+| Method | Meaning |
 |---|---|
-| `.then(g)` (alias `.sequenced_before(g)`) | `Gesture::Then`: `g` is armed once the first is recognized, and the handler runs when `g` is |
-| `.simultaneously_with(g)` | `Gesture::Simultaneous`: the handler runs whenever either is recognized; neither blocks the other |
-| `.exclusively_before(g)` | `Gesture::Exclusive`: whichever is recognized first runs the handler, and any recognition in the next 50 ms is ignored |
+| `.then(g)` | Arms `g` once the first gesture succeeds; the handler runs when `g` completes |
+| `.simultaneously_with(g)` | Recognizes both in parallel; the handler runs whenever either fires |
+| `.exclusively_before(g)` | Gives the first gesture priority; whichever fires first wins |
 
-The handler of a composition receives the event of the child that completed
-it, so a tap-then-long-press reads a `LongPressEvent`.
+A composed `Gesture` delivers a `GestureEvent` enum so the handler can match
+whichever branch fired:
 
 ```rust
-use waterui::gesture::{DragGesture, LongPressGesture, TapGesture};
+use core::time::Duration;
+use waterui::gesture::{DragGesture, GestureEvent, LongPressGesture, TapGesture};
 use waterui::prelude::*;
 
 fn composed() -> impl View {
@@ -255,51 +254,58 @@ fn composed() -> impl View {
     vstack((
         text!("{status}"),
         text("Tap, then hold").padding().gesture(
-            TapGesture::new().then(LongPressGesture::new(300)),
-            |State(status): State<Binding<&'static str>>| status.set("Chain complete"),
+            TapGesture::new()
+                .then(LongPressGesture::new().minimum_duration(Duration::from_millis(300))),
+            |_: GestureEvent, State(status): State<Binding<&'static str>>| {
+                status.set("Chain complete");
+            },
         ),
         text("Hold or tap").padding().gesture(
-            // Whichever is recognized first runs the handler.
-            LongPressGesture::new(500).exclusively_before(TapGesture::new()),
-            || waterui::log::info!("hold or tap"),
+            LongPressGesture::new()
+                .minimum_duration(Duration::from_millis(500))
+                .exclusively_before(TapGesture::new()),
+            |event: GestureEvent| match event {
+                GestureEvent::LongPress(_) => waterui::log::info!("held"),
+                GestureEvent::Tap(_) => waterui::log::info!("tapped"),
+                _ => {}
+            },
         ),
         text("Tap or drag").padding().gesture(
             TapGesture::new().simultaneously_with(DragGesture::new(8.0)),
-            || waterui::log::info!("tap or drag"),
+            |event: GestureEvent| waterui::log::info!(?event, "tap or drag"),
         ),
     ))
     .state(&status)
 }
 ```
 
-An exclusive pair does not make the second gesture wait for the first to fail.
-`TapGesture::repeat(2).exclusively_before(TapGesture::new())` runs on the
-first tap of a double tap, because the single tap is recognized first.
-
-There is deliberately no `.simultaneous_gesture(..)` or
-`.high_priority_gesture(..)` modifier. Compose the descriptors explicitly when
-precedence matters.
+There are no separate `.simultaneous_gesture` or `.high_priority_gesture`
+modifiers; compose the descriptors explicitly whenever two recognizers on the
+same view need to coordinate.
 
 ## Hover
 
-`.on_hover_enter(handler)` and `.on_hover_exit(handler)` fire as a pointer
-enters and leaves the view's bounds. They apply where a pointer exists, such
-as a mouse or a trackpad; touch input produces no hover. Hover may therefore
-*enhance* an interaction but must never be the only way to reach it.
+`.on_hover(handler)` fires with `true` when a pointer enters the view's bounds
+and `false` when it leaves. Use `.on_hover_enter(handler)` and
+`.on_hover_exit(handler)` when enter and exit need distinct callbacks (neither
+carries an event argument), and `.on_hover_move(|event: HoverEvent, ...| ...)`
+(importing `HoverEvent` from `waterui::event`) to track pointer coordinates
+inside the view via `event.location()`.
 
-Drive the visual from state rather than rebuilding the view: stack both looks
-and cross-fade with complementary opacity signals. `.select(a, b)` on a `bool`
-signal picks `a` when true and `b` otherwise. `.animated()` rides the
-platform's default animation on a signal, and `.with(Animation)` rides one you
-choose. See [Animation](01-animation.md).
+Hover exists only where a pointer device is present (macOS, desktop Linux and
+Windows, iPadOS with a trackpad, Android with a pointer). Touch-only devices
+never fire hover events, so never hide a required action behind hover alone.
+
+Drive hover visuals from reactive state instead of rebuilding the view: stack
+the resting and hovered layers and cross-fade their opacities while animating
+scale on the signal (see [Animation](01-animation.md)):
 
 ```rust
-use waterui::animation::Animation;
 use waterui::prelude::*;
 
 fn hover_card() -> impl View {
     let hovered: Binding<bool> = binding(false);
-    let scale = hovered.select(1.05, 1.0).with(Animation::spring(400.0, 15.0));
+    let scale = hovered.select(1.05, 1.0).with(Animation::snappy());
 
     zstack((
         Color::srgb(33, 150, 243)
@@ -312,18 +318,19 @@ fn hover_card() -> impl View {
     ))
     .width(200.0)
     .height(80.0)
-    .on_hover_enter(|State(hovered): State<Binding<bool>>| hovered.set(true))
-    .on_hover_exit(|State(hovered): State<Binding<bool>>| hovered.set(false))
+    .on_hover(|is_hovered: bool, State(hovered): State<Binding<bool>>| {
+        hovered.set(is_hovered);
+    })
     .state(&hovered)
-    .scale(scale.clone(), scale)
+    .scale(scale)
 }
 ```
 
 ## Pointer cursor
 
-`.cursor(style)` takes `impl IntoComputed<CursorStyle>`: a plain style or a
-signal of one. The style applies within the view's bounds and reverts to the
-parent's cursor or the system default on exit.
+`.cursor(style)` takes `impl IntoSignal<CursorStyle>`: either a fixed style or a
+reactive signal. The style applies while the pointer is inside the view's bounds
+and reverts automatically when the pointer exits.
 
 ```rust
 use waterui::cursor::CursorStyle;
@@ -339,7 +346,7 @@ fn cursors() -> impl View {
             .cursor(dragging.select(CursorStyle::ClosedHand, CursorStyle::OpenHand))
             .gesture(
                 DragGesture::new(0.0),
-                |Use(event): Use<DragEvent>, State(dragging): State<Binding<bool>>| {
+                |event: DragEvent, State(dragging): State<Binding<bool>>| {
                     dragging.set(matches!(
                         event.phase(),
                         GesturePhase::Started | GesturePhase::Updated
@@ -351,27 +358,27 @@ fn cursors() -> impl View {
 }
 ```
 
-`CursorStyle` has `Arrow` (the default), `PointingHand`, `IBeam`, `Crosshair`,
-`OpenHand`, `ClosedHand`, `NotAllowed`, `ResizeLeft`, `ResizeRight`,
-`ResizeUp`, `ResizeDown`, `ResizeLeftRight`, `ResizeUpDown`, `Move`, `Wait`,
-and `Copy`. The enum is `#[non_exhaustive]`. Per the `Cursor` documentation, a
-style a platform lacks typically falls back to the arrow, and cursors exist
-only where there is a pointer, so they are another enhancement rather than a
-requirement.
+`CursorStyle` is `#[non_exhaustive]`. Beyond the default `Arrow`, it covers
+standard pointers (`PointingHand`, `IBeam`, `Crosshair`, `NotAllowed`, `Wait`,
+`Move`, `Copy`), grab cursors (`OpenHand`, `ClosedHand`), directional resize
+arrows (`ResizeLeft`, `ResizeRight`, `ResizeUp`, `ResizeDown`,
+`ResizeLeftRight`, `ResizeUpDown`), and `Hidden` (which hides the pointer inside
+the view for fullscreen video or custom drawing reticles). Styles unavailable on
+a given platform fall back to the default arrow.
 
 ## Reactive pressed and focus visuals
 
-`.on_hover_enter` reports the pointer of *that* view. When chrome lives around
-a control it does not own (an outline, an offset, a shadow), ask the backend
-for the whole interaction state instead. `.interaction_state(&binding)` writes
-the `InteractionState` of the outermost interactive control at or inside the
-view it is applied to, every time it changes. The binding stays at
-`InteractionState::empty()` while no interactive control is there.
+`.on_hover` tracks the pointer on *that* view alone. When surrounding chrome
+(an elevation shadow, border outline, or chip container) needs to follow an inner
+control's full interaction state, attach `.interaction_state(&binding)`. The
+backend writes the `InteractionState` of the outermost interactive control at or
+inside that view whenever its state changes, and leaves the binding at
+`InteractionState::empty()` if no interactive control is present.
 
-`InteractionState` is a bitflags set: `HOVERED`, `FOCUSED` (focus that should
-be shown, like `:focus-visible`: keyboard focus, never a click), `PRESSED`,
-`DRAGGED`, `SELECTED`, and `DISABLED`. States combine, so test with
-`.contains(..)` and never `==`.
+`InteractionState` is a bitflags set containing `HOVERED`, `FOCUSED`
+(keyboard-visible focus, like CSS `:focus-visible`, never a mouse click),
+`PRESSED`, `DRAGGED`, `SELECTED`, and `DISABLED`. Because flags combine, always
+test with `.contains(...)` rather than `==`.
 
 ```rust
 use waterui::interaction::InteractionState;
@@ -380,7 +387,7 @@ use waterui::prelude::*;
 fn pressable_chip() -> impl View {
     let state: Binding<InteractionState> = binding(InteractionState::empty());
     let pressed = state.map(|s: InteractionState| s.contains(InteractionState::PRESSED));
-    // The whole chip sinks two pixels while its button is pressed.
+    // The whole chip sinks two points while its button is pressed.
     let sink = pressed.select(2.0_f32, 0.0_f32);
 
     vstack((
@@ -392,48 +399,72 @@ fn pressable_chip() -> impl View {
 }
 ```
 
-Theme styles describe per-state values with `StateValue<T>`:
-`StateValue::new(resting).when(InteractionState::HOVERED, hovered_value)`, where
-the order of `.when(..)` calls is their precedence and `.resolve(state)`
-returns the first override whose states are all present. `.selected(signal)`
-marks the control it modifies as selected, adding `SELECTED` to its state.
+Theme authors describe per-state values with `StateValue<T>`: chain
+`.when(InteractionState::..., value)` in precedence order and call
+`.resolve(state)` to get the first matching override. `.selected(signal)` sets
+`InteractionState::SELECTED` on the control it modifies (and reports selected
+state to assistive technology) without propagating into nested controls.
 
 ## Haptic feedback
 
-Haptic modifiers require the `std` facade feature, which is not a default
-feature:
+Haptic feedback sits behind the opt-in `haptics` feature (backed by
+`waterkit-haptic`), so apps that do not need it skip those platform bindings:
 
 ```toml
-waterui = { version = "0.5", features = ["std"] }
+waterui = { version = "0.6", features = ["haptics"] }
 ```
 
-With it enabled, `waterui::Intensity` (re-exported from `waterkit_haptic`) has
-the constants `LOW`, `MEDIUM`, `HIGH`, and `MAX`. The modifiers fire an impact
-before running your handler:
+With `haptics` enabled, `waterui::haptic` exposes `Feedback`, `Haptic`,
+`Intensity`, `HapticPattern`, `HapticCapabilities`, and `HapticError`, and the
+prelude re-exports `Feedback`, `Haptic`, and `Intensity`.
 
-```rust,ignore
-use waterui::Intensity;
+To fire haptics declaratively from state, attach
+`.sensory_feedback(feedback, &trigger)` to any view. It watches `trigger` (any
+signal whose output implements `PartialEq + Clone`), skips the initial mount,
+and plays `feedback` whenever the value changes. `Feedback` has five variants:
+`Success`, `Warning`, `Error`, `Selection`, and `Impact(Intensity)`.
+
+To trigger haptics imperatively inside an async action or local task, call
+`Haptic::impact(intensity).await`, `Haptic::selection().await`,
+`Haptic::notification_success().await`, or `Haptic::play(&pattern).await`.
+`Intensity` defines `LOW` (0.25), `MEDIUM` (0.5), `HIGH` (0.75), `MAX` (1.0),
+and validated custom values via `Intensity::new(f32)`.
+
+```rust
+use core::time::Duration;
+use waterui::haptic::HapticPattern;
 use waterui::prelude::*;
 
-fn save_button() -> impl View {
+fn haptic_controls() -> impl View {
+    let saved_count: Binding<i32> = binding(0);
+
     vstack((
-        text("Save").on_tap_haptic_default(|| waterui::log::info!("saved")),
-        text("Delete").on_tap_haptic(Intensity::HIGH, || waterui::log::info!("deleted")),
-        text("Hold to arm").on_long_press_haptic(600, Intensity::MAX, || {
-            waterui::log::info!("armed");
+        button("Save")
+            .action(|State(count): State<Binding<i32>>| *count.get_mut() += 1)
+            .state(&saved_count)
+            .sensory_feedback(Feedback::Success, &saved_count),
+        button("Confirm")
+            .action_async(|| async {
+                let _ = Haptic::impact(Intensity::HIGH).await;
+            }),
+        button("Pulse").action_async(|| async {
+            let pattern = HapticPattern::builder()
+                .add(Duration::from_millis(80), Intensity::MEDIUM)
+                .pause(Duration::from_millis(40))
+                .add(Duration::from_millis(120), Intensity::MAX)
+                .build();
+            let _ = Haptic::play(&pattern).await;
         }),
     ))
 }
 ```
 
-`.on_tap_haptic_default(action)` uses `Intensity::MEDIUM`, and
-`.on_long_press_haptic_default(ms, action)` is the long-press equivalent.
-
 ## Where next
 
-Gestures recognize input on one view. [Drag and drop](10-drag-drop.md) moves
-typed data between views and applications, and
-[Keyboard and focus](09-keyboard-focus.md) covers key handling. For how
-handler parameters such as `State<T>` and `Use<T>` are extracted, read
+Gestures detect pointer interactions on a single view.
+[Drag and drop](10-drag-drop.md) carries typed values between views and
+applications, and [Keyboard input and focus](09-keyboard-focus.md) covers key
+handling, focus bindings, and system-wide global hotkeys. For how extractors
+like `State<T>` and `#[state]` resolve, see
 [Controls](../03-ui/03-controls.md) and
 [the environment chapter](../02-core/03-environment.md).

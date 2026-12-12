@@ -1,17 +1,17 @@
 # Menus, commands, and shortcuts
 
 > **In this chapter, you will:**
->
-> - Build a popup `Menu` from commands, dividers, and nested menus.
-> - Create a `Command` with state, a disabled or checked condition, a subtitle, a role, and a keyboard shortcut.
-> - Install an application menu bar with `App::menu_bar`, including the standard Quit and Close Window items.
-> - Attach a context menu to any view, with an optional preview and an interactive accessory.
+> - Build a popup `Menu` from commands, dividers, and nested submenus
+> - Configure a `Command` with state, disabled/selected signals, subtitles, roles, and shortcuts
+> - Define keyboard shortcuts with `Shortcut`, `ShortcutKey`, and `ShortcutNamedKey`
+> - Install an application menu bar with `App::menu_bar`, `StandardMenu` slots, `MenuItem::Quit`, and `MenuItem::CloseWindow`
+> - Attach a `ContextMenu` with a custom preview, an interactive accessory, and `DismissContextMenu`
 
-A menu in WaterUI describes what the user can do, not how a platform draws it. You write the commands once. The Apple backend realizes them as `NSMenu` and `UIMenu`. Hydrolysis draws popup and context menus itself, and hands the application menu bar to the platform's own menu bar where one exists (the main menu on macOS, a Win32 menu on Windows). The same `Command` also works in popup menus, the menu bar, context menus, and a text field's selection menu, so a shortcut or a disabled condition is declared in one place.
+A menu in WaterUI declares what the user can do, not how a platform paints it. You write the commands once. The Apple backend realizes them as `NSMenu` and `UIMenu`; Hydrolysis draws popup and context menus itself and hands the application menu bar to the platform where one exists (the main menu on macOS, a Win32 menu bar on Windows). The same `Command` works across popup menus, the application menu bar, context menus, and a text field's selection menu, so shortcuts and disabled rules stay in one place.
 
 ## A popup menu
 
-`Menu::new(label, items)` is a view. It draws a button; activating it opens the items. The items are anything implementing `MenuView`: a tuple, array, `Vec`, or `Option` of `Command`, `Button`, `Divider`, or a nested `Menu`.
+`Menu::new(label, items)` is a view that draws a trigger button and opens its items when activated. The `items` argument is anything implementing `MenuView`: a tuple, array, `Vec`, or `Option` of `Command`, `Button`, `Divider`, or a nested `Menu`.
 
 ```rust
 use waterui::prelude::*;
@@ -40,29 +40,28 @@ fn sort_menu() -> impl View {
 }
 ```
 
-Two things in that sample are worth knowing.
+`"Name".action(...)` comes from `CommandExt`, implemented for every `IntoLabel`. It returns a `Command`, not a `Button`. Use `"Name".command()` or `Command::builder(label)` when you want to construct the `CommandBuilder` explicitly.
 
-- `"Name".action(..)` comes from `CommandExt`, which is implemented for everything that is `IntoLabel`. The receiver is the label and the result is a `Command`, not a `Button`. `"Name".command()` returns a `CommandBuilder` when you prefer to spell it out, and `Command::builder(label).action(..)` is the same call without the extension trait.
-- A command's action is a handler, like a button's. It extracts what it needs from the environment, and `.state(&value)` on the command is what installs `State<T>`. Attach `.state(..)` to each command, not to the menu.
+A command's action is a handler like a button's: it extracts state from the environment, and `.state(&value)` on the command attaches local `State<T>` for that command. Attach `.state(...)` to individual commands rather than to the enclosing `Menu`.
 
-The trigger button is drawn like a `Button`: `Menu::style(ButtonStyle)` and `Menu::size(ControlSize)` change it. See [Buttons and controls](03-controls.md) for those types.
+Configure the trigger button with `Menu::style(ButtonStyle)` and `Menu::size(ControlSize)` (see [Buttons and controls](03-controls.md)).
 
-Because `Button` converts into `Command` and `MenuItem`, a button you already have can be menu content as is. The conversion keeps the label and the action and drops the button's style and size. A button that has had `.state(..)` applied is no longer a `Button` (that `.state` is the `ViewExt` method, which wraps the view), so build that row as a `Command` instead. `MenuItem` is the enum behind the items (`Command`, `Divider`, `Menu`, `Quit`, `CloseWindow`); you only name it when you build a `Vec<MenuItem>` yourself or declare `Quit` and `CloseWindow`.
+A plain `Button` converts directly into a `Command` or `MenuItem`: it keeps its label and action and drops its button style and size. Once you chain `ViewExt::state(...)` onto a `Button`, the result is a wrapper view rather than a `Button`, so build stateful rows as `Command` values instead. `MenuItem` is the enum underneath (`Command`, `Divider`, `Menu`, `Quit`, `CloseWindow`); you only name it when assembling a `Vec<MenuItem>` manually or inserting `MenuItem::Quit` and `MenuItem::CloseWindow`.
 
 ## Command options
 
-A `Command` carries more than a label and an action. Each option is a builder method:
+`Command` exposes builder methods for state, checkmarks, subtitles, destructive roles, and keyboard shortcuts:
 
-| Method | Effect |
-| --- | --- |
-| `.disabled(signal)` | Grays the command out while the `bool` signal is `true`. |
-| `.selected(signal)` | Draws a check mark while the `bool` signal is `true`. |
-| `.subtitle(string)` | Adds a secondary line under the label; takes `impl Into<Str>`. |
-| `.destructive()` | Same as `.role(CommandRole::Destructive)`; drawn in the platform's destructive style (red text on iOS, macOS and Android, the theme's error color in drawn menus). |
-| `.shortcut(Shortcut)` | Arms a keyboard chord and shows its hint in the row. |
-| `.state(&value)` | Makes `State<T>` available to the action. |
+| Method                | Effect                                                                               |
+|-----------------------|--------------------------------------------------------------------------------------|
+| `.disabled(signal)`   | Disables the command while the `bool` signal (`impl IntoSignal<bool>`) is `true`     |
+| `.selected(signal)`   | Shows a checkmark while the `bool` signal (`impl IntoSignal<bool>`) is `true`        |
+| `.subtitle(text)`     | Adds a secondary line under the label (`impl IntoText`, localized automatically)     |
+| `.destructive()`      | Shorthand for `.role(ButtonRole::Destructive)` (platform destructive styling)        |
+| `.shortcut(Shortcut)` | Arms a keyboard chord and displays its platform hint                                 |
+| `.state(&value)`      | Installs `State<T>` into the command's action environment                            |
 
-`disabled` and `selected` take `impl IntoComputed<bool>`, so pass a `Binding<bool>` or any signal and the menu updates as the value changes. A command's own `disabled` signal is OR-combined with any `.disabled(..)` scope around the view that declares it, as a control's is:
+A command's `.disabled(...)` signal combines by logical OR with any enclosing `.disabled(...)` scope on ancestor views:
 
 ```rust
 use waterui::prelude::*;
@@ -80,7 +79,7 @@ fn view_menu() -> impl View {
                 .selected(show_hidden.clone()),
             "Rename"
                 .action(|| {})
-                .shortcut(Shortcut::new(NamedKey::F2))
+                .shortcut(Shortcut::new(ShortcutNamedKey::F2))
                 .disabled(read_only.clone()),
             Divider,
             "Delete"
@@ -88,7 +87,7 @@ fn view_menu() -> impl View {
                 .action(|| {})
                 .destructive()
                 .subtitle("Cannot be undone")
-                .shortcut(Shortcut::new(NamedKey::Delete).command()),
+                .shortcut(Shortcut::new(ShortcutNamedKey::Delete).command()),
         ),
     )
 }
@@ -96,83 +95,99 @@ fn view_menu() -> impl View {
 
 ## Shortcuts
 
-`Shortcut::new(key)` takes a `char` or a `NamedKey`, and the modifier methods `.command()`, `.shift()`, `.option()` and `.control()` add to it. Letters match regardless of case, so Shift is always a separate modifier:
+`Shortcut::new(key)` accepts a `char` or a `ShortcutNamedKey`, and `.command()`, `.shift()`, `.option()`, and `.control()` add modifiers. Letters match case-insensitively, so Shift stays an explicit modifier:
 
 ```rust
 use waterui::prelude::*;
 
 let save = Shortcut::new('s').command();
 let save_as = Shortcut::new('s').command().shift();
-let delete = Shortcut::new(NamedKey::Delete).command();
+let delete = Shortcut::new(ShortcutNamedKey::Delete).command();
 
 assert!(save.modifiers().command());
 assert!(save_as.modifiers().shift());
-assert_eq!(delete.key(), &ShortcutKey::Named(NamedKey::Delete));
-assert_eq!("F5".parse::<ShortcutKey>(), Ok(ShortcutKey::Named(NamedKey::F5)));
+assert_eq!(delete.key(), &ShortcutKey::Named(ShortcutNamedKey::Delete));
+assert_eq!(
+    "F5".parse::<ShortcutKey>(),
+    Ok(ShortcutKey::Named(ShortcutNamedKey::F5))
+);
 assert!("Shift".parse::<ShortcutKey>().is_err());
 ```
 
-`ShortcutKey` is `Character(char)` or `Named(NamedKey)`. `NamedKey` is the W3C `KeyboardEvent.key` vocabulary, the same type keyboard events report (see [Keyboard input and focus](../06-advanced/09-keyboard-focus.md)). `ShortcutModifiers` is what `Shortcut::modifiers()` returns; its `command()`, `shift()`, `option()` and `control()` methods report each flag.
+`ShortcutKey` has two variants: `Character(char)` and `Named(ShortcutNamedKey)`. Unlike `NamedKey` (the full W3C `KeyboardEvent.key` vocabulary reported by keyboard events in [Keyboard input and focus](../06-advanced/09-keyboard-focus.md)), `ShortcutNamedKey` contains only keys a menu can actually arm (`F1` through `F24`, `Delete`, `Backspace`, `Enter`, `Escape`, `Tab`, arrow keys, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, and so on). Modifier keys (`Shift`, `Control`) and dead keys cannot be constructed as a `ShortcutNamedKey`. To convert a runtime `NamedKey`, use `ShortcutNamedKey::try_from(key)` or `ShortcutKey::try_from(key)`, both of which return `Result<_, InvalidShortcutKey>` (`InvalidShortcutKey` lives in `waterui::component::menu`).
 
-The command modifier is the platform's menu accelerator: Command on Apple platforms and Control elsewhere. A `Shortcut` formats itself for the platform's menu hint through `Display`, so `Shortcut::new('p').command().shift()` shows as `⇧⌘P` on Apple platforms and `Ctrl+Shift+P` elsewhere.
+Passing a control character to `Shortcut::new(char)` (such as `'\t'` or `'\n'`) is a contract violation: use `ShortcutNamedKey::Tab` or `ShortcutNamedKey::Enter` instead. `str::parse::<ShortcutKey>()` parses either a single non-control character or an armable W3C key name and returns `InvalidShortcutKey` otherwise.
 
-Keys that could never fire are refused early. `ShortcutKey::from`, and so `Shortcut::new`, panics on a control character (use the named key it stands for, such as `NamedKey::Tab`) and on `NamedKey::Unidentified`, `NamedKey::Dead`, and the modifier and lock keys. `str::parse::<ShortcutKey>()` accepts a single character or a W3C key name and returns `InvalidShortcutKey` for those same inputs, and for any other string, instead of panicking. `InvalidShortcutKey` lives in `waterui::component::menu`; it is not in the prelude. A backend whose platform menu cannot arm a key panics when it builds the item, so pick keys the platforms you target support.
+`ShortcutModifiers` (returned by `Shortcut::modifiers()`) exposes `command()`, `shift()`, `option()`, and `control()`. The `command` modifier maps to the platform's primary accelerator: Command on Apple platforms and Control elsewhere. `Shortcut` implements `Display` using the host's notation, so `Shortcut::new('p').command().shift()` formats as `⇧⌘P` on Apple and `Ctrl+Shift+P` elsewhere.
 
 ## The application menu bar
 
-`App::menu_bar` takes the top-level menus. The argument is a `MenuBarView`: a single `Menu`, a tuple, array, or `Vec` of menus, an `Option` of any of those, or a `Computed<Vec<Menu>>` for a bar that changes over time. `MenuBarView` lives in `waterui::component::menu` and comes in with the prelude.
+Attach a top-level menu bar with `App::menu_bar(...)`. Because `.menu_bar(...)` changes the application's menu-bar type parameter from `NoMenuBar` to `DeclaredMenuBar`, `app` returns `App<impl Windows, impl AppMenuBar>`. The argument implements `MenuBarView`: a single `Menu`, a tuple, array, or `Vec` of menus, an `Option`, or a `Computed<Vec<Menu<SemanticLabel>>>` for a bar that updates dynamically.
+
+### Standard menu slots and macOS assembly
+
+Tag standard top-level menus with `StandardMenu` (`File`, `Edit`, `View`, `Window`, `Help`) using `Menu::standard(slot, items)` (which uses the slot's default English title) or `.standard_menu(slot)` on `Menu::new(title, items)` (which keeps a custom or localized display title):
 
 ```rust
-use waterui::app::App;
 use waterui::prelude::*;
 
 fn root() -> impl View {
     text("Editor")
 }
 
-pub fn app(env: Environment) -> App {
+pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
     let word_wrap: Binding<bool> = binding(true);
 
-    App::new(root, env).menu_bar((
-        Menu::new(
-            "File",
-            (
-                "New"
-                    .action(|| waterui::log::info!("new document"))
-                    .shortcut(Shortcut::new('n').command()),
-                Divider,
-                MenuItem::CloseWindow,
-                MenuItem::Quit,
+    App::new(env)
+        .window(Window::new("Editor", root))
+        .menu_bar((
+            Menu::standard(
+                StandardMenu::File,
+                (
+                    "New"
+                        .action(|| waterui::log::info!("new document"))
+                        .shortcut(Shortcut::new('n').command()),
+                    Divider,
+                    MenuItem::CloseWindow,
+                    MenuItem::Quit,
+                ),
             ),
-        ),
-        Menu::new(
-            "Format",
-            "Word wrap"
-                .action(|State(flag): State<Binding<bool>>| flag.toggle())
-                .state(&word_wrap)
-                .selected(word_wrap.clone()),
-        ),
-    ))
+            Menu::standard(
+                StandardMenu::View,
+                "Word wrap"
+                    .action(|State(flag): State<Binding<bool>>| flag.toggle())
+                    .state(&word_wrap)
+                    .selected(word_wrap.clone()),
+            ),
+            Menu::new(
+                "Format",
+                "Reformat"
+                    .action(|| waterui::log::info!("reformat"))
+                    .shortcut(Shortcut::new('f').command().shift()),
+            ),
+        ))
 }
 ```
 
-Menu-bar command actions run under the application environment, not a view's. Besides a command's own `.state(&value)`, `App::state(&value)` installs state for every menu-bar command (and for `App::on_quit_request` and `App::on_terminate`), and handlers extract it the same way view handlers do.
+On macOS, backends assemble top-level menus in canonical HIG order (`App -> File -> Edit -> View -> [custom menus] -> Window -> Help`) and merge declared `Edit` and `Window` items into the system `Edit` and `Window` menus regardless of the localized display title you gave them.
+
+Menu-bar actions run under the application environment, not a view's. Alongside per-command `.state(&value)`, `App::state(&value)` makes shared state available to every menu-bar command as well as `App::on_quit_request`, `App::on_terminate`, and `App::on_phase_change`.
 
 ### Quit and Close Window
 
-`MenuItem::Quit` and `MenuItem::CloseWindow` stand for platform commands, so they carry no action. Each is drawn once, with the platform's own label and chord.
+`MenuItem::Quit` and `MenuItem::CloseWindow` are platform-owned commands and take no action closure. Each renders once with the platform's own label and accelerator:
 
-- `MenuItem::Quit` requests a cancellable termination, so `App::on_quit_request` still decides, and `App::on_terminate` runs the shutdown work. On macOS the standard application menu already carries Quit, so the item never appears in the menu bar there; it can appear in menus a window mounts.
-- `MenuItem::CloseWindow` closes the key window through the same path as its title-bar close button. A window declared without a close button ignores it. When no menu in the bar declares it, the macOS menu bar puts Close in the standard Window menu; once you declare it, it appears only where you placed it.
-- Platforms with no application quit, or windows the application cannot close (iOS, Android, the web, and hosts that own their windows), omit these items and arm no chord for them, so a portable menu can declare them unconditionally.
+- `MenuItem::Quit` triggers a cancellable quit through `waterui::app::Quit`, so `App::on_quit_request` still decides and `App::on_terminate` runs shutdown work. On macOS, the system application menu already includes Quit, so `MenuItem::Quit` never duplicates into the menu bar there (it can still appear in popup or mounted menus).
+- `MenuItem::CloseWindow` closes the key window through the same path as its title-bar close button (running `Window::on_close_request` and obeying `.closable(false)`). When no menu declares it, macOS places Close in the standard Window menu; once you declare it, it appears only where you placed it.
+- On platforms without application quit or user-closable windows (iOS, Android, web, and embedded hosts), both items are omitted with no accelerator armed, so portable menus can declare them unconditionally.
 
-Do not recreate these with a plain command. The macOS menu bar rejects a plain command bound to ⌘Q, ⌘H, or ⌥⌘H: every backend that builds a macOS menu bar panics on one when it builds the bar, at run time, because those chords belong to the standard Quit, Hide, and Hide Others items. A homemade Quit would also skip `on_quit_request` and `on_terminate`.
+Never recreate Quit, Hide, or Hide Others as plain commands bound to `⌘Q`, `⌘H`, or `⌥⌘H`. Backends building a macOS menu bar reject those chords at runtime, and a custom Quit command would bypass `on_quit_request` and `on_terminate`.
 
-⌘W, on the other hand, is not reserved. The Close Window chord is decided once for the whole application from the declared menu bar: ⌘W when no command binds it, ⇧⌘W when a command does (a tabbed app's Close Tab) and none binds ⇧⌘W, and no chord when both are bound. On Windows the menu-bar row shows Alt+F4, and Linux has no menu bar, so there the item shows only in mounted and context menus.
+`⌘W` is not reserved. WaterUI decides the Close Window shortcut once across the declared menu bar: `⌘W` when nothing else binds it, `⇧⌘W` when a command binds `⌘W` (such as Close Tab) and nothing binds `⇧⌘W`, and no chord when both are taken.
 
 ## Context menus
 
-`.context_menu(items)` from `ViewExt` attaches a menu to any view. It opens on a long press (a touch or pen hold) or a secondary click (a pointer). It accepts the same `MenuView` content as `Menu::new`, or a `ContextMenu`:
+`.context_menu(...)` from `ViewExt` attaches a menu to any view. It opens on long press (touch or pen) or secondary click (pointer). Pass any `MenuView` directly for a standard menu:
 
 ```rust
 use waterui::prelude::*;
@@ -204,12 +219,12 @@ fn note() -> impl View {
 }
 ```
 
-Pass a `ContextMenu` instead of bare items to add a preview or an accessory:
+Pass a `ContextMenu` builder when you want a custom preview or an interactive accessory view:
 
-- `.preview(view)` is shown while the menu is open, in the platform's presentation: the lifted preview of the iOS system context menu, or content inside the popover iOS uses when the menu has an accessory. Without it, the platform presents the source view itself.
-- `.accessory(view)` is an interactive view presented alongside the commands. On macOS it is a pointer-interactive row inside the `NSMenu`, so it takes no text entry or other keyboard input and its size is fixed until the menu reopens. On iOS, a menu with an accessory shows the preview, accessory, and commands together in a native popover.
+- `.preview(view)` replaces the lifted source-view snapshot while the menu is open on iOS (or sits inside the popover when an accessory is present).
+- `.accessory(view)` renders an interactive view alongside the commands. On macOS it is a pointer-interactive row inside the `NSMenu` (no keyboard text entry, fixed size while open, though `Binding`-driven updates still redraw in place); on iOS, a menu with an accessory presents the preview, accessory, and commands together in a native popover.
 
-Choosing a menu item closes the menu; acting inside the accessory does not. The accessory's environment carries `DismissContextMenu`, which a handler extracts with `Use<DismissContextMenu>`:
+Choosing a command closes the context menu automatically; clicking inside an accessory does not. The accessory environment carries `DismissContextMenu`, which handlers extract bare:
 
 ```rust
 use waterui::prelude::*;
@@ -222,18 +237,14 @@ fn message() -> impl View {
         ))
         .preview(text("Hello, in a larger preview").padding())
         .accessory(
-            button("Like").action(|Use(dismiss): Use<DismissContextMenu>| dismiss.dismiss()),
+            button("Like").action(|dismiss: DismissContextMenu| dismiss.dismiss()),
         ),
     )
 }
 ```
 
-A text field has its own menu for selected text. `field(..).selection_menu(items)` takes the same `MenuView` content, and its handlers can read the live selection; see [the selection menu section of Buttons and controls](03-controls.md#selection-menu).
-
-## Menus on each platform
-
-Menu rows stay within what each platform's native menu can render: a label, an icon, a check mark, a subtitle, a shortcut hint, and the destructive role. Put anything richer in a context menu's accessory instead of a row. The framework-wide platform tiers are in [Platforms](../01-getting-started/05-platforms.md).
+Text fields also accept `.selection_menu(items)` using the same `MenuView` content; see [Buttons and controls](03-controls.md#selection-menu).
 
 ## Where to go next
 
-Menus often sit beside window chrome; [Windows](08-windows.md) covers toolbars and window declarations. For the chords your own views handle, continue to [Keyboard input and focus](../06-advanced/09-keyboard-focus.md), and for dialogs, anchored popovers and snackbars see [Dialogs, popovers, and snackbars](10-overlays.md).
+Window toolbars and lifecycle hooks are in [Windows and the app lifecycle](08-windows.md). For in-view keyboard event handling, see [Keyboard input and focus](../06-advanced/09-keyboard-focus.md). For sheets, dialogs, popovers, and snackbars, continue to [Sheets, dialogs, popovers, and snackbars](10-overlays.md).

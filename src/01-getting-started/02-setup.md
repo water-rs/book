@@ -1,22 +1,22 @@
 # Installation and setup
 
 > **In this chapter, you will:**
-> - Install the prebuilt `water` CLI with one command
+> - Install the prebuilt `water` CLI with a single command
 > - Let `water doctor --fix` install and repair the rest of the toolchain
-> - Know which pieces the doctor cannot install for you
-> - Confirm that your simulators, emulators and devices are visible to `water`
+> - Know which pieces stay manual on each operating system
+> - Confirm that your simulators, emulators, and devices are visible to `water`
 
-A WaterUI project needs a Rust toolchain at a pinned version, a set of
-cross-compilation targets, and, per platform, an SDK: Xcode for Apple, the
-Android SDK and NDK, a JDK, system libraries on Linux, the MSVC linker on
-Windows. Installing and version-matching those by hand is where most first
-builds fail, so the CLI owns that work. You install one binary; it diagnoses
-everything else and installs what it can.
+A WaterUI build needs a recent Rust toolchain, cross-compilation targets, and a
+platform SDK: Xcode for Apple targets, the Android SDK, NDK, and JDK for
+Android, system libraries on Linux, or the MSVC linker on Windows. Matching
+those versions by hand is where most first builds break, so the CLI owns that
+work. You install one binary; `water doctor` checks the rest and installs what
+it can.
 
 ## Step 1: install the CLI
 
-The installer downloads a prebuilt `water` binary and verifies its SHA-256
-checksum before unpacking it. Nothing is compiled.
+The release installer downloads a prebuilt `water` binary and checks its
+SHA-256 digest before unpacking it. Nothing is compiled locally.
 
 ```bash
 # macOS and Linux
@@ -28,36 +28,34 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/water-rs/waterui/releas
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/water-rs/waterui/releases/download/cli-latest/waterui-cli-installer.ps1 | iex"
 ```
 
-The release builds cover Apple Silicon macOS, Linux on x86_64 and aarch64
-(glibc 2.28 or newer, plus a musl build for x86_64), and Windows on x86_64 and
-arm64. Intel Macs are not supported. Confirm the install:
+Prebuilt releases target Apple Silicon macOS, Linux on `x86_64` and `aarch64`
+(glibc 2.28 or newer, plus a musl `x86_64` build), and Windows on `x86_64` and
+`arm64`. Intel Macs are unsupported. Confirm the install:
 
 ```bash
 water --version
 ```
 
-`water update` upgrades the CLI in place, and `water update --check` reports
-the newest release without installing it. See [The Water CLI](01-cli.md) for the
-full command tour.
+`water update` upgrades the CLI in place, and `water update --check` checks for
+a newer release without modifying the binary. See
+[The water CLI](01-cli.md) for the full command reference.
 
 ## Step 2: install Rust
 
-The doctor installs the Rust toolchain only through `rustup`, so rustup is the
-one Rust piece you install yourself. Use [rustup.rs](https://rustup.rs/):
+`water doctor` manages Rust toolchains through `rustup`, so `rustup` is the one
+Rust prerequisite you install yourself from [rustup.rs](https://rustup.rs/):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Without rustup on `PATH`, the doctor cannot install, update or add targets to
-Rust, so every such repair is reported as `[manual]` and points you back to
-this step. With it, you do not install a specific Rust
-version or any target yourself. The doctor reads the floor from three places and
-enforces the highest: the CLI's own `rust-version`, your project's `Cargo.toml`,
-and the `rust-version` of the framework your project uses (the framework at
-this book's revision declares 1.99, on edition 2024). It also honors a
-`rust-toolchain.toml` pin in your project, and installs the pinned channel plus
-any `components` and `targets` the file lists.
+Without `rustup` on `PATH`, the doctor cannot install toolchains, update them,
+or add cross-compilation targets, so those checks report `[manual]` and point
+you back here. Once `rustup` is present, you do not need to pick a Rust version
+or install targets by hand. The doctor enforces the highest `rust-version`
+across the CLI, your `Cargo.toml`, and the framework itself (currently `1.100`,
+on Rust edition 2024). If your project carries a `rust-toolchain.toml`, the
+doctor honors that pin and installs its channel, `components`, and `targets`.
 
 ## Step 3: run the doctor
 
@@ -65,39 +63,38 @@ any `components` and `targets` the file lists.
 water doctor
 ```
 
-The doctor prints a heading per group, with the items under it:
+The report groups checks under eight headings:
 
 | Group | What it covers |
 | --- | --- |
-| Rust toolchain | rustup, the active toolchain and its version floor |
+| Rust toolchain | `rustup`, the active toolchain, and its minimum version floor |
 | Host tools | `git`, a C toolchain on Linux, long-path support on Windows |
-| Apple (iOS, macOS) | Xcode, SDKs, simulators, the Apple Rust targets, the Metal Toolchain |
-| Hydrolysis (desktop, web) | Linux system packages, MSVC, DXC and ARM64 LLVM on Windows, `spirv-opt`, the `wasm32` target, `wasm-pack`, and the web package manager your `Water.toml` declares |
-| WinUI | The experimental WinUI backend's prerequisites, on Windows |
-| GTK4 | The experimental GTK4 backend's libraries, on Linux |
-| Android | SDK, platform-tools, platforms, build-tools, NDK, Rust targets, run targets, CMake, JDK, Kotlin |
-| Build helpers | `sccache`, `cargo-nextest` |
+| Apple (iOS, macOS) | Xcode, SDKs, simulators, Apple Rust targets, and the Metal Toolchain |
+| Hydrolysis (desktop, web) | Linux system packages, MSVC, DXC and ARM64 LLVM on Windows, `spirv-opt`, the `wasm32` target, `wasm-pack`, and the web package manager declared in `Water.toml` |
+| WinUI | Prerequisites for the experimental WinUI backend on Windows |
+| GTK4 | Development libraries for the experimental GTK4 backend on Linux |
+| Android | SDK, platform-tools, platforms, build-tools, NDK, Rust targets, run targets, CMake, JDK, and Kotlin |
+| Build helpers | `stow` and `cargo-nextest` |
 
-Each item is reported as passing, `[fixable]`, `[manual]`, or skipped. A
-`[fixable]` item has an installer behind it; a `[manual]` item prints the step
-only you can take. Skipped items do not apply to your host, such as the Apple
-group on Linux.
+Each item reports as passing, `[fixable]`, `[manual]`, or skipped. A
+`[fixable]` item has an automated installer behind it; a `[manual]` item prints
+the step you must take yourself. Skipped items do not apply to the current
+host, such as the Apple group on Linux.
 
-### Run it inside your project
+### Run it inside a project
 
-Which groups count as required depends on where you run the command. Inside a
-project (a directory with a `Water.toml`), every backend and platform is in
-scope, because the CLI can build your project for any of them; a group that
-does not apply to your host still reports its items as skipped. Outside a
-project, only the backends your host builds for are required: Hydrolysis (its
-web pieces included) on every host, Apple on macOS, WinUI on Windows and GTK4
-on Linux. Android is a cross-compiled platform, so outside a project its group
-is marked `(optional)` and its missing pieces print as hints that do not fail
-the run.
+Scope changes depending on your working directory. Inside a project directory
+(one with a `Water.toml`), every backend and platform is in scope, because the
+CLI can build that project for any of them; host-inapplicable items still show
+as skipped. Outside a project, only the backends your current machine builds
+for are required: Hydrolysis (including web) on every host, Apple on macOS,
+WinUI on Windows, and GTK4 on Linux. Because Android is cross-compiled, outside
+a project its group is labeled `(optional)` and missing items print as hints
+that do not fail the check.
 
-So the first time through, create a project first (see [Your first
-app](03-first-app.md)), then run `water doctor` from inside it to check
-everything it needs.
+On a first setup, scaffold a project first (see
+[Your first app](03-first-app.md)), then run `water doctor` inside it to check
+everything that project needs.
 
 ### Fix what is fixable
 
@@ -105,132 +102,130 @@ everything it needs.
 water doctor --fix
 ```
 
-The doctor installs each fixable item, re-runs the diagnosis, and repeats for up
-to three passes, because one fix can unblock another. A failed install does not
-stop the others; it is reported and left out of the retry set. Interactive runs
-ask before each install, and `--yes` answers yes to every prompt. On CI or any
-non-interactive shell, installs run without asking, except those that modify
-the machine outside `~/.water`: the doctor states what it will change and skips
-them unless you add `--yes`.
+The doctor installs each fixable item, re-runs diagnostics, and repeats for up
+to three passes because one fix often unblocks another. If one install fails,
+it is recorded and removed from the retry set while the remaining installs
+continue. Interactive runs prompt before each install; `--yes` accepts every
+prompt. In CI or other non-interactive shells, installs inside `~/.water` run
+automatically, while installs that modify the system outside `~/.water` are
+skipped unless you pass `--yes`:
 
 ```bash
 water doctor --fix --yes
 ```
 
-`--json` is a global flag; `water --json doctor` emits one record per item for
-scripts.
+Pass the global `--json` flag (`water --json doctor`) to emit one JSON record
+per check item.
 
 ## What the doctor installs
 
 ### On every host
 
-- **The Rust toolchain.** `rustup default`, `rustup toolchain install` or
-  `rustup update` as needed to meet the floor or the project pin, plus the
-  targets and components the build requires.
-- **Apple Rust targets** on macOS: `aarch64-apple-ios`,
-  `aarch64-apple-ios-sim` and `aarch64-apple-ios-macabi`, the Mac Catalyst
-  target that `water preview --platform ios` builds for. Apple support is ARM64-only. Intel macOS and Intel
-  iOS simulator targets are retired and are neither installed nor accepted.
-- **`sccache`**, the compile cache, at 0.9.0 or newer. It installs through
-  Homebrew on macOS or winget on Windows when either is present; otherwise, and
-  always on Linux, the doctor unpacks a pinned, checksum-verified release under
-  `~/.water/tools`, so it needs no package manager.
-- **`cargo-nextest`**, which `water bench` uses, through `cargo binstall` when
-  you have it and `cargo install --locked` otherwise.
-- **For the web backend**: the `wasm32-unknown-unknown` target and `wasm-pack`
-  (installed with `cargo install --locked wasm-pack`). When your `Water.toml`
-  has a `[web]` section, the doctor also checks the JavaScript package manager
-  it declares: it installs bun or pnpm with their official install scripts and
-  enables yarn through `corepack`. npm ships with Node.js, so a missing npm
-  stays manual.
+For Rust, the doctor runs `rustup default`, `rustup toolchain install`, or
+`rustup update` to satisfy the version floor or `rust-toolchain.toml` pin, and
+adds required targets and components. On macOS that includes the ARM64 Apple
+targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, and
+`aarch64-apple-ios-macabi`); Intel macOS and Intel iOS simulator targets are
+retired and are neither installed nor accepted.
+
+For build speed and testing, the doctor installs
+[`stow`](https://github.com/water-rs/stow) and `cargo-nextest`:
+
+- `stow` is the signed public prebuilt cache and shared copy-on-write local
+  compilation cache for Rust and C/C++. When missing, the doctor runs the
+  official `stow-cli` release installer (`curl`/`wget` on Unix, PowerShell on
+  Windows) and wires Cargo via `stow setup --yes --no-install-skill`. If `stow`
+  is already installed but not wired into `$CARGO_HOME/config.toml`, the doctor
+  runs `stow setup` alone. Disable `stow` for one command with
+  `WATERUI_DISABLE_STOW=1`.
+- `cargo-nextest` runs `water bench` and UI test suites. It installs via
+  `cargo binstall` when available, or `cargo install --locked` otherwise.
+
+For web builds, the doctor adds the `wasm32-unknown-unknown` target and installs
+`wasm-pack` (`cargo install --locked wasm-pack`). When `Water.toml` has a
+`[web]` section, it also checks the declared JavaScript package manager,
+installing `bun` or `pnpm` via their official installers or enabling `yarn`
+through `corepack`. Because `npm` ships with Node.js, a missing `npm` stays
+`[manual]`.
 
 ### macOS
 
-You install Xcode yourself: from the Mac App Store, then selected with
-`xcode-select`. The Apple backend's deployment floor is iOS 26 and macOS 26, so
-you need **Xcode 26 or newer**. The doctor cannot install Xcode, and its report
-for the Xcode, iOS SDK, iOS Simulator SDK, macOS SDK and iOS Simulators items is
-`[manual]` until you do. You also download a missing iOS simulator runtime
-yourself, in Xcode under **Settings > Platforms**.
+Install Xcode yourself from the Mac App Store or Apple Developer site, then
+select it with `xcode-select`. The Apple backend targets macOS 26.0 and iOS
+26.0 (or 27.0 for apps bundling a web frontend with `include_web!`), so you
+need Xcode 26 or newer. Until Xcode is installed, the Xcode, iOS SDK, iOS
+Simulator SDK, macOS SDK, and iOS Simulators checks stay `[manual]`. Download
+iOS simulator runtimes inside Xcode under Settings > Platforms.
 
-The doctor does install the **Metal Toolchain**, the separately downloaded Xcode
-component that the engine's shader build needs, with
-`xcodebuild -downloadComponent MetalToolchain`. The component lands inside the
-Xcode application, so on a non-interactive run it needs `--yes`.
+The doctor does install the Metal Toolchain (the separate Xcode component
+needed to compile Cherenkov shaders) via
+`xcodebuild -downloadComponent MetalToolchain`. Because it writes inside the
+Xcode application bundle, non-interactive runs require `--yes`.
 
-Homebrew is the doctor's package manager on macOS. Android Studio, a JDK, CMake
-and `spirv-opt` install through it, so with no Homebrew those items become
-`[manual]`.
+Homebrew is the doctor's package manager on macOS. Android Studio, a JDK,
+CMake, and `spirv-opt` install through it, so without Homebrew those items
+become `[manual]`.
 
 ### Android
 
-The doctor installs, in dependency order:
+The doctor installs Android pieces in dependency order:
 
-1. **The Android SDK root.** On macOS it installs Android Studio through
-   Homebrew, on Windows through winget. On Linux it installs the command-line
-   tools into the SDK directory that `ANDROID_SDK_ROOT` or `ANDROID_HOME` names,
-   and into `~/Android/Sdk` when neither is set.
-2. **Platform-tools (`adb`), SDK platforms, build-tools and the NDK** through
-   `sdkmanager`. The NDK version is pinned by the CLI (29.0.14206865 at this
-   revision). Until the SDK item passes, these show as blocked, and the "Android
-   Run Targets" item stays blocked until `adb` is installed; the `--fix` loop
-   re-diagnoses after each pass, so they resolve on the next one.
-3. **The Android Rust targets** through rustup.
-4. **A JDK 21**: Homebrew on macOS, winget or a pinned Temurin archive under
-   `~/.water/tools` on Windows, and your distribution's package manager on
-   Linux.
-5. **CMake and Kotlin**, which the Android build uses.
+1. The Android SDK root: Android Studio via Homebrew on macOS or winget on
+   Windows, or command-line tools on Linux into `ANDROID_SDK_ROOT`,
+   `ANDROID_HOME`, or `~/Android/Sdk`.
+2. Platform-tools (`adb`), SDK platforms, build-tools, and the NDK through
+   `sdkmanager`. The CLI pins the NDK (`29.0.14206865` at this revision),
+   requires Android API 33 or newer (API 34 with the `hwui` painter), and builds
+   with Gradle 9.7.1 (whose wrapper jar is downloaded lazily and SHA-256
+   verified on the first run). Until the SDK passes, downstream Android checks
+   show as blocked; later `--fix` passes resolve them once the SDK is in place.
+3. Android Rust targets through `rustup`.
+4. JDK 21: Homebrew on macOS, winget or a pinned Temurin archive under
+   `~/.water/tools` on Windows, or your distribution's package manager on Linux.
+5. CMake and Kotlin for the Android build.
 
-One thing is still yours: **the doctor does not create an emulator.** The
-"Android Run Targets" item passes when a device is connected or at least one AVD
-exists, and otherwise tells you to connect a device or create an AVD. Create
-one in Android Studio's Device Manager or with `avdmanager`, or plug in a phone
-with USB debugging enabled.
+The doctor never creates an emulator for you. The "Android Run Targets" check
+passes when a physical device is attached with USB debugging enabled or at
+least one AVD exists. Create an AVD in Android Studio's Device Manager or with
+`avdmanager`.
 
 ### Linux
 
-The doctor detects your package manager (apt, dnf, pacman, zypper or apk),
-works out which of the desktop build's system libraries are missing, and
-installs them with the right command for your distribution, through `sudo` when
-it is available. It also checks that `cc` and `ld` exist, since rustc links
-through them. Run `water doctor` first to see the exact package list and command
-it would run, and `--fix` to run it. You never type the package list yourself.
+The doctor detects your package manager (`apt`, `dnf`, `pacman`, `zypper`, or
+`apk`), checks which desktop development libraries are missing, and installs
+them with `sudo` when available. It also verifies that `cc` and `ld` are on
+`PATH` so `rustc` can link. Run `water doctor` first to inspect the exact
+package list and command, then `water doctor --fix` to apply it.
 
-The package list includes the GTK4 development libraries, because the doctor
-also probes the experimental GTK4 backend (Tier 3). Its group counts as required
-on Linux, both inside a project and outside one, even though the supported Linux
-desktop path is Hydrolysis. See [Platforms](05-platforms.md) for support tiers.
+That package list includes the GTK4 development libraries because the doctor
+checks the experimental GTK4 backend (Tier 3) on Linux even though Hydrolysis
+is the mainline Linux renderer. See [Platforms and backends](05-platforms.md).
 
 ### Windows
 
-- **MSVC C++ build tools**, for `link.exe`. This is a system-wide install of the
-  Visual Studio Build Tools C++ workload: a large download that needs
-  administrator rights, which is why the doctor asks for `--yes` outside an
-  interactive shell.
-- **DXC**, the DirectX shader compiler, unpacked into `~/.water/tools`.
-- **Long-path support**, a machine setting that checkouts nested in the build
-  cache require. The fix is an elevated registry write, so expect a UAC prompt,
-  and it too needs `--yes` on a non-interactive run.
-- **LLVM tools on Windows ARM64**, needed by native assembly dependencies,
-  through winget or the LLVM MSI installer. The MSI writes outside `~/.water`,
-  so it follows the same `--yes` rule.
+| Piece | How `water doctor --fix` handles it |
+| --- | --- |
+| MSVC C++ build tools (`link.exe`) | Installs the Visual Studio Build Tools C++ workload (~2 GB download, ~6 GB installed, administrator rights required; needs `--yes` when non-interactive). |
+| DirectX Shader Compiler (`dxc`) | Unpacks a pinned release into `~/.water/tools`. |
+| Long-path support | Enables Windows long paths via an elevated registry write (triggers a UAC prompt; needs `--yes` when non-interactive) so deep build-cache paths succeed. |
+| Windows ARM64 LLVM tools | Required on Windows ARM64 hosts by native assembly dependencies; installs via winget or the LLVM MSI (needs `--yes` when non-interactive). |
 
-Windows does not support dynamic linking, so development builds link statically
-there. See [Platforms](05-platforms.md) for what runs there.
+Windows builds link statically because Windows does not support dynamic
+linking.
 
 ## What stays manual
 
 | Piece | Why |
 | --- | --- |
-| rustup | The doctor repairs toolchains through rustup but never installs or reinstalls it, and never edits shell profiles |
-| Xcode | Only the App Store or Apple Developer site supplies it |
-| iOS simulator runtimes | Downloaded in Xcode Settings |
-| An Android emulator (AVD) or device | A hardware or personal choice |
-| Homebrew, winget | The doctor uses them; it does not bootstrap them |
-| `spirv-opt` on Windows | No package exists for winget; the doctor prints the MSYS2 route instead |
+| `rustup` | The doctor repairs toolchains through `rustup` but never installs it or edits shell profiles |
+| Xcode | Supplied only through the Mac App Store or Apple Developer site |
+| iOS simulator runtimes | Downloaded inside Xcode under Settings > Platforms |
+| Android emulator (AVD) or phone | Hardware or device-profile choice |
+| Homebrew, winget | Used by the doctor when present, never bootstrapped by it |
+| `spirv-opt` on Windows | Not packaged in winget; the doctor prints MSYS2 instructions instead |
 
-When the only items left are manual, `water doctor --fix` says nothing is
-fixable automatically and the report tells you what to do for each.
+When only manual items remain, `water doctor --fix` reports that nothing is
+automatically fixable and prints the manual steps for each item.
 
 ## Step 4: list your devices
 
@@ -238,48 +233,47 @@ fixable automatically and the report tells you what to do for each.
 water devices
 ```
 
-`water devices` prints a section per platform. An iOS section lists paired
-physical devices and simulators; the Android section lists AVDs and connected
-phones; macOS always lists the current machine. A filled circle marks a booted
-simulator or emulator and a reachable device. An open circle marks a simulator
-or AVD that is shut down, which `water run` boots, or a paired iPhone that is
-not reachable right now.
+`water devices` prints a section per platform: paired iOS devices and
+simulators, Android AVDs and connected phones, and the local macOS machine. A
+filled circle marks a booted simulator/emulator or reachable device; an open
+circle marks a shut-down simulator or AVD (which `water run` boots for you) or
+an unreachable paired iPhone.
 
 ```bash
 water devices --platform ios      # iOS devices and simulators
 water devices --platform android  # AVDs and connected phones
 water devices --platform macos    # the current machine
-water --json devices              # machine-readable
+water --json devices              # machine-readable output
 ```
 
-Without `--platform` (`-p`), `water devices` scans iOS and Android together, so
-it needs both `adb` and Xcode's `simctl`: on a Mac without the Android SDK, or on
-Linux or Windows, it stops with an error. Pass the one platform you have there.
-Pass the name or identifier it prints to `water run --device <id>`.
+Without `--platform` (`-p`), `water devices` queries both `adb` and Xcode's
+`simctl`. On a Mac without the Android SDK, or on Linux or Windows, pass
+`--platform` for the target you have installed. Pass any printed name or ID to
+`water run --device <id>`.
 
-## Step 5: editor setup
+## Step 5: editor setup and lints
 
-Any editor with Rust support works. For Visual Studio Code, install
+Any Rust-aware editor works. For VS Code, install
 [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
 and
 [Even Better TOML](https://marketplace.visualstudio.com/items?itemName=tamasfe.even-better-toml)
-for `Cargo.toml` and `Water.toml`. RustRover, Zed and Helix work too.
+for `Cargo.toml` and `Water.toml`. RustRover, Zed, and Helix work out of the
+box.
+
+For catching WaterUI-specific mistakes that `rustc` and `clippy` cannot see
+(such as calling `.snapshot()` inside a view body, using `watch` over a
+collection, or bypassing localization with `format!`), you can add
+[`water-rs/lints`](https://github.com/water-rs/lints) via `cargo-dylint`.
 
 ## Troubleshooting
 
-**`water: command not found`**: the installer puts the binary in your cargo bin
-directory. Add `$HOME/.cargo/bin` to `PATH` and open a new shell.
-
-**The Rust item stays `[manual]`**: rustup is missing or its `cargo` and `rustc`
-proxies are not on `PATH`. The doctor does not repair either; go back to Step 2.
-
-**An Android item says "Blocked"**: the Android SDK item (or, for "Android Run
-Targets", platform-tools) has not passed yet. If `water doctor --fix` ran out of
-passes before reaching it, run it again.
-
-**No iOS simulators**: download a runtime in Xcode under **Settings > Platforms**.
-
-## Next steps
+| Symptom | Fix |
+| --- | --- |
+| `water: command not found` | The installer puts `water` in your Cargo bin directory. Add `$HOME/.cargo/bin` to `PATH` and open a new shell. |
+| Rust stays `[manual]` | `rustup` is missing or its `cargo` and `rustc` proxies are not on `PATH`. Return to Step 2. |
+| An Android item shows "Blocked" | The Android SDK or platform-tools (`adb`) has not passed yet. Re-run `water doctor --fix` if it hit the three-pass limit before reaching it. |
+| No iOS simulators | Download a simulator runtime in Xcode under Settings > Platforms. |
 
 Continue to [Your first app](03-first-app.md) to create a project and run it,
-then come back and run `water doctor` inside it.
+then run `water doctor` inside the project directory to confirm every check
+passes.

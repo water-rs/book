@@ -1,48 +1,50 @@
 # The Environment
 
 > **In this chapter, you will:**
-> - Store and read values in WaterUI's type-indexed dependency injection container
-> - Reach shared configuration from any view with `use_env`, extractors and action handlers
-> - Scope a value or a plugin to one subtree with `.with()` and `.install()`
-> - Override the app's theme tokens with `Theme` and `ColorSettings`
-> - Replace how a built-in component renders with hooks and plugins
+> - Store and read typed values in `Environment`, WaterUI's overlay-chained dependency container
+> - Extract services and state from views and handlers with `#[state]`, `State<T>`, and `use_env`
+> - Scope values, state, and plugins to a subtree with `.with(...)`, `.state(...)`, and `.install(...)`
+> - Understand causal host environment assembly, `SystemColorScheme`, and partial overrides through `Theme` and `ColorSettings`
+> - Separate environment plugins from subtree rendering hooks (`.hooks(...)` and `.button_style(...)`)
 
 A deeply nested button needs the current theme. A form field needs the locale. A detail screen needs the API client. Threading all of that through every view function's parameter list does not scale.
 
-`Environment` is the alternative: a type-indexed container that flows down the view tree automatically. Every view receives one in `body()`, every view can read from it, and any view can extend it for its own descendants. If you know React Context or SwiftUI's `@Environment`, this is the same idea with Rust's type as the key.
+`Environment` solves this with a type-indexed container that flows down the view tree. Every view receives `&Environment` in `body()`, any view or handler can extract values from it, and any subtree can override a value for its own descendants. If you know React Context or SwiftUI's `@Environment`, this is the same pattern with Rust's `TypeId` as the key.
 
 ## How it works
 
-Each type holds at most one visible value, so there are no string keys and no registration step: the type *is* the key. Inserting the same type twice replaces the earlier value; if one type genuinely needs several roles, see [`Store`](#several-values-of-one-type-with-store).
+Each type holds at most one visible value at the top of the lookup chain, so there are no string keys and no registration step. Inserting the same type with `insert` or `with` replaces earlier entries of that type; overlaying with `extending` layers a nearer value while keeping older entries accessible by position. If one type genuinely needs several named roles, see [`Store`](#several-values-of-one-type-with-store).
 
-Internally the container is a structurally shared overlay chain. Cloning an `Environment` is an `Rc` bump and `extending` is an O(1) overlay rather than a map copy, which is why every view can afford to extend it. Because of the `Rc`, an `Environment` stays on the UI thread.
+Internally, `Environment` is a structurally shared overlay chain backed by `Rc`. Cloning an `Environment` bumps a reference count, and `extending` creates an O(1) overlay without copying the underlying map, which is why per-view overrides stay cheap. Because of `Rc`, an `Environment` stays on the UI thread.
 
 ## Seeding an environment
 
-The runtime hands your crate an `Environment` in `app(env)`. Put your services in it before building the `App`:
+The runtime passes an assembled `Environment` into your `app(env)` entry point. Seed application services on `App` with `App::state(&value)` (for extractable `#[state]` and `State<T>` values) or on `env` directly before constructing `App`:
 
 ```rust
-use waterui::app::App;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
 
 fn root() -> impl View {
     "Hello, WaterUI!"
 }
 
-pub fn app(mut env: Environment) -> App {
-    env.insert(ApiClient {
-        base_url: String::from("https://crates.io/api/v1"),
-    });
-    App::new(root, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    let client = ApiClient {
+        base_url: Str::from("https://crates.io/api/v1"),
+    };
+    App::new(env)
+        .state(&client)
+        .window(Window::new("Home", root))
 }
 ```
 
-`Environment` has two in-place writers and one non-mutating one:
+`Environment` provides three ways to add values:
 
 ```rust
 use waterui::prelude::*;
@@ -50,10 +52,13 @@ use waterui::prelude::*;
 fn seed() -> Environment {
     let mut env = Environment::new();
 
-    env.insert(String::from("hello"));     // in place
-    env.with(42_i32).with(true);           // in place, returns &mut Self so it chains
+    // `insert` mutates in place and replaces any earlier entry of the same type.
+    env.insert(String::from("hello"));
 
-    // `extending` leaves `env` untouched and returns an overlay on top of it.
+    // `with` consumes `self` and returns the modified Environment for chaining.
+    let env = env.with(42_i32).with(true);
+
+    // `extending` borrows `&self` and returns an O(1) overlay without mutating `env`.
     let scoped = env.extending(3.5_f64);
     assert!(env.get::<f64>().is_none());
     assert_eq!(scoped.get::<f64>(), Some(&3.5));
@@ -75,17 +80,17 @@ fn inspect(env: &mut Environment) {
     // `get` returns None when the type is absent.
     let _maybe: Option<&Settings> = env.get::<Settings>();
 
-    // `get_or_insert_with` inserts the default on first use.
+    // `get_or_insert_with` inserts the default on first access.
     let settings = env.get_or_insert_with(Settings::default);
     let _verbose = settings.verbose;
 
-    // `remove` also hides a value inherited from a parent overlay.
+    // `remove` hides values inherited from parent overlays as well.
     env.remove::<Settings>();
     assert!(env.get::<Settings>().is_none());
 }
 ```
 
-`get_nth(index)` counts visible values of one type from the nearest overlay outwards, and `get_nth(0)` always agrees with `get`. Action handlers use it to give repeated `State<T>` parameters positional meaning:
+`get_nth(index)` counts visible overlaid values of one type from the nearest overlay outwards, and `get_nth(0)` always matches `get`. Action handlers rely on this to bind repeated `State<T>` parameters positionally:
 
 ```rust
 use waterui::prelude::*;
@@ -102,11 +107,11 @@ fn layered() {
 }
 ```
 
-`env.layered_on(&parent)` replays this environment's overlays on top of `parent`, preserving repeated same-typed entries instead of collapsing them. Hydrolysis uses it to put your environment over its default tokens; you rarely call it yourself.
+`env.layered_on(&parent)` replays one environment's overlays on top of another while preserving repeated same-typed entries. Backends use it during environment assembly; application code rarely calls it directly.
 
 ### Several values of one type with `Store`
 
-`Store<K, V>` pairs a value with a zero-sized marker type `K`, so one `V` can appear in several roles. `store` consumes the environment and returns it; `query` reads a role back:
+`Store<K, V>` pairs a value with a zero-sized marker type `K`, letting one `V` occupy several distinct slots. `store` consumes and returns the environment; `query` reads a slot back:
 
 ```rust
 use waterui::prelude::*;
@@ -127,68 +132,63 @@ fn roles() {
 
 ## Reaching the environment from a view
 
-### Extractors
+### Extractors and `#[state]`
 
-A type can be pulled out of an environment when it implements `Extractor`. The same trait serves `use_env` parameters and action handler parameters. Several implementations exist already:
+Types implement `Extractor` (`waterui::extract::Extractor`) to be pulled from an `Environment` by both `use_env` and action handlers:
 
 | Extractor | Behavior |
 |-----------|----------|
-| `Use<T>` | Clones a `T` stored in the environment; fails if absent |
-| `State<T>` | Clones a value installed with `ViewExt::state` or `App::state` |
-| `Environment` | Clones the whole environment |
-| `Option<E: Extractor>` | Turns an extraction failure into `None` |
-| `(A, B, ...)` | Extracts each element, up to 8-tuples |
+| `#[state]` owned type `T` | Implements `Extractor` on your own `Clone` type over the `State<T>` channel, so you write `client: ApiClient` bare in signatures. |
+| `State<T>` | Clones a foreign `Clone` type (`Binding<T>`, `u32`, `Rc<...>`) installed via `.state(&value)`, `App::state(&value)`, or `State(value)`. |
+| `Environment` | Clones the entire environment. |
+| `Option<E: Extractor>` | Turns a missing extraction into `None`. |
+| `(A, B, ...)` | Combines up to eight extractors in one tuple. |
+| Built-in context extractors | Types such as `SystemColorScheme`, `Dismiss`, `SnackbarManager`, `AccessibilityAnnouncer`, `Navigator<Route>`, and `DynamicHandler<V>`. |
 
-For a `Clone` type you own and install directly with `insert`, `impl_extractor!` writes the `Extractor` impl, so the type can be named as a parameter without the `Use` wrapper:
+Mark an owned `Clone` struct with `#[state]` (in `waterui::prelude::*`):
 
 ```rust
-use waterui::impl_extractor;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
-
-impl_extractor!(ApiClient);
 ```
 
-The `#[state]` attribute does the same job for a type installed through `.state(&value)` instead of `insert`; [Modifiers](04-modifiers.md) covers `.state(&value)` and [Controls](../03-ui/03-controls.md#owned-state-types-with-state) covers `#[state]`.
+Both `#[state]` types and `State<T>` wrappers read from the `State<T>` channel populated by `.state(&value)` or `App::state(&value)`. A plain `env.insert(client)` without `State(...)` does not satisfy a `#[state]` or `State<T>` extractor, which keeps raw environment slots from colliding with injected state.
 
 ### `use_env`
 
-`use_env` builds a view from extracted values. The closure runs once, when the renderer evaluates the view's body, not again on later state changes:
+`use_env` (`waterui::env::use_env`) builds a view from extracted values. Its closure runs once when the renderer evaluates the view's `body()`, not again on subsequent state updates (so pass reactive signals through the returned view rather than snapshotting them inside `use_env`):
 
 ```rust
 use waterui::env::use_env;
-use waterui::impl_extractor;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
-
-impl_extractor!(ApiClient);
 
 fn endpoint() -> impl View {
     use_env(|client: ApiClient| text(client.base_url))
 }
 ```
 
-Extraction is fail-fast. When the value is missing, the closure does not run: a debug build panics with a message naming the type, and a release build logs the failure through `tracing` and renders nothing. Take `Option<E>` when absence is legitimate, and a tuple to read several values at once:
+Extraction is fail-fast. When a required value is absent, the closure does not run: a debug build panics naming the missing type, and a release build logs the contract violation through `tracing` and renders nothing. Wrap the extractor in `Option<E>` when absence is valid, and use a tuple to extract several values at once:
 
 ```rust
 use waterui::env::use_env;
-use waterui::impl_extractor;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
-
-impl_extractor!(ApiClient);
 
 fn endpoint_or_placeholder() -> impl View {
     use_env(|client: Option<ApiClient>| match client {
@@ -198,7 +198,7 @@ fn endpoint_or_placeholder() -> impl View {
 }
 
 fn endpoint_with_retries() -> impl View {
-    use_env(|(client, Use(retries)): (ApiClient, Use<u32>)| {
+    use_env(|(client, State(retries)): (ApiClient, State<u32>)| {
         text(format!("{} (retries: {retries})", client.base_url))
     })
 }
@@ -206,18 +206,16 @@ fn endpoint_with_retries() -> impl View {
 
 ### From an action handler
 
-Handlers take the same extractors as parameters, so a button can reach a service without capturing it:
+Handlers accept the same extractors as parameters, so a button reaches injected state without capturing clones in a closure:
 
 ```rust
-use waterui::impl_extractor;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
-
-impl_extractor!(ApiClient);
 
 fn send_button() -> impl View {
     button("Send").action(|client: ApiClient| {
@@ -226,23 +224,21 @@ fn send_button() -> impl View {
 }
 ```
 
-A handler runs under the environment of the view that owns it, so the value has to be installed on that view or one of its ancestors.
+A handler resolves its parameters against the environment of the view that owns it, so the value must be installed on that view (via `.state(&value)`), an ancestor, or `App::state(&value)`. See [Controls](../03-ui/03-controls.md) for positional binding of repeated state types.
 
-### Scoping a value to a subtree
+### Scoping values to a subtree
 
-`ViewExt::with` injects a value for a view and everything below it, and the free function `waterui::env::with` does the same without the method syntax. The value shadows an inherited one of the same type for that subtree only:
+Use `.state(&value)` to scope an extractable `#[state]` or `State<T>` value to one subtree, and `.with(value)` (or the free function `waterui::env::with`) to scope a direct environment entry such as `LayoutDirection` or a custom environment marker. Each shadows any inherited entry of the same type for that subtree only:
 
 ```rust
 use waterui::env::{use_env, with};
-use waterui::impl_extractor;
 use waterui::prelude::*;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient {
-    base_url: String,
+    base_url: Str,
 }
-
-impl_extractor!(ApiClient);
 
 fn endpoint() -> impl View {
     use_env(|client: ApiClient| text(client.base_url))
@@ -250,21 +246,21 @@ fn endpoint() -> impl View {
 
 fn staging_panel() -> impl View {
     let staging = ApiClient {
-        base_url: String::from("https://staging.crates.io/api/v1"),
+        base_url: Str::from("https://staging.crates.io/api/v1"),
     };
-    endpoint().with(staging)
+    endpoint().state(&staging)
 }
 
-fn production_panel(production: ApiClient) -> impl View {
-    with(endpoint(), production)
+fn rtl_panel(production: ApiClient) -> impl View {
+    with(endpoint().state(&production), LayoutDirection::RightToLeft)
 }
 ```
 
-`ViewExt::install` is the same operation for a [plugin](#plugins), described below.
+`ViewExt::install` scopes a [plugin](#plugins) to a subtree in the same way.
 
-## Theme tokens
+## Theme tokens, `SystemColorScheme`, and host assembly
 
-Colors and fonts that follow the platform are environment values too. The color slots (`Background`, `Foreground`, `Accent`, and the rest listed in `waterui::theme::color`) and the font slots are signals stored in the environment, and a view reads one by naming the token:
+Platform-adaptive colors and fonts live in the environment as reactive signals. Color slots (`Background`, `Surface`, `Foreground`, `MutedForeground`, `Accent`, `Error`, and the rest in `waterui::theme::color`) and font slots (`waterui::text::font`) resolve automatically when passed to modifiers:
 
 ```rust
 use waterui::prelude::*;
@@ -277,16 +273,42 @@ fn themed() -> impl View {
 }
 ```
 
-**Theme tokens are always installed by the runtimes.** Each runtime builds the environment your view runs in with the color slots, the color scheme and the font slots already present: the Apple backend installs them from the platform's current appearance, Hydrolysis installs the framework's default palette and type scale and then layers a style package over it, and the offscreen test harness installs the same defaults. You never install a theme just to make `Foreground` resolve. Anything you install wins on both mainline backends: the Apple backend fills the environment before it calls `app(env)`, and Hydrolysis orders framework defaults, then the style package, then your own environment.
+Hosts assemble the environment in causal top-down order before calling `app(env)`. Every runtime (Apple, Hydrolysis on desktop/mobile/web, and the offscreen test harness) builds the base environment in layers:
 
-The failure mode only appears when you build an `Environment::new()` yourself and mount it without a runtime. Resolving a color slot nobody installed is a contract violation: a debug build panics with `WaterUI color token ... is not installed in the environment`, and a release build logs the error and resolves opaque black.
+1. Host platform signals and services (`SystemColorScheme`, `ReduceMotion`, window registries, resource context).
+2. Framework baseline derivations (`ColorScheme` initially tracking `SystemColorScheme`, all 18 color slot derivations, `Scrim`, `FontSettings::default_scale()`, and default control styles).
+3. The active style's tokens (on Hydrolysis, the chosen style package such as Material 3 or Glass; on Apple, live AppKit/UIKit system appearance colors).
+
+When `app(env)` runs, `current_color_scheme(&env)`, `system_color_scheme(&env)`, `SystemColorScheme`, and every color and font slot already resolve. You never need to install a theme just to make `Foreground` work, and any override you install in `app(env)` wins over the host defaults.
+
+A missing-token failure only occurs if you construct a bare `Environment::new()` by hand and resolve a token without a runtime: debug builds panic naming the missing slot, and release builds log the contract violation and fall back to opaque black (or `ColorScheme::Light`).
+
+### Active scheme vs. `SystemColorScheme`
+
+`waterui::theme::current_color_scheme(&env)` returns the active `Computed<ColorScheme>` for the current subtree, while `waterui::theme::system_color_scheme(&env)` returns the host OS's live appearance signal. `Theme::color_scheme(...)` and static styles update `current_color_scheme`, never `SystemColorScheme`.
+
+`SystemColorScheme` is in `waterui::prelude::*` and implements both `Extractor` and `Signal<Output = ColorScheme>`, so views and handlers can observe the OS setting even inside a subtree pinned to dark mode:
+
+```rust
+use waterui::env::use_env;
+use waterui::prelude::*;
+
+fn os_appearance_label() -> impl View {
+    use_env(|system: SystemColorScheme| {
+        let label = system.map(|scheme| match scheme {
+            ColorScheme::Dark => Str::from("OS: Dark"),
+            ColorScheme::Light => Str::from("OS: Light"),
+        });
+        text(label)
+    })
+}
+```
 
 ### Overriding tokens
 
-`Theme` is a plugin that overrides only what you set. `ColorSettings` holds one optional `WorkingColor` signal per slot, and every setter takes `impl IntoSignal<WorkingColor>`, so a static `Srgb` and a reactive `Binding` both work:
+`Theme` is a `Plugin` that installs only the slots you specify. `ColorSettings` holds optional `WorkingColor` signals per slot (`impl IntoSignal<WorkingColor>`), and `FontSettings` holds optional `ResolvedFont` signals per font slot:
 
 ```rust
-use waterui::app::App;
 use waterui::color::Srgb;
 use waterui::prelude::*;
 
@@ -302,13 +324,13 @@ fn brand_theme() -> Theme {
     )
 }
 
-pub fn app(mut env: Environment) -> App {
+pub fn app(mut env: Environment) -> App<impl Windows> {
     env.install(brand_theme());
-    App::new(root, env)
+    App::new(env).window(Window::new("Branded", root))
 }
 ```
 
-`Theme::color_scheme` accepts a static `ColorScheme` or a reactive signal, so you can pin a dark appearance or drive it from your own state. Under Hydrolysis the default palette follows the scheme your app installs. The Apple backend derives its color slots from the system appearance instead, so there a pinned scheme changes what views reading the scheme see but does not recolor the slots you leave unset:
+`Theme::color_scheme(...)` accepts either a static `ColorScheme` or a reactive signal (such as a dark-mode toggle). Installing a color scheme on `env` or on a subtree re-derives every scheme-dependent color slot for that subtree in place; explicit colors set via `ColorSettings` stay fixed across schemes:
 
 ```rust
 use waterui::prelude::*;
@@ -318,7 +340,7 @@ fn pinned_dark() -> Theme {
 }
 ```
 
-To restyle one screen, install a `Theme` on that subtree. Slots you leave unset keep their inherited values:
+To restyle a single section, install a `Theme` on that subtree. Unspecified slots keep their inherited values:
 
 ```rust
 use waterui::color::Srgb;
@@ -334,17 +356,17 @@ fn danger_zone() -> impl View {
 }
 ```
 
-Because the slots are signals, a token tracks changes per property without rebuilding the subtree. `Theme`, `ColorSettings` and `FontSettings` are in the prelude. The styling vocabulary, including component style tokens and Material 3, is the subject of [the Styling chapter](../03-ui/11-styling.md).
+`Theme`, `ColorSettings`, `FontSettings`, `ColorScheme`, `SystemColorScheme`, and `Tint` are all in `waterui::prelude::*`. See [Styling](../03-ui/11-styling.md) for the full token catalog and Material 3 themes.
 
 ## Keeping guards alive with `retain`
 
-Anything RAII-scoped, such as a signal watcher guard, a subscription or a task handle, is dropped at the end of the function that created it unless you tie it to the view:
+RAII resources (signal watcher guards, subscriptions, channel handles) drop when the function that created them returns unless you tie them to a view with `.retain(...)`:
 
 ```rust
 use waterui::prelude::*;
 
 fn watching(data: Binding<i32>) -> impl View {
-    let guard = data.clone().watch(|value| {
+    let guard = data.watch(|value| {
         waterui::log::debug!("data changed: {}", value.into_value());
     });
 
@@ -352,31 +374,58 @@ fn watching(data: Binding<i32>) -> impl View {
 }
 ```
 
-`retain` wraps the view in `Metadata<Retain>`. Retain several values by chaining `.retain(a).retain(b)` or by passing a tuple. If a side effect "does not work", check that its guard is retained: an unretained watcher unsubscribes the moment the body returns.
+`retain` wraps the view in `Metadata<Retain, Self>`. Chain `.retain(a).retain(b)` or pass a tuple to keep multiple values alive for the view's lifetime. If a side effect never fires, check whether its guard was dropped at the end of `body()`.
 
-## Hooks: intercepting component configuration
+## Hooks: intercepting native payloads
 
-Hooks are how a theme replaces the rendering of every button in an app without editing a call site. A configurable component builds a `Config` value describing what it wants to show, and `Hook<Config>` is a function from an environment and that configuration to a view. `Button`'s `body` is the canonical case: it looks up `Hook<ButtonConfig>` in the environment and applies it if present, and otherwise renders the platform control.
+Environment values carry data, theme tokens, and state. Replacing how a native view payload renders for a subtree uses a separate mechanism: hooks (`waterui::view::hook::Hook`), attached with `.hooks(...)` on a view rather than inserted into `Environment`.
 
-Install one with `Environment::insert_hook`. `render()` comes from the `ViewConfiguration` trait, so bring it into scope:
+For everyday control restyling, use the dedicated style modifiers built on hooks (`.button_style(...)`, `.toggle_style(...)`, and `.picker_style(...)`):
 
 ```rust
-use waterui::component::button::ButtonConfig;
 use waterui::prelude::*;
-use waterui::view::ViewConfiguration;
 
-fn install_button_hook(env: &mut Environment) {
-    env.insert_hook(|_env: &Environment, config: ButtonConfig| {
-        config.render().padding().background(Color::blue())
-    });
+fn action_bar() -> impl View {
+    hstack((
+        button("Save").action(|| {}),
+        button("Cancel").action(|| {}),
+    ))
+    .button_style(ButtonStyle::BorderedProminent)
 }
 ```
 
-The hook runs with itself *removed* from the environment it receives. That is deliberate: `config.render()` inside a hook produces the default rendering instead of recursing forever, so a hook wraps the platform control rather than having to replace it. See [the View chapter](01-view.md) for the `ViewConfiguration` side of the contract.
+When you need to intercept a native or `HookableView` payload directly (for example, rendering custom Markdown code fences), implement `Hook` for that payload's `Target` type and attach it with `.hooks(...)`:
+
+```rust
+use waterui::prelude::*;
+use waterui::view::hook::Hook;
+use waterui::widget::RichText;
+use waterui::widget::code::CodeConfig;
+
+#[derive(Clone)]
+struct DiagramFences;
+
+impl Hook for DiagramFences {
+    type Target = CodeConfig;
+
+    fn apply(&self, config: CodeConfig, _env: &Environment) -> Result<impl View, CodeConfig> {
+        match config.info().map(core::ops::Deref::deref) {
+            Some("diagram") => Ok(text("Diagram preview").padding().border(Color::blue(), 1.0)),
+            _ => Err(config),
+        }
+    }
+}
+
+fn docs_page(markdown: &str) -> impl View + use<> {
+    RichText::from_markdown(markdown).hooks(DiagramFences)
+}
+```
+
+`.hooks(...)` accepts either a single `Hook` or a tuple of up to eight hooks with distinct target types. Inner `.hooks(...)` scopes are offered each payload before outer scopes; returning `Err(target)` passes the payload to the next scope or the backend. Because a hook's returned view is dispatched on the backend outside that hook's scope, a hook cannot recurse infinitely into itself. See [the View chapter](01-view.md#hooks-and-hookableview) for `HookableView`.
 
 ## Plugins
 
-A `Plugin` bundles related setup, such as values, hooks and nested plugins, behind one call. The trait is re-exported at the facade root as `waterui::Plugin`:
+A `Plugin` (`waterui::Plugin`) bundles related environment setup (services, state, theme overrides, nested plugins) behind a single `.install(...)` call:
 
 ```rust,ignore
 pub trait Plugin: Sized + 'static {
@@ -390,79 +439,61 @@ pub trait Plugin: Sized + 'static {
 }
 ```
 
-The default `install` stores the plugin value itself, which is how a plugin doubles as readable configuration. Override it to do more:
+The default `install` stores the plugin value itself in `env`. Override `install` to configure several entries together, then install the plugin app-wide via `Environment::install` in `app(mut env)` or scope it to one subtree with `ViewExt::install`:
 
 ```rust
 use waterui::Plugin;
-use waterui::component::button::ButtonConfig;
+use waterui::color::Srgb;
 use waterui::prelude::*;
-use waterui::shape::RoundedRectangle;
-use waterui::view::ViewConfiguration;
 
-struct RoundedButtons;
-
-impl Plugin for RoundedButtons {
-    fn install(self, env: &mut Environment) {
-        env.insert(self);
-        env.insert_hook(|_env: &Environment, config: ButtonConfig| {
-            config
-                .render()
-                .padding()
-                .background(Color::blue())
-                .clip(RoundedRectangle::new(0.2))
-        });
-    }
+#[state]
+#[derive(Clone)]
+struct ApiClient {
+    base_url: Str,
 }
-```
 
-`RoundedRectangle::new` takes a *normalized* corner radius, a fraction of the shorter side with `0.5` fully rounded, so `0.2` looks the same on a small button and a large one.
+struct BrandPlugin {
+    client: ApiClient,
+    accent: Srgb,
+}
 
-Install at the root for the whole app with `Environment::install`, or on a subtree with `ViewExt::install`:
-
-```rust
-use waterui::Plugin;
-use waterui::app::App;
-use waterui::component::button::ButtonConfig;
-use waterui::prelude::*;
-use waterui::shape::RoundedRectangle;
-use waterui::view::ViewConfiguration;
-
-struct RoundedButtons;
-
-impl Plugin for RoundedButtons {
+impl Plugin for BrandPlugin {
     fn install(self, env: &mut Environment) {
-        env.insert(self);
-        env.insert_hook(|_env: &Environment, config: ButtonConfig| {
-            config
-                .render()
-                .padding()
-                .background(Color::blue())
-                .clip(RoundedRectangle::new(0.2))
-        });
+        env.insert(State(self.client));
+        env.install(Theme::new().colors(ColorSettings::new().accent(self.accent)));
     }
 }
 
 fn screen() -> impl View {
+    let staging = BrandPlugin {
+        client: ApiClient {
+            base_url: Str::from("https://staging.crates.io/api/v1"),
+        },
+        accent: Srgb::from_hex("#0066CC"),
+    };
+
     vstack((
-        button("Save").action(|| {}),
-        button("Cancel").action(|| {}),
+        button("Deploy").action(|client: ApiClient| {
+            waterui::log::info!("deploying via {}", client.base_url);
+        }),
+        text("Staging environment"),
     ))
-    .install(RoundedButtons)
+    .install(staging)
 }
 
-pub fn app(env: Environment) -> App {
-    // To apply it app-wide instead, declare `mut env` and call
-    // `env.install(RoundedButtons)` before `App::new`.
-    App::new(screen, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    // For app-wide installation, declare `mut env` and call
+    // `env.install(plugin)` before `App::new(env)`.
+    App::new(env).window(Window::new("Deploy", screen))
 }
 ```
 
-Try installing the plugin on one section and compare it with the rest of the app: only that subtree's buttons change. [The Plugins chapter](../06-advanced/07-plugins.md) goes further.
+See [the Plugins chapter](../06-advanced/07-plugins.md) for patterns on composing plugins across crates.
 
 ## Metadata
 
-Some instructions ride along with a view instead of living in the environment. `Metadata<T>` is the mandatory form: a renderer that meets a `Metadata<T>` it does not handle breaks the contract, so a debug build panics and a release build logs the error and renders nothing. That is what keeps environment overrides and lifecycle hooks from being silently dropped. `IgnorableMetadata<T>` is the optional form, passed through by renderers that do not implement it; accessibility hints use it.
+Some instructions attach directly to a single view node rather than flowing through `Environment`. `Metadata<T, C>` wraps a view `C` with a typed key `T: MetadataKey` while preserving `C`'s concrete type for static dispatch.
 
-You rarely construct either directly. The `ViewExt` modifiers do it for you: `.with(...)` and `.install(...)` render as `Metadata<Environment>`, `.retain(...)` produces `Metadata<Retain>`, `.on_appear(...)` and `.shadow(...)` produce `Metadata`, and `.a11y_label(...)` produces `IgnorableMetadata`. A library that defines its own renderer-visible marker implements `MetadataKey` and wraps views with these types, all reachable from `waterui::metadata`.
+Every metadata key in WaterUI is strict: each backend explicitly realizes or handles every key it can receive, so an unhandled key is a contract violation rather than silently dropped behavior. You rarely construct `Metadata` directly; `ViewExt` modifiers build it for you (`.with(...)` and `.install(...)` wrap in `Metadata<Environment, V>`, `.retain(...)` wraps in `Metadata<Retain, V>`, and `.shadow(...)`, `.on_appear(...)`, and `.a11y_label(...)` each attach their own `MetadataKey`). Custom metadata keys for backends and component libraries live under `waterui::metadata` and are covered in [Library authoring](../08-internals/05-library-authoring.md).
 
-Next: [Modifiers and ViewExt](04-modifiers.md), the chainable methods that style, position, and add behavior to any view.
+Next: [Modifiers and ViewExt](04-modifiers.md), the chainable methods that size, style, and attach behavior to any view.

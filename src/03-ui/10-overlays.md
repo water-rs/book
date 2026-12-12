@@ -1,25 +1,82 @@
-# Dialogs, popovers, and snackbars
+# Sheets, dialogs, popovers, and snackbars
 
 > **In this chapter, you will:**
-> - Ask for confirmation with a `Dialog` driven by a `Binding<bool>`, using default, destructive, and cancel actions
-> - Show transient messages with `SnackbarManager`, including an undo action and a dismissal callback
-> - Present a popover or tooltip next to any view with `.anchored_overlay`
-> - Put your own window-filling content above a window's content with `FullScreenOverlayManager`
+> - Present modal sheets with `Sheet`, `SheetDetent`, interactive drag dismissal, and the `Dismiss` extractor
+> - Ask for confirmation with `Dialog` and `DialogAction` driven by a `Binding<bool>`
+> - Host and trigger transient messages with `.snackbar_host()`, `SnackbarManager`, and `Snackbar`
+> - Present popovers and tooltips relative to a view with `AnchoredOverlay`
 
-Some UI exists only for a moment and sits above everything else: a "Delete this draft?" question, a "File saved" toast, a popover hanging off a button. You never place any of these in your layout. A dialog or a popover is a value you attach to a view; a snackbar or a full-screen overlay goes through a manager the window installs. You say what to present and when; the backend decides where and how it looks. On Apple platforms a `Dialog` becomes a native alert, while the self-drawn Hydrolysis backend (which also covers Android) draws its own card on a modal layer.
+Transient UI (a filter sheet, a "Delete this draft?" confirmation, a "File saved" toast, a popover hanging off a button) sits above the main window layout rather than inside a stack. You declare *what* to present and *when* via state you own; each backend decides how to realize it. Apple backends use native sheets, `NSAlert` / `UIAlertController`, and popovers, while Hydrolysis renders them on its modal and overlay layers.
 
 | You want | Use | Feature |
 |---|---|---|
-| A question the user must answer | `Dialog` with `.dialog(...)` | `dialog` (default) |
-| A brief message that disappears | `Snackbar` through `SnackbarManager` | `snackbar` (default) |
-| Content attached to a view | `AnchoredOverlay` with `.anchored_overlay(...)` | always available |
-| Your own full-window content | `FullScreenOverlayManager` | always available |
+| Modal arbitrary content (filters, forms, full-screen flows) | `Sheet` with `.sheet(...)` | always available |
+| A confirmation question with structured actions | `Dialog` with `.dialog(...)` | `dialog` (default) |
+| A brief auto-dismissing status message with optional undo | `Snackbar` via `.snackbar_host()` and `SnackbarManager` | `snackbar` (default) |
+| Content positioned next to a specific view | `AnchoredOverlay` with `.anchored_overlay(...)` | always available |
 
-All four are presented from state you own. If you have not met bindings yet, read [the reactive chapter](../02-core/02-reactive.md) first.
+All four are driven by bindings or environment handles. If you have not read [the reactive chapter](../02-core/02-reactive.md), start there first.
+
+## Sheets
+
+A `Sheet` presents arbitrary view content window-modally while its `Binding<bool>` is `true`. Attach it anywhere in the window with `.sheet(...)`:
+
+```rust
+use waterui::prelude::*;
+
+fn filter_button() -> impl View {
+    let open = binding(false);
+
+    button("Filter")
+        .action({
+            let open = open.clone();
+            move || open.set(true)
+        })
+        .sheet(
+            Sheet::new(&open, || {
+                vstack((
+                    text("Filter options").headline(),
+                    button("Done").action(|dismiss: Dismiss| dismiss.dismiss()),
+                ))
+                .spacing(12.0)
+                .padding()
+            })
+            .detents([SheetDetent::Medium, SheetDetent::Large])
+            .label("Filter options")
+            .on_dismiss(|| waterui::log::debug!("sheet dismissed by user")),
+        )
+}
+```
+
+Each time `open` flips to `true`, the sheet calls its content builder freshly. While open, the sheet's subtree stays mounted with normal fine-grained reactivity; when dismissed, the subtree is dropped. Store state that must outlive dismissal in bindings captured from outside the closure.
+
+Inside the sheet, handlers extract the unified `Dismiss` handle directly (`|dismiss: Dismiss| dismiss.dismiss()`). That same extractor works inside pushed `NavigationStack` pages and `AnchoredOverlay` popovers.
+
+### Detents and interactive dragging
+
+`SheetDetent` defines the heights a sheet can snap to:
+
+| Detent | Height |
+|---|---|
+| `SheetDetent::Medium` | Roughly half the available window height (50%) |
+| `SheetDetent::Large` (default) | Nearly full available height with sheet chrome (90%) |
+| `SheetDetent::Fraction(f32)` | Custom fraction of available height in `0.0..=1.0` |
+| `SheetDetent::Height(f32)` | Fixed height in logical points, clamped to available height |
+| `SheetDetent::FullScreen` | Covers the entire window with no scrim gap or sheet margins |
+
+Pass a slice or iterator to `.detents([...])`. Platforms that support interactive detents (`UISheetPresentationController` on iOS/iPadOS and the Hydrolysis sheet layer) let the user drag smoothly between every declared detent and swipe down to dismiss. Platforms with fixed-height sheets (such as macOS `NSWindow` sheets) size to the first declared detent. Passing an empty iterator keeps the default `[SheetDetent::Large]`.
+
+### Dismissal and modality
+
+While a sheet is presented, the content beneath it is inert to pointer, keyboard, and assistive technology; focus moves into the sheet and returns to the previously focused element on dismissal. One sheet presents per window at a time, and any second sheet waits in presentation order.
+
+By default `.dismissible(true)` allows user-initiated dismissal via Escape, the platform back action, a scrim tap, or interactive swipe-down. Those user paths invoke `.on_dismiss(handler)` (if installed) and then write `false` to the presentation binding. Programmatically setting `open.set(false)` or calling `dismiss.dismiss()` closes the sheet directly without calling `.on_dismiss`. Set `.dismissible(false)` for mandatory flows or blocking progress screens that must close only from your own code.
+
+Set `.label(impl IntoText)` to give the sheet's modal container a descriptive accessible name; without it, backends fall back to the localized `waterui.sheet.label` catalog entry.
 
 ## Dialogs
 
-A `Dialog` is presented while a `Binding<bool>` is `true`. Attach it to a view with the `.dialog` modifier; the view it is attached to does not matter for placement, because the dialog is window-modal wherever it is declared.
+A `Dialog` is a window-modal alert driven by a `Binding<bool>`. Attach it to any view with `.dialog(...)`:
 
 ```rust
 use waterui::prelude::*;
@@ -43,35 +100,35 @@ fn discard_button() -> impl View {
 }
 ```
 
-`Dialog::new(&Binding<bool>, impl IntoText)` takes the binding by reference and clones it. The title is `IntoText`, so a `&'static str` goes through the translation catalog and `text!` keeps the title live while the dialog is up (see [the text chapter](01-text.md)). `.message(...)` adds supporting text under the title.
+`Dialog::new(&Binding<bool>, impl IntoText)` clones the binding and accepts any `IntoText` title, so `&'static str` resolves through the translation catalog and `text!(...)` stays live while the dialog is up. `.message(impl IntoText)` adds supporting copy underneath.
 
 ### Actions and roles
 
-Each `.action(...)` takes a `DialogAction`. There are three constructors, one per `DialogRole`:
+Each `.action(...)` accepts a `DialogAction` (or a plain `Button`, which converts into `DialogAction` using its semantic text and role). `DialogAction` uses `Option<ButtonRole>` internally and has three convenience constructors:
 
 | Constructor | Role | Behavior |
 |---|---|---|
-| `DialogAction::new(title, handler)` | `DialogRole::Default` | An ordinary confirmation. The first one is the primary action, bound to Return where a hardware Return key exists. |
-| `DialogAction::destructive(title, handler)` | `DialogRole::Destructive` | A destructive confirmation, drawn with the error emphasis on Hydrolysis and as a destructive button on Apple. |
-| `DialogAction::cancel(title, handler)` | `DialogRole::Cancel` | The dismissive answer. Escape, the Android back gesture, and a tap on the Hydrolysis scrim all run this action's handler. |
+| `DialogAction::new(title, handler)` | `None` (default) | Ordinary confirmation. The first default action is primary and binds to Return on hardware keyboards. |
+| `DialogAction::destructive(title, handler)` | `Some(ButtonRole::Destructive)` | Destructive confirmation, styled with error emphasis on Hydrolysis and native destructive chrome on Apple. |
+| `DialogAction::cancel(title, handler)` | `Some(ButtonRole::Cancel)` | Dismissive answer. Escape, Android back, and a Hydrolysis scrim tap run this handler. |
 
-A few rules follow from how the dialog is realized:
+You can also construct an action explicitly with `DialogAction::with_role(title, Option<ButtonRole>, handler)`.
 
-- Titles are plain text (`IntoText`), not labels. Native alert buttons carry a title only, so an icon would be dropped on Apple.
-- Handlers take the same arguments a button action does: no arguments, or values extracted from the environment.
-- Choosing an action runs its handler, then the backend writes `false` to your binding. You do not reset it yourself.
-- Declaration order is kept within a role, but the backend lays roles out in platform order: dismissive first, affirmative last. You cannot reorder across roles.
-- Declare at most one `Cancel` action. A second one panics in a debug build and is logged in a release build.
-- A dialog with no actions shows a single acknowledgement button, with role `Cancel`.
-- A dialog with no `Cancel` action must be answered: Escape and the scrim do nothing.
+Keep these behavioral contracts in mind:
 
-Setting the binding to `false` from your own code dismisses the dialog without running any handler. Only one dialog is presented per window at a time; a second one waits behind the first.
+- Titles take `IntoText`, not `IntoLabel`, because native alert buttons display text without icons.
+- Handlers support standard environment extraction, just like button actions.
+- Choosing an action runs its handler, then the backend writes `false` to the binding automatically.
+- Declaration order is preserved within a role, while roles arrange in platform order: `Cancel` first, `Destructive` next, then ordinary confirmations.
+- Declare at most one `Cancel` action. A second one triggers a contract violation (a panic in debug builds, logged in release).
+- A dialog with no declared actions renders a single acknowledgment button with role `Cancel` (localized via `waterui.dialog.acknowledge`, falling back to `"OK"`).
+- A dialog without a `Cancel` action cannot be dismissed by Escape or a scrim tap; the user must pick one of the declared buttons.
 
-While a dialog is up, the content beneath it is inert to pointer, keyboard, and accessibility input, and focus moves into the dialog and returns to your content afterwards.
+Writing `false` to the binding from Rust dismisses the dialog without invoking any handler. Like sheets, one dialog presents per window at a time, and background content stays inert while focus is trapped inside the dialog.
 
 ### Reacting to the answer
 
-A handler is ordinary Rust, so the way to carry an answer back into the UI is another binding:
+Carry the user's choice back into your UI through a binding captured by each action handler:
 
 ```rust
 use waterui::prelude::*;
@@ -104,31 +161,33 @@ fn paste_with_confirmation() -> impl View {
 
 ## Snackbars
 
-A snackbar is a short message with an optional action, shown for a few seconds and then removed. You do not place it in your view tree. Every `Window` installs a `SnackbarManager` into its environment, and a handler asks for it by type:
+A snackbar shows a brief status message with an optional action button, leading icon, or close button, then removes itself. Windows mount only their own content, so attach `.snackbar_host()` to a root view in any window that uses snackbars. Every built host creates its own isolated `SnackbarManager` and overlay stack (keeping multiple windows and iPadOS scenes separate), and descendant handlers extract `SnackbarManager` bare:
 
 ```rust
 use waterui::prelude::*;
 
-fn save_button() -> impl View {
-    button("Save").action(|manager: SnackbarManager| {
-        manager.show(Snackbar::new("File saved"));
-    })
+fn workspace() -> impl View {
+    button("Save")
+        .action(|manager: SnackbarManager| {
+            manager.show(Snackbar::new("File saved"));
+        })
+        .snackbar_host()
 }
 ```
 
-`SnackbarManager` is a framework state type, so it extracts bare, without a `State(...)` wrapper. `Snackbar::new` takes anything convertible to `Str`. The message and the action label are shown as written; unlike a `&'static str` passed to `text`, they are not looked up in the translation catalog.
+`Snackbar::new` accepts any `IntoText` value, so string literals localize through the active translation catalog and reactive `text!(...)` stays live. `.action(label, handler)` takes an `IntoLabel`.
 
 ### Builder options
 
 | Method | Effect |
 |---|---|
-| `.action(label, handler)` | Sets the action button; a second call replaces the first. The handler takes the same arguments as a button action. |
-| `.duration(Duration)` | Auto-dismiss delay. The default is 3 seconds; `Duration::ZERO` disables auto-dismiss. |
-| `.position(SnackbarPosition)` | One of `BottomCenter` (default), `TopCenter`, `BottomLeading`, `BottomTrailing`. |
-| `.closeable()` | Adds a trailing close button. Pair it with `Duration::ZERO` for a snackbar that stays until closed. |
-| `.icon(view)` | A leading icon. Any cloneable view works; use an icon-set crate for portable apps (see [the icons chapter](12-icons.md)). |
-| `.state(&value)` | Injects a cloneable value that the `action` and `on_dismiss` handlers can extract with `State<T>`. |
-| `.on_dismiss(handler)` | Called once per presentation with a `SnackbarDismissReason`. |
+| `.action(label, handler)` | Sets the action button; a second call replaces the first. |
+| `.duration(Duration)` | Auto-dismiss delay. Defaults to 3 seconds (`DEFAULT_SNACKBAR_DURATION`); `Duration::ZERO` disables auto-dismiss. |
+| `.position(SnackbarPosition)` | `BottomCenter` (default), `TopCenter`, `BottomLeading`, or `BottomTrailing`. |
+| `.closeable()` | Adds a trailing close button (localized via `waterui.snackbar.close`). Pair with `Duration::ZERO` for persistent notices. |
+| `.icon(\|\| view)` | Leading icon `ViewBuilder`. Pair with `.snackbar_host_with_icons::<I>()` and extract `SnackbarManager<I>`. |
+| `.state(&value)` | Injects cloneable state for both `.action` and `.on_dismiss` handlers. |
+| `.on_dismiss(handler)` | Runs once per presentation with `(reason: SnackbarDismissReason, ...extractors...)`. |
 
 ```rust
 use core::time::Duration;
@@ -136,82 +195,66 @@ use core::time::Duration;
 use waterui::prelude::*;
 
 fn sticky_notice() -> impl View {
-    button("Connect").action(|manager: SnackbarManager| {
-        manager.show(
-            Snackbar::new("Connection restored")
-                .position(SnackbarPosition::TopCenter)
-                .duration(Duration::ZERO)
-                .closeable(),
-        );
-    })
+    button("Connect")
+        .action(|manager: SnackbarManager| {
+            manager.show(
+                Snackbar::new("Connection restored")
+                    .position(SnackbarPosition::TopCenter)
+                    .duration(Duration::ZERO)
+                    .closeable(),
+            );
+        })
+        .snackbar_host()
 }
 ```
 
-Snackbars at the same position stack and reflow, up to three at a time; when a fourth arrives, the oldest one there is dismissed to make room. Different positions are independent stacks, so a top snackbar never evicts a bottom one. `manager.dismiss()` removes the most recently shown snackbar.
+Up to three snackbars can appear simultaneously per `SnackbarPosition`. When a fourth arrives at the same placement, the oldest one is evicted with `SnackbarDismissReason::Replaced`. Different placements maintain independent stacks. Call `manager.dismiss()` to remove the most recently shown snackbar programmatically.
 
 ### Undo with injected state
 
-An undo action usually needs to touch app state. Inject it with `.state(...)` and extract it in the handler, the same way a button action extracts environment values. Each `.state(...)` call injects one value, and values of different types are extracted independently. `on_dismiss` receives a `SnackbarDismissReason` first, then any injected state, so you can finalize work when the user did not press the action:
+Attach app state with `.state(&value)` so both `.action` and `.on_dismiss` can extract it. `on_dismiss` receives `SnackbarDismissReason` first (`Action`, `Timeout`, `Closed`, `Replaced`, or `Programmatic`) and runs once after the exit presentation finishes:
 
 ```rust
 use waterui::prelude::*;
 
 fn delete_all_with_undo(items: &Binding<Vec<String>>) -> impl View {
     let items = items.clone();
-    button("Delete all").action(move |manager: SnackbarManager| {
-        // Empty the list now; the snackbar keeps the removed items for undo.
-        let removed = items.take();
-        manager.show(
-            Snackbar::new("Items deleted")
-                .state(&items)
-                .state(&removed)
-                .action(
-                    "Undo",
-                    |State(items): State<Binding<Vec<String>>>,
-                     State(removed): State<Vec<String>>| {
-                        items.set(removed);
-                    },
-                )
-                .on_dismiss(
-                    |reason: SnackbarDismissReason, State(removed): State<Vec<String>>| {
-                        if reason != SnackbarDismissReason::Action {
-                            waterui::log::debug!("{} items deleted for good", removed.len());
-                        }
-                    },
-                ),
-        );
-    })
+    button("Delete all")
+        .action(move |manager: SnackbarManager| {
+            let removed = items.take();
+            manager.show(
+                Snackbar::new("Items deleted")
+                    .state(&items)
+                    .state(&removed)
+                    .action(
+                        "Undo",
+                        |State(items): State<Binding<Vec<String>>>,
+                         State(removed): State<Vec<String>>| {
+                            items.set(removed);
+                        },
+                    )
+                    .on_dismiss(
+                        |reason: SnackbarDismissReason, State(removed): State<Vec<String>>| {
+                            if reason != SnackbarDismissReason::Action {
+                                waterui::log::debug!("{} items deleted for good", removed.len());
+                            }
+                        },
+                    ),
+            );
+        })
+        .snackbar_host()
 }
 ```
 
-`SnackbarDismissReason` has five variants: `Action`, `Timeout`, `Closed`, `Replaced`, and `Programmatic`. The handler runs exactly once per presentation, after the exit animation finishes.
+### Accessibility and styling
 
-### Theming
+Snackbar layout, surface chrome, spacing, and entrance/exit animations belong to each backend and its active theme rather than a separate snackbar theme struct. When assistive technology (such as VoiceOver or TalkBack) is active, `SnackbarHost` announces messages through `AccessibilityAnnouncer` and automatically extends non-zero auto-dismiss durations to at least 10 seconds (`ASSISTIVE_TECHNOLOGY_SNACKBAR_MIN_DURATION`) so users have enough time to hear the notice and reach its action or close buttons. Persistent snackbars (`Duration::ZERO`) remain persistent.
 
-The overlay reads a `SnackbarTheme` from the environment and falls back to `SnackbarTheme::default()`. The default is the compact Apple-style banner on Apple platforms and the Material 3 bar everywhere else; `SnackbarTheme::material()` and `SnackbarTheme::apple()` name each one explicitly. Its public fields (container color, corner radius, animations, padding, and so on) are plain data.
-
-The window draws its snackbars beside your root view rather than inside it, so a theme attached to your root view with a modifier never reaches them. Install it in the application's environment instead (see [the environment chapter](../02-core/03-environment.md)):
-
-```rust
-use waterui::app::App;
-use waterui::prelude::*;
-
-fn root() -> impl View {
-    "Hello, WaterUI!"
-}
-
-pub fn app(mut env: Environment) -> App {
-    env.insert(SnackbarTheme {
-        corner_radius: 12.0,
-        ..SnackbarTheme::material()
-    });
-    App::new(root, env)
-}
-```
+When the `flow-markdown` feature is enabled, markdown code blocks inside a `.snackbar_host()` subtree also use that host to report copy feedback automatically.
 
 ## Anchored overlays
 
-A popover, tooltip, or dropdown belongs to a specific view. `.anchored_overlay(...)` attaches an `AnchoredOverlay` to the view it modifies. While the overlay's binding is `true`, the backend presents the content next to that view, above everything else in the window. The backend, not your layout, does the placement, because only it knows where the anchor sits in the window and how big the window is.
+A popover, tooltip, or dropdown belongs to a specific anchor view. Attach an `AnchoredOverlay` with `.anchored_overlay(...)`. While its `Binding<bool>` is `true`, the backend positions the overlay relative to the anchor above everything else in the window:
 
 ```rust
 use waterui::metadata::anchored_overlay::{AnchorEdge, AnchoredOverlay, Clamp};
@@ -226,34 +269,39 @@ fn options_button() -> impl View {
             move || open.set(true)
         })
         .anchored_overlay(
-            AnchoredOverlay::new(&open, move || text("Rename, duplicate, archive"))
-                .edge(AnchorEdge::Bottom)
-                .gap(6.0)
-                .clamp(Clamp::Window { margin: 8.0 }),
+            AnchoredOverlay::new(&open, || {
+                vstack((
+                    text("Rename, duplicate, archive"),
+                    button("Close").action(|dismiss: Dismiss| dismiss.dismiss()),
+                ))
+            })
+            .edge(AnchorEdge::Bottom)
+            .gap(6.0)
+            .clamp(Clamp::Window { margin: 8.0 }),
         )
 }
 ```
 
-The second argument to `AnchoredOverlay::new` is a builder closure, not a view. Every presentation calls it and gets a fresh view. State shared between presentations therefore lives in bindings you own and the closure captures; nothing inside the overlay survives a dismissal.
+The content argument is a builder closure invoked fresh on every presentation. Like `Sheet`, `AnchoredOverlay` installs a `Dismiss` handle into the overlay's environment so buttons inside it can close the popover without capturing the binding directly.
 
 ### Placement
 
-`AnchoredOverlay::new` starts with the overlay below the anchor, centered, with no gap, flipping when there is no room, clamped inside the window, and dismissed by outside interaction. Each of these has a builder method:
+By default, `AnchoredOverlay::new` centers content below the anchor with zero gap. It flips to the opposite edge when space runs out, clamps inside the window, and dismisses on outside interaction:
 
 | Method | Values | Meaning |
 |---|---|---|
-| `.edge(...)` | `AnchorEdge::Top`, `Bottom`, `Leading`, `Trailing` | The anchor edge the overlay is placed against. `Leading` and `Trailing` follow the layout direction. |
-| `.alignment(...)` | `EdgeAlignment::Start`, `Center`, `End` | How the overlay lines up along that edge. Along `Top` and `Bottom`, start is the leading side; along `Leading` and `Trailing`, start is the top. |
-| `.gap(f32)` | points | Distance between anchor and overlay. |
-| `.flip(bool)` | `true`, `false` | Move to the opposite edge when the preferred one has no room. |
-| `.clamp(...)` | `Clamp::Off`, `Clamp::Window { margin }` | Keep the overlay inside the window, at least `margin` points from its edges. |
-| `.dismissal(...)` | `Dismissal::OutsideInteraction`, `Dismissal::Manual` | What besides the binding closes it. |
+| `.edge(...)` | `AnchorEdge::Top`, `Bottom`, `Leading`, `Trailing` | Preferred edge relative to the anchor (`Leading`/`Trailing` respect layout direction). |
+| `.alignment(...)` | `EdgeAlignment::Start`, `Center`, `End` | Alignment along the chosen edge. |
+| `.gap(f32)` | logical points | Distance between anchor and overlay. |
+| `.flip(bool)` | `true`, `false` | Flip to the opposite edge when the preferred edge lacks room. |
+| `.clamp(...)` | `Clamp::Off`, `Clamp::Window { margin }` | Keep the overlay inside the window with at least `margin` points of clearance. |
+| `.dismissal(...)` | `Dismissal::OutsideInteraction`, `Dismissal::Manual` | Whether outside clicks/taps automatically write `false` to the binding. |
 
-With `OutsideInteraction`, a pointer or touch down outside the overlay writes `false` to the binding, and the same event still reaches its target. With `Manual`, only your binding closes it, which suits an overlay with its own close button.
+With `Dismissal::OutsideInteraction`, an outside pointer or touch down writes `false` while letting that event continue to its target. With `Dismissal::Manual`, only your binding or `Dismiss::dismiss()` closes the overlay.
 
-### A tooltip that knows where it landed
+### Reacting to the placed edge
 
-After a flip, the overlay may sit on the opposite side of the anchor from the one you asked for. The backend reports the edge it actually used into a binding you pass to `.placed_edge(...)`, so the content can point at the anchor from the right side:
+When flipping is enabled, the overlay may land on the opposite edge from what you requested. Bind `.placed_edge(&binding)` to observe the edge the backend actually used:
 
 ```rust
 use waterui::metadata::anchored_overlay::{AnchorEdge, AnchoredOverlay, Clamp};
@@ -272,7 +320,6 @@ fn help_icon() -> impl View {
             AnchoredOverlay::new(&shown, {
                 let placed = placed.clone();
                 move || {
-                    // Point the arrow back at the anchor from whichever side it landed on.
                     text(
                         placed
                             .map(|edge| match edge {
@@ -291,32 +338,8 @@ fn help_icon() -> impl View {
 }
 ```
 
-The backend writes `placed` on every placement. Until the first one, it keeps the value your binding started with, so start it at the edge you asked for.
+The backend updates `placed` on every placement; initialize it to your preferred edge so the initial frame matches before layout completes.
 
-## Full-screen overlays
+## Where to go next
 
-`FullScreenOverlayManager` is the lowest-level of the four. Each window holds one slot above its content: `show(view)` puts any view there, replacing whatever was shown, and `hide()` clears it. Snackbars still draw above it. It does no dimming, trapping of input, or dismissal for you, so reach for `Dialog` when you want a modal question and use this when you are building your own, such as a progress screen.
-
-Like the snackbar manager, every `Window` installs one, and a handler extracts it by type. The view you show is inside the window too, so a button in it can extract the same manager to hide itself:
-
-```rust
-use waterui::prelude::*;
-
-fn import_button() -> impl View {
-    button("Import").action(|overlay: FullScreenOverlayManager| {
-        overlay.show(vstack((
-            text("Importing..."),
-            button("Cancel").action(|overlay: FullScreenOverlayManager| overlay.hide()),
-        )));
-    })
-}
-```
-
-## Choosing between them
-
-- The user must decide before continuing: `Dialog`.
-- The user should be told something happened and can ignore it: `Snackbar`.
-- Extra content belongs to one control: `AnchoredOverlay`.
-- Anything else that must cover the window: `FullScreenOverlayManager`.
-
-Menus are a related but separate mechanism with their own API; they are covered in [the menus chapter](09-menus.md). For the surrounding styling of the surfaces these overlays draw, continue with [the styling chapter](11-styling.md).
+Context menus and popup menus live in [the menus chapter](09-menus.md). To control the colors, materials, shapes, and themes drawn on these surfaces, continue to [the styling chapter](11-styling.md).

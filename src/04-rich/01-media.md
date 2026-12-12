@@ -1,127 +1,141 @@
-# Media: photos, video, and audio
+# Media: photos, video, camera, and audio
 
 > **In this chapter, you will:**
-> - Enable the `media`, `video`, `video-gpu` and `remote` features and know what each one links
-> - Display images with `Photo`, including reactive URLs, load events, progressive decoding, and filters that take signals
-> - Play video with `video()` and `video_player()`, and own playback state in a `PlaybackSession` driven through a `PlayerController`
-> - Build playlists, Live Photos, and the unified `Media` view, and let users pick media with `MediaPicker`
-> - Know which realization draws video on each platform, and what audio support exists today
+> - Enable the `image`, `video`, `video-gpu`, `camera`, and `remote` features and understand what each one links
+> - Display images with `Photo` and `Image`, including caching, placeholders, failure views, load events, accessibility, and reactive filters
+> - Play video with `video()` and `video_player()`, and manage playback state through `PlaybackSession` and `PlayerController`
+> - Render Live Photos, unified `Media` values, single- and multi-select `MediaPicker` controls, and zero-copy `CameraPreview` streams
+> - Choose the right audio crates (`waterkit-audio` and `waterui-visualizer`) and understand how each platform realizes media views
 
-The media stack does two jobs. For images it fetches, decodes progressively, and uploads pixels to the renderer. For video it gives you a *playback session*: an owned object that holds the playlist, the position, the volume, and every other piece of playback state, separate from the view that displays it.
+The media stack separates rendering from state ownership. For images, it fetches, decodes progressively, caches decoded frames in the environment, and uploads pixels to the renderer. For video, it separates playback state into an owned `PlaybackSession` that holds the playlist, playhead, volume, and track selections independently of the view that presents frames. For live capture, `CameraPreview` hands frames from `waterkit-camera` straight to the host GPU without a CPU round-trip.
 
 ## Features and imports
 
-Neither media nor video is on by default. An application that shows no pictures should not link a decoder, and one that never names a web URL should not link an HTTP client, so each capability is its own feature of `waterui`:
+None of the media features are on by default. An application that shows no pictures should not link an image decoder, one that never fetches over the network should not link an HTTP client, and one without live capture should not link camera bindings. Each capability is gated on its own feature of `waterui`:
 
 | Feature | Turns on |
 |---|---|
-| `media` | `waterui::media`: `Photo`, `Image`, `Media`, `MediaPicker`, and the image kind of `asset!` |
-| `video` | `waterui::video` (the playback API) and, together with `media`, `Video`, `VideoPlayer`, `LivePhoto` and the video kinds of `Media` and `MediaPicker` under `waterui::media` |
-| `video-gpu` | WaterUI's own GPU video player; implies `video` and `gpu` |
-| `remote` | the HTTP client that lets `Photo` (and `Url::fetch`) read web URLs |
+| `image` | `waterui::media`: `Photo`, `photo`, `PhotoCache`, `PhotoStatus`, `PhotoEvent`, `Image`, `Media`, `MediaPicker`, `PickerStatus`, and `ImageAsset` |
+| `video` | `waterui::video`: `Video`, `VideoPlayer`, `video()`, `video_player()`, `PlaybackSession`, `PlayerController`, `Playlist`, `MediaItem`, `VideoEvent`, and `VideoAsset`; combined with `image`, also enables `LivePhoto`, `LivePhotoEvent`, and the video variants of `Media` and `MediaPicker` |
+| `video-gpu` | WaterUI's own GPU video player (`waterui-video-gpu`); implies `video` and `gpu` |
+| `camera` | `CameraPreview`, `camera_preview`, `CameraSession`, `CameraFacing`, `CameraOrientation`, and `CameraSessionState`; implies `gpu` |
+| `remote` | the `zenwave` HTTP client used by remote `Photo` URLs, `Url::fetch`, `Data::from_remote`, and `LargeFile::from_remote` |
 
 ```toml
 [dependencies]
-waterui = { version = "0.5", features = ["media", "video", "remote"] }
+waterui = { version = "0.6", features = ["image", "video", "remote"] }
 ```
 
-The examples below log through `waterui::log`, the facade's re-export of `tracing`, so they need no extra dependency.
+Add `video-gpu` on targets that have no native video player to bridge (see [Platform notes](#platform-notes)). It is not implied by `video` because Apple platforms bridge AVPlayer and the web uses `<video>`. Enabling `video-gpu` everywhere is safe, and `wasm32` skips linking it, though an Apple build still compiles it if enabled unconditionally.
 
-Add `video-gpu` on the targets that have no native player to bridge (see [Platform notes](#platform-notes)). It is deliberately not implied by `video`: Apple platforms and the web bridge a player of their own, and an application there would otherwise link one it never runs. Enabling it everywhere is safe but not free: the framework never installs the GPU player on Apple platforms or the web, and a `wasm32` build does not link it, but an Apple build still compiles and links it.
+Without `remote`, a `Photo` pointed at an `https://` URL reports `PhotoEvent::Error` (and `PhotoStatus::Failed`) naming the missing feature. Local files and bundled assets need nothing extra. Video does not go through `remote`, because each video realization fetches streams through its own player.
 
-Without `remote`, a `Photo` pointed at a web URL reports an error that names the missing feature. Local files and bundled assets need nothing extra. Video does not go through `remote`: each video realization loads its sources through its own player.
-
-| Crate | Path | Contents |
+| Crate | Facade path | Contents |
 |---|---|---|
-| `waterui-media` | `waterui::media` | `Photo`, `LivePhoto`, `Media`, `MediaPicker`, `Image`, `Url`, `Filter`, plus re-exports of the common video types |
-| `waterui-video` | `waterui::video` | `Video`, `VideoPlayer`, `PlaybackSession`, `PlayerController`, `Playlist`, `MediaItem`, policies and events |
-| `waterui-image` | `waterui::media::Image` | the image view itself. It lives in its own repository and is re-exported here |
+| `waterui-media` | `waterui::media` | `Photo`, `PhotoCache`, `LivePhoto`, `Media`, `MediaPicker`, `CameraPreview`, `Image`, `Url`, `Filter`, plus common video re-exports |
+| `waterui-video` | `waterui::video` | `Video`, `VideoPlayer`, `PlaybackSession`, `PlayerController`, `Playlist`, `MediaItem`, policies, projections, and `VideoEvent` |
+| `waterui-image` | `waterui::media::Image` | `Image` view and pixel decoding (`water-rs/image`) |
 
-With `media` on, the prelude also re-exports the items at the root of `waterui::media` (`Photo`, `Image`, `Media`, `MediaPicker`, `Url`, and with `video` the video types listed above), as well as the `media` and `video` modules. The examples below still import each type by its path, so you can see where it lives.
-
----
+With `image` enabled, `waterui::prelude::*` exports `Photo`, `photo`, `PhotoEvent`, `Image`, `MediaPicker`, `PickerStatus`, and the `media` module. With `video`, the prelude exports `Video`, `VideoPlayer`, `VideoEvent`, `video_player`, and the `video` module (plus `LivePhoto` and `LivePhotoEvent` when `image` is also on). With `camera`, the prelude exports `CameraPreview`, `camera_preview`, `CameraSession`, `CameraFacing`, `CameraOrientation`, and `CameraSessionState`. The examples below also import items explicitly so you can see where each type lives, and log through `waterui::log` (the facade's `tracing` re-export).
 
 ## Displaying images with `Photo`
 
 ```rust
+use waterui::media::photo;
 use waterui::prelude::*;
-use waterui::media::Photo;
 
 fn avatar() -> impl View {
-    Photo::new("https://static.rust-lang.org/logos/rust-logo-512x512.png")
+    photo("https://static.rust-lang.org/logos/rust-logo-512x512.png")
 }
 ```
 
-`Photo::new` takes `impl IntoComputed<Url>`. That covers a string literal, a `Url`, and the interesting case, a signal. Passing a signal swaps the image when the URL changes without rebuilding the view:
+`photo(...)` (and `Photo::new(...)`) takes `impl IntoPhotoSource`. That covers a `&'static str` URL literal, a `Url`, a reactive signal of `Url`, an `ImageAsset` from `asset!`, or even a signal of `ImageAsset`. Passing a signal swaps the image in place when the source changes without rebuilding the view:
 
 ```rust
-use waterui::prelude::*;
 use waterui::media::{Photo, Url};
+use waterui::prelude::*;
 
 fn hero(selected: Computed<Url>) -> impl View {
     Photo::new(selected).resizable()
 }
 ```
 
-A runtime string is not a `Url`. Parse it with `Url::parse`, which accepts only web URLs and returns an `Option`, and report the failure rather than letting a bad address reach the loader as a local path. For a local file, use `Photo::from_path("/path/to/image.png")`.
+A runtime `String` is not a `Url`. Parse it with `Url::parse`, which accepts only web URLs and returns `Option<Url>`, and report the failure instead of letting a malformed address fall through to the local file loader. For a file already on disk, use `Photo::from_path("/path/to/image.png")`. For a file packaged with your app, pass `asset!("logo.png")` straight to `photo(...)` (see [Assets and fonts](05-assets.md)).
 
-By default a photo keeps its natural pixel size and only scales down when offered less. `.resizable()` lets it fill the bounds its parent proposes, stretching each axis independently. Add `.content_mode(...)` to keep the aspect ratio: `ContentMode::Fit` letterboxes, `ContentMode::Fill` covers the bounds and crops the overflow.
+### Sizing and aspect ratio
+
+By default, a `Photo` keeps its natural pixel size and only shrinks to fit a smaller parent while keeping its aspect ratio. Calling `.resizable()` lets it expand into its parent's proposed bounds and stretches each axis independently unless you also set `.content_mode(...)`: `ContentMode::Fit` letterboxes, while `ContentMode::Fill` covers the bounds and crops the overflow.
 
 ```rust
+use waterui::media::photo;
 use waterui::prelude::*;
-use waterui::media::Photo;
 
 fn cover(url: &'static str) -> impl View {
-    Photo::new(url)
+    photo(url)
         .resizable()
         .content_mode(ContentMode::Fill)
 }
 ```
 
-`ContentMode` here is the layout one from the prelude. Video has its own type of the same name, covered below.
+### Placeholders, failure views, status, and load events
 
-### Load events
+A network image takes time to arrive and may fail. `Photo` gives you four hooks for loading and failure:
 
-`Photo` reports load outcomes through `on_event`. With `video` on, both `waterui::media` and `waterui::media::photo` export a type named `Event`, and the one at the root of `media` is the *video* event, so import the photo one under an alias:
+- `.placeholder(|| view)` renders a static generic slot while loading (skipped when the decoded image is already in `PhotoCache`).
+- `.on_failure(|reason: &str| view)` renders a static generic slot when fetching, decoding, or renderer registration fails.
+- `.status(&binding)` writes `PhotoStatus::{Loading, Ready, Failed(Str)}` into a caller-owned `Binding<PhotoStatus>` and resets to `Loading` whenever the source changes.
+- `.on_event(|event: PhotoEvent| ...)` invokes an event handler on `PhotoEvent::Loaded` or `PhotoEvent::Error(message)`.
 
 ```rust
+use waterui::media::{PhotoEvent, PhotoStatus, photo};
 use waterui::prelude::*;
-use waterui::media::Photo;
-use waterui::media::photo::Event as PhotoEvent;
 
 fn profile_photo() -> impl View {
-    Photo::new("https://static.rust-lang.org/logos/rust-logo-512x512.png")
+    let status: Binding<PhotoStatus> = Binding::default();
+
+    photo("https://static.rust-lang.org/logos/rust-logo-512x512.png")
+        .resizable()
+        .content_mode(ContentMode::Fill)
+        .placeholder(|| text("Loading...").caption())
+        .on_failure(|reason: &str| text!("Failed: {reason}").caption())
+        .status(&status)
         .on_event(|event: PhotoEvent| match event {
             PhotoEvent::Loaded => waterui::log::info!("image loaded"),
             PhotoEvent::Error(message) => waterui::log::error!("image failed: {message}"),
-            // `Event` is non-exhaustive: later releases may add variants.
             _ => {}
         })
+        .a11y_label("Rust logo")
 }
 ```
 
-`Loaded` means the final decoded frame is registered with the renderer and on screen. A frame the renderer refuses reports `Error` instead, never `Loaded`. The handler follows the same extractor pattern as `Button::action`: after the event argument it may take `State<T>` and other environment values.
+`PhotoEvent::Loaded` fires only once the final decoded frame is registered with the render target. If the renderer refuses the frame (for example, exceeding texture limits), `Photo` reports `PhotoEvent::Error` and `PhotoStatus::Failed` instead. The `.on_event` handler follows the same extractor pattern as `Button::action`: after the event argument it may take `State<T>` and other environment values.
 
-Attach `on_event` before any filter. It is a method on `Photo`, and a filter wraps the view in a different type.
+Attach `.on_event`, `.placeholder`, `.on_failure`, `.status`, and `.decorative` before any filter modifier. Those methods live on `Photo`, and a filter wraps the view in a `Filtered<..>` type.
+
+### Accessibility and caching
+
+`Photo` (and `LivePhoto`) publishes `AccessibilityRole::Image` by default. Give meaningful images a spoken description with `.a11y_label(...)`. For purely visual dividers, backgrounds, or ornaments, call `.decorative()` to omit the photo from the accessibility tree entirely.
+
+Decoded images are shared through a bounded LRU `PhotoCache` stored in `Environment` (64 MiB of decoded RGBA8 pixels by default), so remounting a row in a lazy list does not re-fetch or re-decode. Override the budget in your app environment with `env.insert(PhotoCache::new(max_bytes))`, or adjust it at runtime with `cache.set_max_bytes(max_bytes)`.
 
 ### Progressive decoding
 
-For a web URL, `Photo` feeds the HTTP response into an `ImageStreamDecoder` as chunks arrive. The first preview decode is tried at 24 KB, then after every further 96 KB, for up to ten attempts, and only when the bytes look like a format that can decode partially. A low-quality preview then appears before the full image lands, and the final frame replaces it. Preview attempts stop once more than 8 MB has arrived, and the final decode still reads the whole response. A local file is read and decoded in one step. There is nothing to configure.
+For a web URL, `Photo` streams HTTP response chunks into `Image::stream_decoder`. The first preview decode runs at 24 KB, then every additional 96 KB for up to ten attempts when the format supports partial decoding. A low-resolution preview appears before the transfer completes, and the final frame replaces it. Preview attempts stop past 8 MB, while the final decode still reads the full response. Local files decode in one pass.
 
 ### Filters take signals
 
-Filter modifiers come from `FilterViewExt` (in the prelude with the `effects` feature, which the default `gpu` feature implies) and accept anything convertible to an `f32` signal, so a `Binding` drives them live:
+Filter modifiers come from `FilterViewExt` (in the prelude with the `effects` feature, implied by the default `gpu` feature) and accept anything convertible to an `f32` signal:
 
 ```rust
+use waterui::media::photo;
 use waterui::prelude::*;
-use waterui::media::Photo;
 
 fn tunable_photo() -> impl View {
     let blur = Binding::f64(0.0);
     let saturation = Binding::f64(1.0);
 
     vstack((
-        Photo::new("https://static.rust-lang.org/logos/rust-logo-512x512.png")
+        photo("https://static.rust-lang.org/logos/rust-logo-512x512.png")
             .blur(blur.clone())
             .saturation(saturation.clone()),
         slider("Blur radius", &blur).range(0.0..=20.0),
@@ -130,15 +144,15 @@ fn tunable_photo() -> impl View {
 }
 ```
 
-The full catalog and how filters collapse into one GPU pass is in [Filters and visual effects](../05-graphics/04-filters.md).
+See [Filters and visual effects](../05-graphics/04-filters.md) for the full filter catalog and how stacked filters collapse into one GPU pass.
 
 ### Pixels you already have
 
-`Image` is the view underneath `Photo`. Build one directly when the pixels come from somewhere other than a URL:
+`Image` is the underlying pixel view used by `Photo`. Construct it directly when you already have pixel data or encoded bytes in memory:
 
 ```rust
-use waterui::prelude::*;
 use waterui::media::Image;
+use waterui::prelude::*;
 
 fn red_dot() -> impl View {
     // One RGBA8 pixel: `Image::new` asserts `len == width * height * 4`.
@@ -148,62 +162,62 @@ fn red_dot() -> impl View {
 }
 ```
 
-`Image::from_encoded(&bytes)` decodes encoded bytes (PNG, JPEG, GIF, WebP, BMP, ICO and TIFF everywhere; HEIF, HEIC and AVIF where the platform decoder reads them) into an `Image` and returns `Result<Image, String>`. `Image::new_rgba16f` takes half-float RGBA and tone-maps high-dynamic-range values into the standard range on the way in. `image.status()` is a signal that reads `Pending` until a render target first draws the image, then `Ready` or `Refused` with the reason (the image exceeds the target's limits or image budget). A refused image draws nothing.
+`Image::from_encoded(&bytes)` decodes PNG, JPEG, GIF, WebP, BMP, ICO, and TIFF everywhere (plus HEIF, HEIC, and AVIF where the platform decoder supports them) and returns `Result<Image, String>`. `Image::new_rgba16f` accepts linear half-float RGBA pixels and Reinhard tone-maps HDR values into sRGB8 on the way in. `image.status()` returns a signal that reads `ImageStatus::Pending` until a render target first draws the image, then settles to `Ready` or `Refused(error)` if the pixels exceed target limits or image budgets.
 
-Nearest-neighbor sampling for pixel art and icons is `Image::interpolation(Interpolation::Nearest)`. `Interpolation` lives in `waterui-image` and the facade does not re-export it, so an app that needs it adds that crate as a direct dependency.
-
----
+Nearest-neighbor sampling for pixel art or sharp icons is `Image::interpolation(Interpolation::Nearest)`. `Interpolation` lives in `waterui-image` and is not re-exported through the `waterui` facade, so depend on `waterui-image` directly when you need it.
 
 ## Playing video
 
 | Component | Controls | Use for |
 |---|---|---|
-| `Video` | none (raw surface) | custom player UI, background clips |
+| `Video` | none (raw surface) | custom player UI, ambient background clips |
 | `VideoPlayer` | platform-appropriate controls | ordinary playback |
 
-Each has a free-function constructor for the single-item case, taking anything that converts into a `MediaItem` (a `&'static str` or a `Url`):
+Each has a free-function constructor for the single-item case. Both accept `impl IntoVideoSource`: a `&'static str` URL literal, a `Url`, a `MediaItem`, a `VideoSource`, or a bundled `VideoAsset` from `asset!`.
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::video_player;
-use waterui::media::video::video;
+use waterui::video::{video, video_player};
 
 fn trailer() -> impl View {
-    // Paused, with controls. The user starts it.
+    // Paused, with controls. The user starts playback.
     video_player("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
 }
 
 fn ambient_background() -> impl View {
-    // Autoplays, loops, no controls.
+    // Autoplays, loops (`RepeatMode::One`), no controls.
     video("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoyrides.mp4")
 }
 ```
 
-`video()` starts playing as soon as the surface is ready; `video_player()` stays paused. `Video` loops by default (`.loops(false)` to stop at the end). Both take `.content_mode(...)` with the video type of that name, and `.projection(...)` for equirectangular 360-degree sources. `VideoPlayer` hides its controls with `.show_controls(false)`.
+`video(...)` builds an autoplaying session with `RepeatMode::One`, while `video_player(...)` starts paused with `RepeatMode::Off` and controls visible. Both views share the same layout modifiers as `Photo`:
+
+- By default, a video preserves its aspect ratio (`ContentMode::Fit`), taking the offered width and computing height from the source's aspect ratio (16:9 until dimensions are known).
+- `.content_mode(ContentMode::Fill)` fills the entire offered box and crops overflow.
+- `.resizable()` stretches per axis to fill the offered box unless paired with `.content_mode(...)`.
+- `.projection(...)` switches to equirectangular 360-degree playback.
+- `VideoPlayer::show_controls(false)` hides the platform control chrome.
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::video::ContentMode as VideoContentMode;
-use waterui::media::video_player;
+use waterui::video::video_player;
 
 fn cropped_player() -> impl View {
     video_player("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
-        .content_mode(VideoContentMode::Fill)
+        .content_mode(ContentMode::Fill)
         .show_controls(false)
 }
 ```
 
-`ContentMode::Fit` (the default) keeps the aspect ratio inside the bounds; `Fill` covers them and crops; `Stretch` ignores the ratio. A `Fit` video stretches horizontally only: it takes the width it is offered and the height its source's aspect ratio gives at that width, 16:9 until the source reports its size. `Fill`, `Stretch` and an equirectangular projection take the whole proposal. This is the layout contract of the leaf, so a backend that composes the picture from WaterUI views answers with `fit_video` and `FitVideoLayout` from `waterui::video`; see [Backends](../08-internals/04-backends.md).
-
----
+`ContentMode` here is the same `waterui::layout::ContentMode` from the prelude (`waterui::video::ContentMode` re-exports it). Backends that compose a `Fit` video leaf from WaterUI views use `fit_video` and `FitVideoLayout` from `waterui::video`; see [Backends](../08-internals/04-backends.md).
 
 ## Playback sessions
 
-`Video::new` and `VideoPlayer::new` do not take a URL. They take a `PlaybackSession`, the object that owns the playlist, the position, the volume, the track selections, and the transport state:
+`Video::new` and `VideoPlayer::new` take a `PlaybackSession` rather than a URL. The session owns the playlist, playhead, volume, track selections, repeat mode, and transport state:
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::{PlaybackSession, Playlist, Video};
+use waterui::video::{PlaybackSession, Playlist, Video};
 
 fn session_view() -> impl View {
     let session = PlaybackSession::new(Playlist::single(
@@ -213,22 +227,22 @@ fn session_view() -> impl View {
 }
 ```
 
-This split is the point. The view is a projection of the session, not the owner of it, so playback state lives at whatever level of your app actually owns it. WaterUI has no hidden per-view state slots to lose; if a value must survive, you hold it, the same way you hold a `Binding`. See [Reactive state](../02-core/02-reactive.md) for the ownership model.
+The view is a projection of the session, not its owner, so playback state lives at whichever level of your app owns the lifecycle. WaterUI keeps no hidden per-view state slots to lose across tree updates; if state must outlive a subview, hold it the same way you hold a `Binding` (see [Reactive state](../02-core/02-reactive.md)).
 
-A session mounts exactly once, so grab its controller *before* the session moves into a view. `session.controller()` hands out a `PlayerController` that is cheap to clone, so pass one copy to every control that needs it.
+A session mounts once, so call `session.controller()` before moving the session into `Video::new` or `VideoPlayer::new`. `PlayerController` is cheap to clone and safe to pass to every control that needs it.
 
 ### Driving your own transport controls
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::video::ContentMode as VideoContentMode;
-use waterui::media::{PlaybackSession, Playlist, Video};
+use waterui::video::{PlaybackSession, Playlist, RepeatMode, Video};
 
 fn custom_player() -> impl View {
     let session = PlaybackSession::new(Playlist::single(
         "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
     ));
     let controller = session.controller();
+    controller.set_repeat(RepeatMode::Off);
 
     let muted = controller.muted();
     let elapsed = controller.position().map(|position| position.as_secs()).computed();
@@ -238,9 +252,7 @@ fn custom_player() -> impl View {
     let rewind = controller;
 
     vstack((
-        Video::new(session)
-            .content_mode(VideoContentMode::Fit)
-            .loops(false),
+        Video::new(session).content_mode(ContentMode::Fit),
         hstack((
             button("Play").action(move || play.play()),
             button("Pause").action(move || pause.pause()),
@@ -257,7 +269,7 @@ fn custom_player() -> impl View {
 }
 ```
 
-`muted()` returns the session's own `Binding<bool>`, so the toggle and the player read and write the same state with no synchronization code. `position()` returns a `Computed<Duration>`, which maps into whatever the label needs.
+`muted()` returns the session's own `Binding<bool>`, so the toggle and player share state directly. `position()` returns a `Computed<Duration>`, which transforms cleanly into text or a scrub bar.
 
 ### The controller surface
 
@@ -266,15 +278,15 @@ Commands that can fail return `Result<_, PlaybackError>`; the rest return `()`.
 | Command | Notes |
 |---|---|
 | `play` / `pause` / `stop` | `stop` pauses and returns to the start of the item |
-| `step_forward` / `step_backward` | pause and move one frame |
-| `seek(Duration)` | errors before the duration is known, and outside the duration or live window |
-| `seek_relative(f64)` | signed seconds, clamped to the item or live window; errors before the duration is known; panics on a non-finite value |
-| `seek_to_live_edge()` | errors for finite media and before the live window is known |
+| `step_forward` / `step_backward` | pause and step by one frame |
+| `seek(Duration)` | errors before duration is known or outside the duration / live window |
+| `seek_relative(f64)` | signed seconds clamped to the item or live window; errors before duration is known; panics on non-finite input |
+| `seek_to_live_edge()` | errors on finite media or before the live window is known |
 | `next()` / `previous()` / `seek_to_item(id)` | playlist navigation |
-| `set_repeat(RepeatMode)` / `set_shuffle(bool)` | traversal policy |
-| `replace_playlist` / `add_item` / `remove_item(id)` / `move_item(id, index)` | playlist editing |
+| `set_repeat(RepeatMode)` / `set_shuffle(bool)` | traversal policy (`RepeatMode::{Off, One, All}`) |
+| `replace_playlist` / `add_item` / `remove_item(id)` / `move_item(id, index)` | live playlist editing |
 
-Reactive state comes back as signals you can hand straight to views:
+Reactive state is exposed as signals you can hand directly to views:
 
 | Getter | Type |
 |---|---|
@@ -283,32 +295,31 @@ Reactive state comes back as signals you can hand straight to views:
 | `current_item_id()` / `current_item_index()` | `Computed<MediaItemId>` / `Computed<usize>` |
 | `track_catalog()` / `live_window()` | `Computed<TrackCatalog>` / `Computed<Option<LiveWindow>>` |
 | `volume()` / `muted()` / `playback_rate()` / `preserve_pitch()` | shared `Binding`s |
-| `subtitle_selection()` / `audio_track_selection()` / `video_track_selection()` | shared `Binding`s of `Auto`, `Off` or `Track(index)` (no `Off` for audio and video) |
+| `subtitle_selection()` / `audio_track_selection()` / `video_track_selection()` | shared `Binding`s of `Auto`, `Off`, or `Track(index)` (no `Off` for audio and video) |
 | `repeat_mode()` / `shuffle_enabled()` | shared `Binding`s |
 
 ### Volume and mute are separate
 
-`Volume` is a validated linear level in `0.0..=1.0`, and constructing one outside that range panics. Muting is its own boolean binding, so one value can never encode two unrelated states:
+`Volume` is a validated linear level in `0.0..=1.0`. An out-of-range or non-finite value triggers a contract violation (panicking in debug builds and clamping in release builds). Muting is a separate `Binding<bool>`, so muting never overwrites the user's volume level:
 
 ```rust
-use waterui::media::{PlayerController, Volume};
+use waterui::video::{PlayerController, Volume};
 
 fn quiet(controller: &PlayerController) {
     controller.volume().set(Volume::new(0.35));
-    controller.muted().set(true); // the volume is still 0.35 when unmuted
+    controller.muted().set(true); // volume stays 0.35 when unmuted
 }
 ```
 
-`Volume::SILENT` and `Volume::FULL` are the constants; the default is `0.5`.
+`Volume::SILENT` and `Volume::FULL` are constants; the default is `0.5`.
 
-### Playlists
+### Playlists and 360-degree video
 
-`Playlist` is non-empty by construction, so there is no "nothing is playing" state to defend against:
+`Playlist` is always non-empty, so there is no empty-queue state to handle:
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::{PlaybackSession, Playlist, VideoPlayer};
-use waterui::video::{Delivery, MediaItem, MediaMetadata};
+use waterui::video::{Delivery, MediaItem, MediaMetadata, PlaybackSession, Playlist, VideoPlayer};
 
 fn episode_queue() -> impl View {
     let first = MediaItem::new(
@@ -328,19 +339,18 @@ fn episode_queue() -> impl View {
 }
 ```
 
-`Playlist::new(first, remaining)` takes the first item separately to keep the invariant in the type system; `Playlist::single(item)` is the one-item case. `remove_item` refuses the final item with `PlaybackError::CannotRemoveFinalItem` rather than leaving an empty session.
+`Playlist::new(first, remaining)` keeps the non-empty invariant in the type system, and `Playlist::single(item)` is the single-item shorthand. `remove_item` refuses to remove the final item with `PlaybackError::CannotRemoveFinalItem`.
 
-`MediaItem::from` covers plain URLs with progressive delivery. Use `MediaItem::new(url, Delivery::Hls)` or `Delivery::Dash` for adaptive streams. Each item has a stable `MediaItemId` (`item.get_id()`) that survives playlist edits, so collect the ids before the items move into a playlist; `seek_to_item` takes them. Further builders on an item are `.subtitle_track(SubtitleTrack::new(url).label("English").language("en"))` for side-loaded subtitles, `.metadata(...)`, and `.drm(DrmConfiguration::new().license_url(...))` for protected content.
+`MediaItem::from` constructs a progressive item from `&'static str` or `Url`. Use `MediaItem::new(url, Delivery::Hls)` or `Delivery::Dash` for adaptive streams. Each item has a stable `MediaItemId` (`item.get_id()`) that survives playlist edits; collect ids before items move into the playlist if you plan to call `controller.seek_to_item(id)`. Items also accept `.subtitle_track(SubtitleTrack::new(url).label("English").language("en"))`, `.metadata(...)` (populating system media controls and now-playing UI), and `.drm(DrmConfiguration::new().license_url(...))`.
 
-`MediaMetadata` (title, artist, album, artwork URL, duration) populates the platform's system media session and now-playing UI. Repeat and shuffle live on the controller: `RepeatMode::{Off, One, All}`, and `set_shuffle(true)` traverses a stable order derived from item identity without reordering the playlist.
+For equirectangular 360-degree sources, pass `.projection(VideoProjection::Equirectangular(EquirectangularProjection::new(SphericalViewport::new(yaw, pitch, fov))))` to `Video` or `VideoPlayer` (pitch within ±90 degrees, vertical field of view within 30 to 120 degrees).
 
 ### Buffering policy
 
-`PlaybackSession::new` uses `PlaybackPolicy::vod_default()`. For a live stream, pass the realtime policy explicitly:
+`PlaybackSession::new` uses `PlaybackPolicy::vod_default()`. For live streams, choose the realtime policy explicitly:
 
 ```rust
-use waterui::media::{PlaybackSession, Playlist};
-use waterui::video::{Delivery, MediaItem, PlaybackPolicy, Url};
+use waterui::video::{Delivery, MediaItem, PlaybackPolicy, PlaybackSession, Playlist, Url};
 
 fn live_session(stream: Url) -> PlaybackSession {
     PlaybackSession::with_policy(
@@ -350,20 +360,17 @@ fn live_session(stream: Url) -> PlaybackSession {
 }
 ```
 
-Each policy carries a `NetworkPlaybackPolicy` (read it with `policy.network()`) that makes every HLS and DASH bound explicit: maximum manifest and segment bytes, initial bandwidth estimate, buffer thresholds and live catch-up rate limits. A hostile manifest therefore cannot make the player allocate without limit. Both presets use `NetworkPlaybackPolicy::standard()` (4 MB manifests, 64 MB segments, a 5 Mbit/s initial estimate), and `PlaybackPolicy` has no setter to replace it.
+Each policy carries a `NetworkPlaybackPolicy` (accessible via `policy.network()`) that caps manifest bytes (4 MB), segment bytes (64 MB), initial bandwidth estimate (5 Mbit/s), buffer thresholds, and live catch-up rates. An untrusted manifest cannot trigger unbounded allocations.
 
-`.power(PlaybackPowerPolicy::RequireAudioOffload)` or `.power(PlaybackPowerPolicy::RequireAudioVideoTunneling)` on a policy requires a hardware audio-offload or A/V tunnel path. If the platform cannot provide the required path, preparation fails instead of silently starting on another one. The default, `PlatformManaged`, lets the backend choose.
-
----
+`.power(PlaybackPowerPolicy::RequireAudioOffload)` or `.power(PlaybackPowerPolicy::RequireAudioVideoTunneling)` requires a hardware audio-offload or A/V tunnel path. If the host cannot satisfy that path, preparation fails rather than falling back silently. The default, `PlatformManaged`, lets the backend decide.
 
 ## Playback events
 
-`Video` and `VideoPlayer` share one `Event` type, exported as `waterui::media::Event` and `waterui::video::Event`:
+`Video` and `VideoPlayer` share `VideoEvent`, exported at `waterui::video::VideoEvent`, `waterui::media::VideoEvent`, and in the prelude:
 
 ```rust
 use waterui::prelude::*;
-use waterui::media::Event as VideoEvent;
-use waterui::media::video_player;
+use waterui::video::{VideoEvent, video_player};
 
 fn player_with_events() -> impl View {
     video_player("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4")
@@ -382,54 +389,54 @@ fn player_with_events() -> impl View {
 |---|---|
 | `ReadyToPlay` | the current item can start |
 | `PlaybackStateChanged { playing }` | media time started or stopped advancing |
-| `Buffering` / `BufferingEnded` | playback stalled on data, then resumed |
+| `Buffering` / `BufferingEnded` | playback stalled waiting for data, then resumed |
 | `BufferLevel { buffered_ms }` | buffered duration ahead of the playhead |
 | `PlaybackMetrics { metrics }` | periodic diagnostics: A/V drift, dropped frames, rebuffer counts |
-| `PlaybackOutputPathChanged { path }` | the backend chose its media path (`PlatformManaged`, `DecodedPcmGpu`, `AudioOffload`, `AudioVideoTunneling`) |
+| `PlaybackOutputPathChanged { path }` | chosen media path (`PlatformManaged`, `DecodedPcmGpu`, `AudioOffload`, `AudioVideoTunneling`) |
 | `PictureInPictureChanged { active }` / `ExternalPlaybackChanged { active }` | presentation route changed |
-| `TimedMetadata { metadata }` | a container metadata event reached its timestamp |
-| `OfflineDrmKeySetChanged { key_set }` | a persistent license was renewed and the stored key set must be replaced |
-| `NextRequested` / `PreviousRequested` | system or player UI asked to change item |
+| `TimedMetadata { metadata }` | container metadata event reached its timestamp |
+| `OfflineDrmKeySetChanged { key_set }` | a persistent license renewed and its stored key set must be updated |
+| `NextRequested` / `PreviousRequested` | system or player UI requested an item change |
 | `Ended` | the current item reached its end |
 | `Error { message }` | load or playback failure |
 
-The enum is non-exhaustive, so keep a wildcard arm. For state you want to *render*, prefer `controller.phase()` over counting events: it is a signal, so it updates exactly the view that reads it.
-
----
+`VideoEvent` is `#[non_exhaustive]`, so keep a wildcard arm. For UI state you render on screen, prefer `controller.phase()` over tracking events by hand.
 
 ## Live Photos
 
-`LivePhoto` is composed in Rust from a `Photo`, a muted autoplaying `Video`, and a long-press gesture. No per-platform live-photo primitive is involved, so it behaves the same anywhere photos and video work. It needs the `video` feature.
+`LivePhoto` is composed in Rust from a `Photo`, a muted autoplaying `Video`, and a long-press gesture. Because no platform-specific live-photo FFI primitive is involved, it behaves consistently anywhere both `image` and `video` are enabled.
 
 ```rust
+use core::time::Duration;
+
+use waterui::media::live::LivePhotoSource;
+use waterui::media::{LivePhoto, LivePhotoEvent};
 use waterui::prelude::*;
-use waterui::media::LivePhoto;
-use waterui::media::live::{Event as LiveEvent, LivePhotoSource};
 
 fn memory(source: LivePhotoSource) -> impl View {
     LivePhoto::new(source)
-        .activation_duration_ms(400)
-        .on_event(|event: LiveEvent| match event {
-            LiveEvent::MotionStarted => waterui::log::info!("motion started"),
-            LiveEvent::MotionEnded => waterui::log::info!("motion ended"),
-            LiveEvent::MotionFailed(message) => waterui::log::warn!("motion failed: {message}"),
+        .resizable()
+        .content_mode(ContentMode::Fill)
+        .activation_duration(Duration::from_millis(400))
+        .on_event(|event: LivePhotoEvent| match event {
+            LivePhotoEvent::MotionStarted => waterui::log::info!("motion started"),
+            LivePhotoEvent::MotionEnded => waterui::log::info!("motion ended"),
+            LivePhotoEvent::MotionFailed(message) => waterui::log::warn!("motion failed: {message}"),
             _ => {}
         })
 }
 ```
 
-Press and hold for `activation_duration_ms` (250 ms by default) and the motion clip plays once over the still image, then the still returns. `MotionFailed` carries the playback error and also puts the still back, so a handler can tell a completed motion from one that never played. `LivePhoto::new` accepts `impl IntoComputed<LivePhotoSource>`, so the pair can come from a signal, usually one a `MediaPicker` produced. For files your app ships, build it with `LivePhotoSource::new(image_url, video_url)` from the URLs that `ImageAsset::url` and `VideoAsset::url` resolve (see [Assets](05-assets.md)). The still is resizable, so the Live Photo fills the bounds its parent proposes.
-
----
+Holding for `activation_duration` (250 ms by default) plays the motion clip once over the still frame, then restores the still. `MotionFailed` carries the playback error and restores the still as well, so observers can tell a finished clip from a failed load. `LivePhoto::new` takes `impl IntoSignal<LivePhotoSource>`, accepts `.resizable()`, `.content_mode(...)`, and `.decorative()`, and publishes `AccessibilityRole::Image` by default. For bundled assets, construct `LivePhotoSource::new(image_url, video_url)` from the URLs resolved by `ImageAsset::url` and `VideoAsset::url` (see [Assets and fonts](05-assets.md)).
 
 ## The unified `Media` enum
 
-When your data model can hold any of the three kinds, `Media` implements `View` and picks the component for you:
+When a data model can hold a photo, a video, or a Live Photo, `Media` implements `View` and chooses the matching component:
 
 ```rust
-use waterui::prelude::*;
 use waterui::media::live::LivePhotoSource;
 use waterui::media::{Media, Url};
+use waterui::prelude::*;
 
 fn feed(memory: LivePhotoSource) -> impl View {
     vstack((
@@ -446,100 +453,146 @@ fn feed(memory: LivePhotoSource) -> impl View {
 
 | Variant | Renders as | Needs |
 |---|---|---|
-| `Media::Image(url)` | `Photo` | `media` |
-| `Media::Video(url)` | `video_player(url)`: paused, with controls | `video` |
-| `Media::LivePhoto(source)` | `LivePhoto` | `video` |
+| `Media::Image(url)` | `Photo` | `image` |
+| `Media::Video(url)` | `video_player(url)` (paused, with controls) | `image` + `video` |
+| `Media::LivePhoto(source)` | `LivePhoto` | `image` + `video` |
 
-`Media` is non-exhaustive, so a `match` over it needs a wildcard arm. For a feed whose membership changes, render it from a reactive collection so items diff by identity; see [Lists](../03-ui/05-lists.md).
-
----
+`Media` is `#[non_exhaustive]`, so a `match` over it needs a wildcard arm. For a feed whose items change over time, render it from a reactive collection so rows diff by identity; see [Lists](../03-ui/05-lists.md).
 
 ## Media picker
 
-`MediaPicker` renders as a button that opens the platform's media selection dialog. It needs the `std` feature of `waterui-media`, which the facade leaves on.
+`MediaPicker` renders as a tappable button that opens the platform's media selection sheet, writes `Media` values directly into your binding, and reports progress or errors through `PickerStatus`. It supports both single-item and multi-item selection:
 
 ```rust
-use waterui::prelude::*;
-use waterui::media::media_picker::{MediaFilter, MediaPicker, Selected};
 use waterui::media::Media;
+use waterui::media::media_picker::{MediaFilter, MediaPicker, PickerStatus};
+use waterui::prelude::*;
 
 fn picker_demo() -> impl View {
-    let selection: Binding<Option<Selected>> = Binding::default();
-    let picked: Binding<Option<Media>> = Binding::default();
+    let avatar: Binding<Option<Media>> = Binding::default();
+    let gallery: Binding<Vec<Media>> = Binding::default();
+    let status: Binding<PickerStatus> = Binding::default();
 
     vstack((
-        MediaPicker::new(&selection)
+        MediaPicker::new("Choose avatar", &avatar)
             .filter(MediaFilter::Image)
-            .label(text("Choose a photo"))
-            .on_change(
-                &selection,
-                |selected: Option<Selected>, State(picked): State<Binding<Option<Media>>>| {
-                    picked.set(selected.map(Selected::load));
-                },
-            )
-            .state(&picked),
-        Dynamic::watch(picked, |media| match media {
+            .status(&status),
+        MediaPicker::multiple("Add photos", &gallery)
+            .filter(MediaFilter::Image)
+            .limit(10)
+            .status(&status),
+        Dynamic::watch(avatar, |media| match media {
             Some(media) => AnyView::new(media),
-            None => AnyView::new(text("Nothing chosen yet")),
+            None => AnyView::new(text("No avatar chosen yet")),
         }),
     ))
+    .spacing(12.0)
 }
 ```
 
-`filter` accepts a signal, so the allowed kind can change while the view is live. The default filter is `Image` and the default label is "Select Media".
+Pre-populating `avatar` or `gallery` seeds an initial selection before the user taps; cancelling the dialog or hitting an error leaves the existing binding unchanged. `status` transitions through `PickerStatus::Idle`, `PickerStatus::Loading`, and `PickerStatus::Failed(Str)`.
+
+`.filter(...)` takes a signal of `MediaFilter`, so the allowed media kind can update while the view is live. The default filter is `MediaFilter::Image`:
 
 | Filter | Selects | Needs |
 |---|---|---|
-| `MediaFilter::Image` | a still image | `media` |
-| `MediaFilter::Video` | a video | `video` |
-| `MediaFilter::LivePhoto` | a paired still and motion clip | `video` |
+| `MediaFilter::Image` | still image | `image` |
+| `MediaFilter::Video` | video clip | `image` + `video` |
+| `MediaFilter::LivePhoto` | paired still and motion clip | `image` + `video` |
 
-The binding fills with a `Selected`. Borrow the payload with `media()`, or take ownership with `load()`; both give a `Media` whose URLs are local file paths:
+Each selected `Media` carries local file URLs ready to pass to `Photo`, `video_player`, `LivePhoto`, or your own upload pipeline:
 
 ```rust
 use waterui::media::Media;
-use waterui::media::media_picker::Selected;
 
-fn describe(selected: &Selected) {
-    match selected.media() {
+fn describe(media: &Media) {
+    match media {
         Media::Image(url) => waterui::log::info!("selected image: {url}"),
         Media::Video(url) => waterui::log::info!("selected video: {url}"),
         Media::LivePhoto(source) => waterui::log::info!(?source, "selected live photo"),
-        _ => waterui::log::info!("selected media of a newer kind"),
+        _ => waterui::log::info!("selected media of another kind"),
     }
 }
 ```
 
-A dialog that fails to open, or a selection that fails to load, is logged through `tracing` and leaves the binding unchanged. Whether the dialog can return a Live Photo depends on the platform.
+Whether the system picker can return a Live Photo depends on the platform dialog.
 
----
+## Camera preview
+
+Enable the opt-in `camera` feature (`features = ["camera"]`) to render a live camera feed with `camera_preview` / `CameraPreview`. Frames stream from `waterkit-camera` straight into the host GPU through `ExternalFrameView` with no CPU round-trip.
+
+```rust
+use waterui::media::{CameraFacing, CameraOrientation, CameraSession, CameraSessionState, camera_preview};
+use waterui::prelude::*;
+
+fn selfie_camera() -> impl View {
+    let camera = CameraSession::front();
+    let toggle_camera = camera.clone();
+    let status = camera.state().map(|state| match state {
+        CameraSessionState::Idle => Str::from_static("Idle"),
+        CameraSessionState::Starting => Str::from_static("Starting camera..."),
+        CameraSessionState::Running { width, height } => Str::from(format!("{width}x{height}")),
+        CameraSessionState::Error(message) => message,
+        _ => Str::from_static("Unknown"),
+    });
+
+    vstack((
+        camera_preview(&camera)
+            .content_mode(ContentMode::Fill)
+            .mirrored(true)
+            .orientation(CameraOrientation::Automatic)
+            .height(320.0),
+        hstack((
+            text(status).caption(),
+            button("Flip").action(move || {
+                let next = match toggle_camera.facing().map(|b| b.snapshot()) {
+                    Some(CameraFacing::Front) => CameraFacing::Back,
+                    _ => CameraFacing::Front,
+                };
+                toggle_camera.set_facing(next);
+            }),
+        ))
+        .spacing(12.0),
+    ))
+}
+```
+
+`CameraSession` has constructors for the platform default (`CameraSession::new()`), front camera (`CameraSession::front()`), rear camera (`CameraSession::back()`), a specific device identifier (`CameraSession::device(id)`), or an already-opened `Arc<waterkit_camera::Camera>` (`CameraSession::from_camera`).
+
+- `.content_mode(...)` takes a `ContentMode` or signal of one (`Fit` letterboxes, `Fill` crops and is the default).
+- `.mirrored(...)` takes `impl IntoSignal<bool>` to flip horizontally (standard for front-facing selfie previews).
+- `.orientation(...)` takes `impl IntoSignal<CameraOrientation>` (`Automatic`, `Portrait`, `LandscapeRight`, `PortraitUpsideDown`, `LandscapeLeft`).
+- `camera.state()` exposes `Computed<CameraSessionState>` and `camera.resolution()` exposes `Computed<Option<(u32, u32)>>`.
+- `camera.on_frame(|frame| ...)` registers a zero-copy GPU observer called on each captured frame before presentation. Live analyzers such as barcode scanners inspect frames there instead of opening a second capture pipeline.
+
+Camera access requires declaring `[permissions.camera]` in `Water.toml` and requesting `Permission::Camera` at runtime through `waterkit-permission` (see [Project structure](../01-getting-started/04-project-structure.md)).
 
 ## Audio
 
-There is no audio-only component. What exists today:
+The `waterui` facade has no dedicated audio-only player view yet. For bundled files, `AudioAsset` (behind the default `assets` feature on non-wasm targets) resolves a packaged clip through `audio.url(&resources)` or `audio.path(&resources)`; see [Assets and fonts](05-assets.md).
 
-- `AudioAsset` (from the `assets` feature, not on wasm32) is a handle to an audio file in your asset bundle. `audio.url(&resources)` resolves it to a `Url` and `audio.path(&resources)` to a filesystem path. See [Assets](05-assets.md).
-- A `MediaItem` is built from any `Url`, and its `MediaMetadata` feeds the platform's now-playing UI, so an audio file can be described as an item and queued in a `Playlist`.
-- Playback goes through the same `PlaybackSession` and `PlayerController` as video, hosted by a mounted `Video` or `VideoPlayer`.
+For standalone playback, recording, or system media controls, depend on `waterkit-audio` (`0.4`) directly. It provides `AudioPlayer`, spatial audio via `SpatialScene`, streaming PCM output via `StreamingAudioPlayer`, microphone recording via `AudioRecorder`, and lock-screen / Now Playing integration via `MediaSession`. Recording requires the `microphone` permission in `Water.toml` and runtime approval via `waterkit-permission`.
 
-The gap is a view and a backend contract designed for audio on its own: no audio-only player view, no waveform or level meter, and no microphone capture in the facade. Whether each backend plays an audio-only item through `Video` is not specified by the playback API, so test it on the platforms you ship to rather than assume it.
+For real-time audio visualization, the `waterui-visualizer` satellite crate draws `Waveform`, `SpectrumBars`, and `RadialSpectrum` on WaterUI's retained `Canvas` from either a live `AudioCapture` microphone source or a reactive `Computed<Samples>` signal.
 
----
+If you already mount a `Video` or `VideoPlayer`, a `MediaItem` can also carry an audio URL with `MediaMetadata`, though whether a given video backend plays audio-only items without a video track depends on the backend; test on your target platforms or reach for `waterkit-audio` directly.
 
 ## Platform notes
 
-Realization follows the framework's design principles: an Apple backend bridges the platform's own controls, and the self-drawn backends draw.
+Native backends bridge platform media frameworks; self-drawn backends draw frames themselves.
 
-- **Apple platforms** (macOS, iOS) bridge AVPlayer and AVKit for `Video` and `VideoPlayer`, so they need no `video-gpu`. Picture in picture and external playback arrive as the matching events.
-- **The web** uses the browser's `<video>` element, and `video-gpu` links nothing on `wasm32`. The element plays what the browser plays: progressive sources everywhere and HLS where the browser reports support, while DASH and DRM-protected items fail with a playback error. The browser owns buffering, so the policy's buffering values have no effect. It cannot step by frame or select embedded audio and video tracks, and GPU filters do not apply to its pixels. Side-loaded subtitles become `<track>` children.
-- **Every other platform** (Android through Hydrolysis, Windows, Linux) uses WaterUI's own GPU video player. Enable the `video-gpu` feature there. It decodes video for GPU rendering and audio to PCM, and may use hardware audio offload or a tunnel when the policy asks for one. ExoPlayer and Media3 are not used.
-- **The output path** a backend chose arrives as `PlaybackOutputPathChanged`. It is never a silent fallback: a required power path that the platform cannot satisfy fails preparation.
-- **HDR.** To observe HDR sources, read `VideoTrackInfo::is_hdr()` from `controller.track_catalog()`.
-- **Still images** go through the platform decoder on Apple platforms and Android for HEIF, HEIC and AVIF, and for PNG or JPEG files that carry a color profile. Every other image, and every image on other platforms, goes through the software decoder, and a failed platform decode is retried there. `Image::from_encoded_with_path` also returns the `DecodePath` it took.
-- **Live Photos** work wherever photos and video do, because they are a Rust-side composition. Whether the *picker* can return one depends on the platform dialog.
+| Target | Video realization | Notes |
+|---|---|---|
+| Apple (macOS, iOS) | AVPlayer and AVKit | Does not need `video-gpu`. Picture in picture and external playback arrive as `VideoEvent` variants. |
+| Web (`wasm32`) | Browser `<video>` | `video-gpu` links nothing. Progressive sources work everywhere and HLS works where the browser supports it; DASH and DRM report errors. Browser controls buffering (policy buffering parameters have no effect), frame stepping and embedded track selection are unavailable, GPU filters do not apply to `<video>`, and side-loaded subtitles attach as `<track>` children. |
+| Hydrolysis (Android, Windows, Linux) | `waterui-video-gpu` | Enable the `video-gpu` feature on `waterui` so the `water` CLI turns on Hydrolysis's GPU video realization. Decodes video directly for GPU presentation and audio to PCM, honoring hardware audio offload or A/V tunneling when the policy requires it. |
 
-Platform support tiers are in [Platforms](../01-getting-started/05-platforms.md).
+To customize Hydrolysis's audio route, silence skipping, or DRM license transport, depend on `waterui-video-gpu` directly and insert `VideoGpuOptions` into the app `Environment`. You can also enumerate outputs with `waterui_video_gpu::audio_output_devices()`.
 
----
+The active output path arrives as `VideoEvent::PlaybackOutputPathChanged`. Required power policies fail preparation if the platform cannot satisfy them rather than falling back silently. To detect HDR video streams, check `VideoTrackInfo::is_hdr()` on `controller.track_catalog()`.
 
-Next: [Maps and Location](02-maps.md), which embeds an interactive map, drops annotations, and follows the user's position.
+For still images, Apple platforms and Android route HEIF, HEIC, AVIF, and color-profiled PNG/JPEG files through the platform decoder; everything else uses the software decoder, and platform decode failures fall back to software. `Image::from_encoded_with_path` reports the `DecodePath` taken. Because `LivePhoto` is composed in Rust over `Photo` and `Video`, it works anywhere both work, though whether `MediaPicker` returns a Live Photo depends on the system picker.
+
+Platform support tiers are listed in [Platforms](../01-getting-started/05-platforms.md).
+
+Next: [Maps and location](02-maps.md), where you embed interactive maps, manage two-way camera and pin selection bindings, and configure the GPU vector map renderer.

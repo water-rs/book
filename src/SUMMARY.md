@@ -44,7 +44,7 @@
 # Part V: Graphics and Effects
 
 - [Canvas Drawing](05-graphics/01-canvas.md)
-- [GPU Content with GpuContentView](05-graphics/02-gpu-surface.md)
+- [GPU Content with GpuView](05-graphics/02-gpu-surface.md)
 - [Shaders](05-graphics/03-shaders.md)
 - [Filters and Visual Effects](05-graphics/04-filters.md)
 - [Particle Systems](05-graphics/05-particles.md)

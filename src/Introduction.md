@@ -3,8 +3,8 @@
 > **In this chapter, you will:**
 > - Learn what WaterUI is and how it reaches each platform
 > - See which backends are mainline, which are experimental, and what each one renders with
-> - Find your way around the framework repository and this book
-> - Read a working counter written in WaterUI
+> - Find your way around the framework repository, its satellite crates, and this book
+> - Read a complete, compiling counter written in WaterUI
 
 > **Pinned to upstream:** every example and API name in this book is
 > verified against [waterui {{waterui_branch}} `{{waterui_commit_short}}`](https://github.com/water-rs/waterui/commit/{{waterui_commit}})
@@ -13,62 +13,76 @@
 
 ## What is WaterUI?
 
-WaterUI is a cross-platform, reactive, declarative UI framework for Rust. You
-describe your interface as a tree of `View` values; the framework decides how
-each node is realized on the current platform. Component semantics and API are
-defined once in Rust, and every backend realizes them with its own platform's
-look.
+WaterUI is a cross-platform UI framework for Rust. You describe your interface
+as a tree of `View` values, and the backend you build for turns each node into
+pixels and input on the target platform. You define component semantics once in
+Rust, and each backend gives them its platform's look.
 
-On Apple platforms that means the platform's own controls. Where a control
-carries the whole semantic, the backend uses it; otherwise it composes AppKit
-or UIKit views. On Android, the web and the desktop, the Hydrolysis backend
-draws every component itself. Which one you get is a property of the backend
-you build for, not a fallback after a failed native call.
+On Apple platforms that means AppKit and UIKit controls driven directly from
+Rust through `objc2`. Where a platform control covers the full semantic, the
+Apple backend uses it; otherwise it composes AppKit or UIKit views. On Android,
+Windows, Linux, and the web, the Hydrolysis backend lays out and draws every
+component itself. You pick the backend at build time; WaterUI never falls back
+from one renderer to another at runtime.
 
 ```text
                                   ┌─ Apple backend → AppKit / UIKit (objc2)
 Rust View tree → backend contracts┤
-                                  └─ Hydrolysis    → HWUI RenderNode display lists
-                                                     or Cherenkov (GPU, or CPU)
+                                  └─ Hydrolysis    → Cherenkov (GPU and/or CPU)
+                                                     or Android HWUI RenderNodes
 ```
 
-Updates are **fine-grained**. `Binding<T>`, `Computed<T>`, and signal-aware
-component inputs update the affected value in place. There is no structural
-diff pass over the tree, and changing one label does not rebuild its siblings.
-The reactive engine is the [`nami`](https://crates.io/crates/nami) crate from
-crates.io, re-exported as `waterui::reactive`; the
-[reactive chapter](02-core/02-reactive.md) covers it.
+Updates are fine-grained. `Binding<T>`, `Computed<T>`, and signal-aware
+component inputs mutate only the affected property or leaf in place. There is
+no virtual-tree diff pass, and updating one label does not rebuild its
+siblings. Reactivity comes from the [`nami`](https://crates.io/crates/nami)
+crate on crates.io, re-exported as `waterui::reactive`; the
+[reactive chapter](02-core/02-reactive.md) covers it in detail.
 
 ## Backends
 
-Two backends are mainline. Their integration checks define the framework's
+Two backends are mainline. Their integration suites define the framework's
 release contract.
 
 | Backend | Targets | Realization |
 |---------|---------|-------------|
-| Apple | macOS, iOS | AppKit and UIKit, driven from Rust through `objc2`; no FFI layer in between |
-| Hydrolysis | Android, Windows, Linux, Web, and macOS on request | Self-drawn. Renders through Cherenkov, the 2D engine in the same repository; on Android it can also paint through HWUI |
+| Apple | macOS, iOS | AppKit and UIKit via `objc2`, with a thin Swift host and no C FFI bridge in between |
+| Hydrolysis | Android, Windows, Linux, Web, and macOS or iOS on request | Self-drawn through Cherenkov, the 2D engine in this repository; on Android it can also paint through HWUI `RenderNode` display lists |
 
-Hydrolysis is the self-drawn realization and also the Android backend. On
-Android it has two painters: the default `gpu` painter renders through
-Cherenkov into a `SurfaceView`, and the `hwui` painter records its layer tree
-into HWUI `RenderNode` display lists. `water run --platform android --painter
-hwui` picks the second, and the `painter` key of the `[hydrolysis]` table in
-`Water.toml` sets the project default. Cherenkov has a GPU renderer (`cherenkov-gpu`), which
-Hydrolysis uses on phones, tablets and desktops, and a CPU rasterizer
-(`cherenkov-cpu`) for microcontroller-class targets; the renderer is chosen per
-target at build time, never as a runtime fallback. Hydrolysis is
-theme-independent: style packages such as `hydrolysis-m3`, a Material Design 3
-package, implement the public widget and theme contracts on top of it.
+On Android, Hydrolysis supports three painters:
 
-Android, Windows and the web build with Hydrolysis by default, and macOS with
-the Apple backend. On Linux the `water` CLI defaults to the experimental GTK
-backend, so pass `--backend hydrolysis` to build with Hydrolysis there; the same
-flag selects Hydrolysis on macOS.
+- `gpu` (default): renders through Cherenkov GPU into a `SurfaceView`.
+- `cpu`: renders RGBA8 frames through Cherenkov CPU into a `SurfaceView` via `ANativeWindow`.
+- `hwui`: records the layer tree into Android HWUI `RenderNode` display lists (raises the app minimum to API 34).
 
-GTK, WinUI and TUI backends are **experimental**. They have no stability or
-completeness guarantee and live in their own repositories, outside the
-framework tree; they never hold back a mainline release.
+Pass `water run --platform android --painter hwui` (or `cpu`) for a single run,
+or set `painter` under `[hydrolysis]` in `Water.toml` as the project default.
+
+Cherenkov has a GPU renderer (`cherenkov-gpu`) and a CPU rasterizer
+(`cherenkov-cpu`, which needs no `wgpu`). A GPU-only build fails with an
+unsupported-device error if the host lacks the required native GPU API. A
+Hydrolysis build that compiles both `gpu` and `cpu` (the default on desktop
+Linux, Windows, and offscreen previews) renders on the GPU when a usable
+hardware adapter is present and on the CPU otherwise. You can also compile
+CPU-only via `render = "cpu"` in `Water.toml` or the `cpu` Cargo feature.
+
+Hydrolysis itself is theme-independent: `hydrolysis-style` defines the public
+widget and theme contracts, and style packages implement them in separate
+repositories. Two first-party themes ship today: `hydrolysis-m3` (Material
+Design 3, the default) and `hydrolysis-glass` (translucent glass surfaces built
+on Cherenkov backdrop materials). Pick one with `[hydrolysis] theme = "glass"`
+in `Water.toml` or `--theme glass` on `water run` and `water preview`.
+
+Android, Windows, and the web build with Hydrolysis by default; macOS and iOS
+default to the Apple backend. On Linux the `water` CLI still defaults to the
+experimental GTK4 backend for an undeclared project, so pass
+`--backend hydrolysis` or declare `[platforms.linux] backend = "hydrolysis"` in
+`Water.toml`.
+
+The GTK4 (`waterui-gtk`), WinUI (`waterui-winui`), and TUI (`waterui-tui`)
+backends are experimental. They live in their own repositories outside the
+framework tree, carry no stability guarantee, and never hold back a mainline
+release.
 
 ### Platform support
 
@@ -76,94 +90,112 @@ framework tree; they never hold back a mainline release.
 |------|-----------|---------|
 | 1 | macOS, iOS, Android | Tested on real devices |
 | 2 | Windows, Linux | Built and tested in CI; failures fixed promptly |
-| 3 | GTK, WinUI and TUI backends | Experimental |
+| 3 | GTK4, WinUI, and TUI backends | Experimental |
 
-A few constraints are worth knowing before you pick a target:
+A few hard limits apply from the start:
 
-- Apple support is ARM64 only: `aarch64-apple-darwin`, `aarch64-apple-ios`
-  and `aarch64-apple-ios-sim`. Intel Apple targets are retired, and asking for
-  one fails with an unsupported-target error.
-- GPU rendering on Linux and Android goes through Vulkan only, and on Windows
-  through DX12 only. A device without that API fails with an unsupported-device
-  error rather than switching to another API.
-- GL serves only web browsers without WebGPU, for compatibility. It gets no
-  significant investment and is expected to go away once WebGPU is widespread.
-- Windows does not support dynamic linking; development builds link statically.
+- Apple targets are ARM64 only (`aarch64-apple-darwin`, `aarch64-apple-ios`,
+  `aarch64-apple-ios-sim`). Intel Macs and Intel iOS simulators are retired,
+  and requesting one fails with an unsupported-target error.
+- Minimum OS floors are macOS 26.0 and iOS 26.0 (raised to 27.0 when bundling a
+  web frontend with `include_web!`), and Android API 33 (API 34 with the `hwui`
+  painter), built with Gradle 9.7.1.
+- GPU rendering compiles one graphics API per platform: Vulkan only on Linux
+  and Android (`gpu` painter), DX12 only on Windows, Metal on Apple, and WebGPU
+  in browsers. OpenGL exists only as a compatibility path for browsers without
+  WebGPU and is planned for removal once WebGPU is widespread.
+- Windows does not support dynamic linking, so development builds link
+  statically there.
 
-WaterUI is pre-1.0, so public APIs still change between releases. Pick one
-backend to start; you do not need the rest.
+WaterUI is pre-1.0, so public APIs can still change between minor releases.
+Start with one backend; you do not need the rest installed to learn the
+framework.
 
-## Repository layout
+## Repository layout and ecosystem
 
-You depend on the single `waterui` crate. It is a facade that re-exports the
-rest through `waterui::prelude::*` and named modules, and heavyweight
-components are optional Cargo features: turning one off removes its
-dependencies from your build. The facade crate itself is a thin
-`facade.rs` over the implementation in `src/`. The map below is for reading
-the framework source, not a list of dependencies to add.
+Your app depends on the single `waterui` crate. It is a facade (`facade.rs`
+over `src/`, which builds `waterui-internal`) that re-exports foundations and
+components through `waterui::prelude::*` and named modules. Heavyweight
+components sit behind optional Cargo features so disabling a feature strips its
+dependencies from your build.
 
-| Path | Crate | Role |
-|------|-------|------|
-| `src/`, `facade.rs` | `waterui`, `waterui-internal` | The facade, its prelude, and the implementation behind it |
-| `core/` | `waterui-core` | `View`, `Environment`, `AnyView`, layout and accessibility contracts |
-| `components/` | component crates, grouped by domain | `foundation/` (layout, text, controls, forms, navigation, shapes, color, icons), `visual/` (`waterui-graphics`), `multimedia/`, `data/`, `platform/`, `assets/`, `devtools/`, `icon/` (icon sets) |
-| `backends/core` | `waterui-backend-core` | Contracts shared by every backend |
-| `backends/apple` | `waterui-apple` | The Apple backend, with its thin Swift host (`Sources/WaterUI`, published by the root `Package.swift`) |
-| `backends/hydrolysis` | `hydrolysis` | The self-drawn backend, with its Android host (Gradle project) |
-| `graphics/cherenkov/` | `cherenkov`, `cherenkov-*` | The 2D engine Hydrolysis renders through |
-| `graphics/filtrate/` | `filtrate`, `filtrate-*` | The GPU filter library behind `.filter(...)` and `.effect(...)` |
+The table below maps the upstream `waterui` repository for reading framework
+source, not as a list of crates to add to `Cargo.toml`.
+
+| Path | Crates | Role |
+|------|--------|------|
+| `src/`, `facade.rs` | `waterui`, `waterui-internal` | Facade crate, prelude, and internal wiring |
+| `core/` | `waterui-core` | `View`, `Environment`, `AnyView`, layout and reactive contracts |
+| `components/foundation/` | `waterui-layout`, `waterui-text`, `waterui-controls`, `waterui-form`, `waterui-navigation`, `waterui-shape`, `waterui-color`, `waterui-icon`, `waterui-accessibility`, `waterui-animation`, `waterui-capture`, `waterui-interaction`, `waterui-structural-transition` | Core UI primitives, accessibility, animation, transitions, capture, and interaction |
+| `components/visual/` | `waterui-graphics`, `waterui-markdown` | Canvas, GPU surface contracts, gradients, and Markdown |
+| `components/multimedia/`, `data/` | `waterui-media`, `waterui-video`, `waterui-map` | Media, video, and map abstractions |
+| `components/platform/` | `waterui-webview`, `waterui-chromium`, `waterui-widgets`, `waterui-ts` (`schema`, `engine`, `jsc`, `quickjs`) | WebView, Chromium bridge, home-screen widgets, and TypeScript views |
+| `components/assets/`, `devtools/`, `icon/` | `waterui-assets*`, `waterui-inspector*`, `waterui-preview*`, `waterui-mcp-protocol`, icon sets (`lucide`, `material`, `fontawesome7`) | Asset pipeline, devtools, and bundled icon crates |
+| `backends/core` | `waterui-backend-core` | `App`, `Window`, and shared backend contracts |
+| `backends/apple` | `waterui-apple` | Apple backend (AppKit/UIKit via `objc2`) and its thin Swift host |
+| `backends/hydrolysis`, `backends/hydrolysis-style` | `hydrolysis`, `hydrolysis-style` | Self-drawn backend (including the Android Gradle host) and style contracts |
+| `graphics/cherenkov/` | `cherenkov`, `cherenkov-gpu`, `cherenkov-cpu`, `cherenkov-record`, ... | 2D rendering engine behind Hydrolysis |
+| `graphics/filtrate/` | `filtrate`, `filtrate-core`, `filtrate-derive` | GPU filter library behind `.filter(...)` and `.effect(...)` |
 | `cli/` | `waterui-cli` | The `water` command |
-| `macros/` | `waterui-macros` | `text!`, `#[preview]`, `#[derive(Identifiable)]` and friends |
-| `utils/`, `testing/` | `waterui-locale`, `waterui-url`, `waterui-testing`, ... | Supporting crates and the semantic UI test harness |
+| `macros/` | `waterui-macros` | `text!`, `#[preview]`, `#[form]`, `#[state]`, `#[derive(Identifiable)]`, `#[waterui::test]`, and friends |
+| `utils/`, `testing/` | `waterui-locale`, `waterui-locale-parser`, `waterui-url`, `waterui-easing`, `waterui-frame-rate`, `waterui-meta`, `waterui-testing`, ... | Utilities and the semantic UI test harness |
 
-Several things you may remember from earlier versions of WaterUI are gone from
-this tree: the Dew CPU renderer, the hand-written Android View backend, the
-C ABI bridge crate, and the in-tree copy of `nami`. The CLI generates the glue
-a native host needs, so your crate never writes it.
+Older pieces from early WaterUI versions are gone: the Dew CPU renderer, the
+hand-written Android View backend, the C ABI bridge crate (`waterui-ffi`), and
+the in-tree copy of `nami`. The `water` CLI generates the host project glue, so
+your crate never writes FFI exports.
 
-Self-drawn components and style packages live in their own `water-rs`
-repositories and own their implementations, tests and releases. Charts,
-barcodes and particles are examples: the `waterui` facade re-exports them as
-`waterui::chart`, `waterui::barcode` and `waterui::particle` behind the
-optional features of the same names, but their source is not under the
-framework's `components/` directory. Canvas drawing stays in the tree, in
-`waterui-graphics`, and you reach it as `waterui::canvas` with the `canvas`
-feature; the [graphics part](05-graphics/01-canvas.md) covers it.
+### Satellite repositories
+
+Self-drawn components, style packages, experimental backends, and companion
+tools live in separate repositories under `water-rs` on their own release lines:
+
+| Group | Crates |
+|-------|--------|
+| Split components | `waterui-chart`, `waterui-barcode`, `waterui-particle`, `waterui-transition`, `waterui-image`, `waterui-svg`, `waterui-math`, `waterui-mermaid`, `waterui-video-gpu`, `waterui-map-gpu` |
+| Style packages | `hydrolysis-m3`, `hydrolysis-glass` |
+| Experimental backends | `gtk-backend`, `winui-backend`, `tui-backend` |
+| Supporting libraries | `nami` (reactivity), `waterkit` (OS capabilities like permissions, location, biometrics, audio, and dialogs), `suiteki` (cheap-to-clone `Str`), `native-executor` |
+
+Most split components are re-exported by the `waterui` facade behind matching
+optional Cargo features (`waterui::chart`, `waterui::barcode`,
+`waterui::particle`, `waterui::transition`, `waterui::math`, `waterui::map`);
+`waterui-mermaid` is added as a direct dependency. Canvas drawing stays in-tree
+in `waterui-graphics` as `waterui::canvas` (enabled by default).
+
+For static checks beyond `rustc` and `clippy`,
+[`water-rs/lints`](https://github.com/water-rs/lints) is a `cargo-dylint`
+library that catches WaterUI-specific bugs such as calling `.snapshot()` inside
+a view body, using `watch` over a collection, or bypassing localization with
+`format!`.
 
 ## Prerequisites
 
 You should be comfortable with Rust ownership, traits, generics, and closures
--- if not, work through
-[The Rust Programming Language](https://doc.rust-lang.org/book/) first -- and
-with a terminal, since `water` and `cargo` do the building. Having one platform
-toolchain installed (Xcode for Apple targets, the Android SDK and NDK for Android) lets
-you run the examples on real hardware; `water doctor` reports what is missing.
+(if not, work through
+[The Rust Programming Language](https://doc.rust-lang.org/book/) first) and
+with using a terminal for `water` and `cargo`. Installing one platform
+toolchain (Xcode on macOS, or the Android SDK and NDK) lets you run examples on
+real hardware; `water doctor` reports what is missing.
 
 ## How to use this book
 
-The parts build on each other: **Getting Started** (toolchain, CLI, first
-app, project layout, platforms), **Core Concepts** (`View`, reactivity,
-environment, modifiers), **Building UIs** (text, layout, controls, forms,
-lists, conditional rendering, navigation, windows, menus, overlays, styling,
-icons), **Rich Content**
-(media, maps, web views, barcodes, assets, charts), **Graphics and Effects**
-(canvas, GPU surfaces, shaders, filters, particles, gradients), **Advanced
-Patterns** (animation, gestures, suspense, errors, accessibility, i18n,
-plugins, resolvers, keyboard focus, drag and drop, TypeScript, widgets,
-embedding), **Developer Tools** (preview, testing, benchmarks, the inspector,
-MCP, packaging), and **Under the Hood** (rendering, the layout engine, backend
-architecture, library authoring).
+Parts I and II cover the CLI, project layout, and the four primitives every app
+rests on (`View`, reactive signals, `Environment`, and modifiers). Read those in
+order. After that, jump straight to whatever you need: UI components and rich
+content in Parts III and IV, 2D/GPU graphics in Part V, interaction and system
+integration in Part VI, developer tooling in Part VII, and rendering/backend
+internals in Part VIII.
 
-Most chapters contain runnable examples. Create a scratch project with
-`water create "Scratch"` and paste as you read; the
-[CLI chapter](01-getting-started/01-cli.md) and
-[first app](01-getting-started/03-first-app.md) walk through it. Chapters that
-discuss framework internals say so.
+Most chapters include compiling examples. Create a scratch project with
+`water create "Scratch"` and try snippets as you read;
+[The water CLI](01-getting-started/01-cli.md) and
+[Your first app](01-getting-started/03-first-app.md) walk through that setup.
 
 ## A taste of WaterUI
 
 ```rust
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
 fn counter() -> impl View {
@@ -173,33 +205,33 @@ fn counter() -> impl View {
         text!("Count: {count}"),
         hstack((
             button("Decrement")
-                .action(|State(count): State<Binding<i32>>| *count.get_mut() -= 1)
+                .action(|State(count): State<Binding<i32>>| count.sub_assign(1))
                 .state(&count),
             button("Increment")
-                .action(|State(count): State<Binding<i32>>| *count.get_mut() += 1)
+                .action(|State(count): State<Binding<i32>>| count.add_assign(1))
                 .state(&count),
         )),
     ))
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(counter, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Counter", counter))
 }
 ```
 
-That is the whole user crate: a root view and a public `app(env)` constructor.
-`text!("Count: {count}")` takes the binding itself, not its value, so only that
-label updates when the count changes. Reading a binding with `.snapshot()` is
-for event handlers and `.map()` closures; in a view body it freezes the value
-and the label never updates. The `water` CLI generates and manages the native
-host projects, so you never write FFI glue. The same code runs on every
-supported target without a `#[cfg]` branch.
+That is the entire user crate: a root view and a public `app(env)` function
+that registers a window on `App::new(env)`. `text!("Count: {count}")` takes the
+binding itself, not a snapshot of its value, so only that text leaf updates
+when `count` changes. Calling `.snapshot()` on a signal belongs in event
+handlers and `.map()` closures; calling it inside a view body freezes the value
+forever. Because `water` generates and manages every native host project, the
+same crate builds for every supported target without `#[cfg]` glue.
 
 ## Contributing
 
-- **Book source**: [github.com/water-rs/book](https://github.com/water-rs/book)
-- **Framework source**: [github.com/water-rs/waterui](https://github.com/water-rs/waterui)
+- Book source: [github.com/water-rs/book](https://github.com/water-rs/book)
+- Framework source: [github.com/water-rs/waterui](https://github.com/water-rs/waterui)
 
-Continue to [The Water CLI](01-getting-started/01-cli.md) to install the
+Continue to [The water CLI](01-getting-started/01-cli.md) to install the
 toolchain and scaffold a project.

@@ -1,21 +1,14 @@
 # Barcodes and QR codes
 
 > **In this chapter, you will:**
-> - Render QR codes and Code 128 barcodes from a string or a live signal
+> - Render QR codes and Code 128 barcodes from static strings or live signals with `Barcode::new`
 > - Tint modules with solid colors, gradients, and reactive colors
 > - Fill a code with an `Ink` through `fill_scene`
-> - Validate untrusted input with `BarcodeSource` before it reaches a view
+> - Validate untrusted input with `BarcodeSource::new` and observe encoding errors with `Barcode::error`
 
-A barcode is data that must survive being photographed at a bad angle in bad
-light. The component is built around that: it encodes the module matrix once,
-draws the dark modules as vector geometry on a [`Canvas`](../05-graphics/01-canvas.md),
-and leaves resolution and anti-aliasing to whichever renderer draws the screen
-around it, so a code stays crisp at any size.
+A barcode has to stay readable when photographed off-angle in poor light. `waterui-barcode` encodes the module matrix once on the CPU, turns the dark modules into vector geometry on a [`Canvas`](../05-graphics/01-canvas.md), and lets the active renderer rasterize and anti-alias it at the display's native resolution so symbols remain crisp at any size.
 
-Barcode is a split crate, [`water-rs/barcode`](https://github.com/water-rs/barcode),
-that the facade re-exports. It requires the `barcode` feature on `waterui`
-(`waterui = { version = "...", features = ["barcode"] }`) and appears as
-`waterui::barcode`.
+Barcode lives in its own split crate, [`water-rs/barcode`](https://github.com/water-rs/barcode), re-exported through the facade at `waterui::barcode` behind the `barcode` feature (`waterui = { version = "0.6", features = ["barcode"] }`).
 
 ![QR code rendered by WaterUI for https://book.waterui.dev](../assets/visuals/04-rich/barcode-qr-book-waterui-dev.png)
 
@@ -24,65 +17,45 @@ that the facade re-exports. It requires the `barcode` feature on `waterui`
 ## Quick start
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn share_link() -> impl View {
-    Barcode::qr("https://book.waterui.dev").size(280.0, 280.0)
+    Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev").size(280.0, 280.0)
 }
 
 fn product_label() -> impl View {
-    Barcode::code128("WATERUI-BOOK").size(250.0, 92.0)
+    Barcode::new(BarcodeSymbology::Code128, "WATERUI-BOOK").size(250.0, 92.0)
 }
 ```
 
-`Barcode::qr` and `Barcode::code128` return a `Barcode`, which is a `View`.
-The free functions `waterui::barcode::qr_code(content)` and
-`waterui::barcode::code128(content)` call them. Content is any
-`impl IntoComputed<Str>`: a `&'static str` literal, a `String`, a `Str`, or a
-signal of any of them. A borrowed `&str` that is not `'static` does not
-convert; pass an owned `String` or `Str` instead.
+`Barcode::new(symbology, content)` (and the free function `waterui::barcode::barcode(symbology, content)`) returns a `Barcode` view. `content` is any `impl IntoSignal<Str>`: a `&'static str` literal, a `String`, a `Str`, or a signal producing any of them. A non-`'static` borrowed `&str` does not convert; pass an owned `String` or `Str` instead.
 
 ### Give the code a size
 
-A barcode reports a natural size to layout, computed from the encoded symbol:
-256 points on each side by default, grown where needed so that every module,
-quiet zone included, is at least one point wide. A Code 128 symbol is 256
-points tall and at least as wide as its modules. When the container proposes
-neither axis, the barcode takes that natural size. When it proposes one axis,
-the other follows the natural aspect ratio, and when it proposes both, the
-barcode fills that box. A barcode never takes leftover space in a stack. Pin
-an exact box with `.size(width, height)` from
-[the modifiers chapter](../02-core/04-modifiers.md).
+A barcode reports a natural intrinsic size computed from the encoded symbol: 256 points per side by default, enlarged whenever needed so every module (including the quiet zone) is at least one point wide. A Code 128 symbol is 256 points tall and at least as wide as its bars plus quiet zones.
 
-A QR code keeps square modules: inside a non-square box it is centered in the
-largest square that fits. A Code 128 symbol stretches to fill its box, so its
-height is whatever you give it.
+When a container proposes neither axis, the barcode takes its natural size. When it proposes one axis, the other preserves the natural aspect ratio; when it proposes both, the barcode fills that box. A barcode never expands into leftover stack space, so pin an exact box with `.size(width, height)` from [the modifiers chapter](../02-core/04-modifiers.md).
+
+QR codes keep square modules and center inside the largest square that fits a non-square box. Code 128 bars stretch to fill whatever box you give them.
 
 ## Supported symbologies
 
-| Symbology | Constructor | Shape | Typical use |
+| Symbology | Variant | Shape | Typical use |
 |---|---|---|---|
-| QR Code | `Barcode::qr(content)` | 2D matrix | URLs, tokens, arbitrary text |
-| Code 128 | `Barcode::code128(content)` | 1D bars | Alphanumeric product and asset codes |
+| QR Code | `BarcodeSymbology::Qr` | 2D matrix | URLs, pairing tokens, arbitrary text |
+| Code 128 | `BarcodeSymbology::Code128` | 1D bars | Alphanumeric product and asset labels |
 
-`BarcodeSymbology` (`Qr`, `Code128`) is `#[non_exhaustive]`, so a `match`
-against it needs a wildcard arm.
+`BarcodeSymbology` is `#[non_exhaustive]`, so a `match` against it needs a wildcard arm.
 
-Code 128 content is encoded with character set B unless it starts with one of
-the character-set markers `À` (set A), `Ɓ` (set B), or `Ć` (set C). The same
-markers switch sets inside the content.
+Code 128 payloads default to character set B unless the string starts with a character-set marker: `À` (set A), `Ɓ` (set B), or `Ć` (set C). The same markers switch sets mid-payload.
 
 ### Content can be a signal
 
-Because content is a signal, a rotating token or a live pairing URL re-encodes
-the matrix in place. The view is not rebuilt and the canvas closure does not run
-again: the new module path reaches the retained drawing as a live operand. A
-longer payload can grow the natural size, and the canvas reports that through
-its intrinsic-size signal, so layout measures again.
+Because `content` is a signal, a rotating token or live pairing URL re-encodes the matrix in place. The view is not rebuilt and the canvas closure does not run again: the updated module path flows into the retained drawing as a live operand. If a longer payload increases the minimum module width, the canvas's intrinsic-size signal updates and triggers re-layout.
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn live_pairing_code() -> impl View {
@@ -90,33 +63,29 @@ fn live_pairing_code() -> impl View {
     let url = session.map(|session| Str::from(format!("https://book.waterui.dev/pair/{session}")));
 
     vstack((
-        Barcode::qr(url).size(260.0, 260.0),
+        Barcode::new(BarcodeSymbology::Qr, url).size(260.0, 260.0),
         button("New code").action(move || session.with_mut(|session| *session += 1)),
     ))
     .spacing(12.0)
 }
 ```
 
-Here your code produces every payload, so it always fits. Text a user types
-is different; check it first, as the next section shows.
+When your own code constructs every payload, you know it fits. User-supplied text needs validation first.
 
 ### Encoding failures
 
-Encoding runs while the view renders. Content the encoder rejects, such as a
-payload beyond QR capacity or characters outside Code 128's set, panics with
-the encoder's error instead of drawing an empty code. That is the right
-behavior for a literal you wrote, and the wrong one for text a user typed.
-Validate untrusted input first with `BarcodeSource`, which returns a
-`Result<BarcodeSource, BarcodeError>`:
+When a reactive payload cannot be encoded (for example, exceeding QR capacity or containing characters outside Code 128's character set), a debug build panics with a contract violation. A release build logs the error, keeps drawing the last valid matrix, and publishes `Some(error)` through `barcode.error()` (`Computed<Option<BarcodeError>>`). It resets to `None` once a valid payload arrives.
+
+Validate untrusted user input up front with `BarcodeSource::new`, which returns `Result<BarcodeSource, BarcodeError>`:
 
 ```rust
-use waterui::barcode::{Barcode, BarcodeSource};
+use waterui::barcode::{Barcode, BarcodeSource, BarcodeSymbology};
 use waterui::log::warn;
 use waterui::prelude::*;
 
 fn checked_qr(input: Str) -> AnyView {
-    match BarcodeSource::qr(input.clone()) {
-        Ok(_) => AnyView::new(Barcode::qr(input).size(220.0, 220.0)),
+    match BarcodeSource::new(BarcodeSymbology::Qr, input.clone()) {
+        Ok(_) => AnyView::new(Barcode::new(BarcodeSymbology::Qr, input).size(220.0, 220.0)),
         Err(error) => {
             warn!(%error, "content does not fit a QR code");
             AnyView::new(text("This text is too long for a QR code"))
@@ -125,10 +94,7 @@ fn checked_qr(input: Str) -> AnyView {
 }
 ```
 
-`BarcodeSource::qr` and `BarcodeSource::code128` take `impl Into<Str>`.
-`BarcodeError` has two variants, `Qr` and `Code128`, and implements
-`std::error::Error` and `Display`. The Code 128 variant also covers content
-that is too short to encode.
+`BarcodeSource::new` takes `(BarcodeSymbology, impl Into<Str>)`. `BarcodeError` has two variants (`Qr` and `Code128`) and implements `Clone`, `PartialEq`, `Eq`, `Display`, and `std::error::Error`. The `Code128` variant also covers payloads that are too short to encode.
 
 ## Coloring modules
 
@@ -136,36 +102,32 @@ that is too short to encode.
 
 *A Hydrolysis preview of custom colors and a gradient fill. [Example source](https://github.com/water-rs/book/tree/main/examples/book-visuals).*
 
-Dark modules default to black; light modules and the quiet zone default to
-white. `dark_color` and `light_color` override them:
+Dark modules default to black; light modules and the quiet zone default to white. `.dark_color(...)` and `.light_color(...)` override them:
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn branded_qr() -> impl View {
-    Barcode::qr("https://book.waterui.dev")
+    Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
         .dark_color(Color::srgb(12, 26, 45))
         .light_color(Color::srgb(246, 250, 255))
         .size(280.0, 280.0)
 }
 ```
 
-Keep the contrast high. Scanners threshold the image, so a dark-on-dark palette
-that looks tasteful on screen may not decode at all. Colors are the unresolved
-`Color` type, so theme-aware colors resolve against the environment like any
-other component.
+Keep contrast high so camera scanners threshold cleanly. Colors are the unresolved `Color` type, so semantic theme tokens resolve against the live `Environment` just like any other view.
 
 ### Gradient fill
 
-`linear_gradient` replaces the solid dark fill with a two-stop gradient:
+`.linear_gradient(...)` replaces the solid dark fill with a two-stop gradient:
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn gradient_qr() -> impl View {
-    Barcode::qr("https://book.waterui.dev")
+    Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
         .linear_gradient(
             Color::srgb(0, 108, 255),
             Color::srgb(255, 62, 122),
@@ -176,22 +138,14 @@ fn gradient_qr() -> impl View {
 }
 ```
 
-The endpoints are `UnitPoint`s normalized to the area the symbol occupies,
-quiet zone included, not to the whole surface. For a QR code that area is the
-centered square, so `TOP_LEADING` is the symbol's top-left corner even when the
-view is wider than the symbol; a Code 128 symbol fills its box, so there the
-two coincide. Anything `Into<UnitPoint>` is accepted, and
-`[0.0, 0.0]` is the same as `UnitPoint::TOP_LEADING`. Gradient colors
-interpolate in encoded sRGB.
+Endpoints are `UnitPoint`s normalized to the symbol's area including its quiet zone, not the entire view box. For a QR code inside a wider container, `TOP_LEADING` sits at the centered square's top-left corner; for Code 128, the symbol fills the box. Anything implementing `Into<UnitPoint>` is accepted (`[0.0, 0.0]` equals `UnitPoint::TOP_LEADING`).
 
 ### Reactive colors
 
-Every color argument is `impl IntoComputed<Color>`, so pass a `Binding` or a
-`Computed` and the retained drawing updates in place, with no view rebuild and no
-re-encoding:
+Every color argument is `impl IntoSignal<Color>`, so passing a `Binding` or `Computed` updates the retained canvas in place without rebuilding the view or re-encoding the matrix:
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn invertible_qr() -> impl View {
@@ -200,7 +154,7 @@ fn invertible_qr() -> impl View {
     let paper = Color::srgb(255, 255, 255);
 
     vstack((
-        Barcode::qr("https://book.waterui.dev")
+        Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
             .dark_color(inverted.map({
                 let (ink, paper) = (ink.clone(), paper.clone());
                 move |inverted| if inverted { paper.clone() } else { ink.clone() }
@@ -215,24 +169,16 @@ fn invertible_qr() -> impl View {
 }
 ```
 
-`SignalExt::map` borrows the binding, so the same `inverted` still drives the
-`toggle`. See [the reactive chapter](../02-core/02-reactive.md) for the signal
-model.
+`SignalExt::map` borrows the binding, so `inverted` still drives the `toggle`. See [Reactive state](../02-core/02-reactive.md).
 
 ## Filling a code with an ink
 
-`fill_scene` takes any `Ink` and uses it as the fill: the ink draws across the
-whole box and is clipped to the dark modules, over the light color. A gradient,
-an image, or an animated drawing becomes the barcode's fill without either side
-knowing about the other.
+`.fill_scene(ink)` draws any `Ink` across the barcode box clipped to the dark modules, over the light background. A custom gradient, pattern, image, or animated canvas drawing can fill the modules without either side knowing about the other.
 
-`Ink` (`waterui::barcode::Ink`) is implemented for two things: a
-`FnOnce(&mut Cx) + 'static` closure, which draws on the barcode's own canvas
-with the `Cx` methods from [the canvas chapter](../05-graphics/01-canvas.md),
-and a canvas `Drawing`, which is scaled to cover the barcode's box.
+`waterui::barcode::Ink` is implemented for `FnOnce(&mut Cx) + 'static` closures (using the `Cx` API from [Canvas](../05-graphics/01-canvas.md)) and for pre-recorded `Drawing` values (scaled to cover the barcode box):
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::canvas::{Cx, LinearGradient, Paint};
 use waterui::color::Srgb;
 use waterui::layout::{Point, Rect, Size};
@@ -250,68 +196,46 @@ fn diagonal_ink(cx: &mut Cx) {
 }
 
 fn artistic_qr() -> impl View {
-    Barcode::qr("https://book.waterui.dev")
+    Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
         .fill_scene(diagonal_ink)
         .light_color(Color::srgb(255, 255, 255))
         .size(280.0, 280.0)
 }
 ```
 
-A function that accepts any ink takes `impl Ink`:
+Write helpers over arbitrary inks by taking `impl Ink`:
 
 ```rust
-use waterui::barcode::{Barcode, Ink};
+use waterui::barcode::{Barcode, BarcodeSymbology, Ink};
 use waterui::prelude::*;
 
 fn inked_qr(ink: impl Ink) -> impl View {
-    Barcode::qr("https://book.waterui.dev")
+    Barcode::new(BarcodeSymbology::Qr, "https://book.waterui.dev")
         .fill_scene(ink)
         .size(280.0, 280.0)
 }
 ```
 
-`fill_scene` returns a `BarcodeSceneFill<I>`. Its only method of its own is
-`light_color`, since the dark modules now come from your ink; view modifiers
-such as `.size` apply as on any view. The barcode keeps its own natural size,
-whatever the ink would report.
+`fill_scene` returns `BarcodeSceneFill<I>`, which exposes `.light_color(color)` and `.error()`, plus standard `ViewExt` modifiers. The barcode keeps its own intrinsic size regardless of what the ink draws.
 
 ## How it works
 
-The crate encodes, builds geometry and draws on a canvas; the renderer
-rasterizes:
+`waterui-barcode` encodes once per payload, turns the matrix into vector geometry, and records commands onto a `Canvas`.
 
-1. **Matrix.** `fast_qr` encodes QR and `barcoders` encodes Code 128, once per
-   payload, into a bit-packed `BarcodeMatrix` (`1` is dark). A Code 128 matrix
-   has a single row, because bar height is a rendering concern.
-2. **Geometry.** All dark modules become one filled path; horizontally adjacent
-   modules merge into one rectangle, so the path grows with the bar count, not
-   the module count.
-3. **Drawing.** `Barcode` is a `Canvas` that fills the light background and
-   then the dark path, with the path, the colors and the gradient endpoints
-   bound as live operands. The canvas' intrinsic size follows the payload.
-4. **Rasterization.** Whichever renderer draws the screen around the canvas
-   rasterizes it, so a barcode needs no engine of its own.
-
-`fill_scene` changes only the last fill: the canvas fills the light background,
-then runs the ink inside a clip shaped like the dark modules.
+First, `fast_qr` (for QR) or `barcoders` (for Code 128) encodes the payload into a bit-packed `BarcodeMatrix` where `1` means dark; a Code 128 matrix has a single row because bar height is purely a layout concern. Next, horizontally adjacent dark modules merge into one rectangle per run so the vertex count tracks runs rather than individual modules, and all runs combine into a single filled path. `Barcode` then records a `Canvas` that paints the light background followed by the dark path (or clips the `Ink` to the dark path for `fill_scene`), with the path, colors, and gradient endpoints bound as live operands. Finally, whichever renderer draws the surrounding UI rasterizes the canvas, so `waterui-barcode` needs no graphics engine of its own.
 
 ### Quiet zones
 
 | Symbology | Quiet zone |
 |---|---|
-| QR Code | 4 modules on every side |
+| QR Code | 4 modules on all four sides |
 | Code 128 | 10 modules left and right, none above or below |
 
-The quiet zone is part of the symbol and painted in the light color. You do not
-pad the view yourself.
+Quiet zones are painted automatically in the light color; you do not need extra padding around the view.
 
 ### Accessibility
 
-A barcode is exposed as an image whose label reads `QR code: <content>` or
-`Code 128 barcode: <content>`, and the label follows a reactive payload. If the
-environment already carries an `AccessibilityRole` or an `AccessibilityLabel`,
-the barcode leaves that one alone. See
-[the accessibility chapter](../06-advanced/05-accessibility.md).
+A barcode publishes `AccessibilityRole::Image` and a reactive label (`QR code: <content>` or `Code 128 barcode: <content>`) unless the surrounding environment already supplies an `AccessibilityRole` or `AccessibilityLabel` (see [Accessibility](../06-advanced/05-accessibility.md)).
 
 ## API reference
 
@@ -319,48 +243,40 @@ the barcode leaves that one alone. See
 
 | Method | Description |
 |---|---|
-| `Barcode::qr(content)` | QR code from `impl IntoComputed<Str>` |
-| `Barcode::code128(content)` | Code 128 barcode from `impl IntoComputed<Str>` |
-| `.dark_color(color)` | Solid dark-module fill, reactive |
-| `.light_color(color)` | Light-module and quiet-zone color, reactive |
-| `.linear_gradient(start, end, from, to)` | Gradient over the dark modules, reactive colors |
-| `.fill_scene(ink)` | Fill dark modules with an `Ink`, returns `BarcodeSceneFill<I>` |
+| `Barcode::new(symbology, content)` | Barcode view from `BarcodeSymbology` and `impl IntoSignal<Str>` |
+| `.dark_color(color)` | Reactive solid dark-module fill |
+| `.light_color(color)` | Reactive light-module and quiet-zone color |
+| `.linear_gradient(start, end, from, to)` | Reactive two-stop gradient over dark modules |
+| `.fill_scene(ink)` | Fill dark modules with an `Ink`; returns `BarcodeSceneFill<I>` |
+| `.error()` | `Computed<Option<BarcodeError>>` carrying the latest encoding error |
 
-`qr_code(content)` and `code128(content)` mirror the constructors.
+`waterui::barcode::barcode(symbology, content)` mirrors `Barcode::new`.
 
 ### `Ink` and `BarcodeSceneFill<I>`
 
-`Ink` is the trait `fill_scene` accepts, with one method, `draw(self, cx: &mut
-Cx)`. It is implemented for `FnOnce(&mut Cx) + 'static` closures and for
-`Drawing`. `BarcodeSceneFill<I>` is a `View` with one method of its own,
-`.light_color(color)`.
+`Ink` has a single method, `draw(self, cx: &mut Cx)`, and is implemented for `FnOnce(&mut Cx) + 'static` closures and `Drawing`. `BarcodeSceneFill<I>` implements `View` and exposes `.light_color(color)` and `.error()`.
 
 ### `BarcodeFill`
 
-`BarcodeFill::solid(color)` and `BarcodeFill::linear_gradient(start, end, from,
-to)` build the two fills; the enum's variants are `Solid` and `LinearGradient`.
-`dark_color` and `linear_gradient` construct one for you. `BarcodeFill::default()`
-is solid black.
+`BarcodeFill::solid(color)` and `BarcodeFill::linear_gradient(start, end, from, to)` construct the `Solid` and `LinearGradient` variants directly; `BarcodeFill::default()` is solid black.
 
 ### `BarcodeSource`, `BarcodeMatrix`, `BarcodeSymbology`, `BarcodeError`
 
 | Item | Description |
 |---|---|
-| `BarcodeSource::qr(content)` / `::code128(content)` | Encode now; `Result<_, BarcodeError>` |
+| `BarcodeSource::new(symbology, content)` | Encode eagerly; returns `Result<BarcodeSource, BarcodeError>` |
 | `.symbology()` | The `BarcodeSymbology` of this source |
 | `.quiet_zone()` | Quiet-zone width in modules |
-| `.set_size(extent)` / `.size()` | Extent the symbol is when nothing else decides (default 256); `set_size` takes `&mut self` |
-| `.output_size()` | `(width, height)` after the module floor: points in layout, pixels for `generate` |
-| `BarcodeMatrix` | Public `width`, `height`, `packed_data` fields and `is_dark(x, y)`; no public method of `BarcodeSource` returns one |
+| `.set_size(extent)` / `.size()` | Intrinsic extent when unconstrained (default 256) |
+| `.output_size()` | `(width, height)` after applying the one-point-per-module floor |
+| `BarcodeMatrix` | `width`, `height`, `packed_data`, and `is_dark(x, y)` |
 
-A standalone raster image from `BarcodeSource::generate` needs a GPU device and
-sits behind the crate's non-default `gpu` feature. The `waterui` facade does not
-enable it for you, so drawing a barcode into a view never needs it.
+Rendering a barcode directly to an offscreen pixel buffer (`BarcodeSource::generate`) lives behind the non-default `gpu` feature on `waterui-barcode` and is not enabled by the `waterui` facade.
 
 ## Complete example
 
 ```rust
-use waterui::barcode::Barcode;
+use waterui::barcode::{Barcode, BarcodeSymbology};
 use waterui::prelude::*;
 
 fn share_page() -> impl View {
@@ -368,7 +284,7 @@ fn share_page() -> impl View {
 
     vstack((
         text("Scan to join"),
-        Barcode::qr(url)
+        Barcode::new(BarcodeSymbology::Qr, url)
             .dark_color(Color::srgb(38, 38, 38))
             .light_color(Color::srgb(255, 255, 255))
             .size(280.0, 280.0),
@@ -381,11 +297,8 @@ fn share_page() -> impl View {
 
 ## Scanning is not included
 
-This crate generates codes; it does not read them. Decoding from a camera is
-not part of `waterui-barcode`, and nothing in its API exposes a scanner.
+`waterui-barcode` generates symbols; it does not decode them. To build a live scanner, attach your preferred decoder crate to `CameraSession::on_frame` from [Media](01-media.md).
 
 ## What's next
 
-[Charts](06-charts.md) is the other drawn component in this part. After it,
-Part V starts with [Canvas](../05-graphics/01-canvas.md), WaterUI's retained
-vector drawing view, which a barcode draws on.
+[Charts](06-charts.md) covers WaterUI's drawn data-visualization views. After this part, Part V begins with [Canvas](../05-graphics/01-canvas.md), the retained vector drawing view that powers both barcodes and charts.

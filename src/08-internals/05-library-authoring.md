@@ -2,65 +2,57 @@
 
 > **In this chapter, you will:**
 >
-> - Place a component crate in the right repository and consume the framework between releases
-> - Define hookable and leaf views with `configurable!` and `raw_view!`
-> - Apply the `Type::new` / free-function constructor split, and accept `IntoText`, `IntoLabel`, `IntoComputed<T>` and `IntoSignalF32`
-> - Erase generic selection state with `Mapping<T>` and hide object-safety behind a private `XxxImpl` shim
-> - Convey metadata to tooling through the `waterui_meta_` linker-section channel, and test with `waterui-testing`
+> - Classify a component into one of WaterUI's four categories and place its crate in the right repository
+> - Define leaf and configurable views with `raw_view!`, `configurable!`, and static subtree `Hook`s
+> - Apply the `Type::new` / free-function constructor split and accept `IntoText`, `IntoLabel`, `IntoSignal<T>`, and `IntoSignalF32`
+> - Erase generic selection state with `Mapping<T>` and keep object-safety shims private
+> - Convey metadata to tooling through `.wmeta` linker sections, test with `waterui-testing` and `OffscreenRenderer`, and lint with `waterui-lints`
 
-A WaterUI component crate is an ordinary Rust library that follows a handful of
-conventions. Following them is what makes your components compose with the rest
-of the ecosystem instead of sitting beside it.
+A WaterUI component crate is a standard Rust library built on a small set of conventions. Following them keeps your components composable, statically dispatched, strippable by the linker, and testable without a device.
 
-## Where a component crate lives
+## Four component categories and where they live
 
-The framework repository (`water-rs/waterui`) holds the core, the layout, text and
-reactive foundations, the shared backend contracts, the Apple and Hydrolysis
-backends, the engine Hydrolysis draws through, the components whose realization
-is a native primitive on each platform, and the `water` CLI. Everything else is
-its own repository under the `water-rs` organization:
+WaterUI classifies every component by which backends realize it. Every capability starts as a general contract: backends never special-case a provider by type or string key, and providers never reach into backend internals.
 
-- **Self-drawn components** (barcode, chart, particle, SVG, math, Mermaid and
-  the other split components) each own their implementation,
-  examples, assets, tests, CI and releases.
-- **Style packages** such as `hydrolysis-m3` implement the public widget and
-  theme contracts, never renderer internals.
+| Category | Where it lives | Re-exported by `waterui`? | Examples |
+|----------|----------------|---------------------------|----------|
+| WaterUI component | `water-rs/waterui` | Yes (core or feature-gated) | `Toggle`, `Button`, `List`, `Map`, `WebView` |
+| Backend-provided component | The owning backend or style repo | No (compile-time scoped to its backend/target) | `AppleView` (`waterui-apple`), `AndroidView` (`hydrolysis`), `SfSymbol` (Apple-only), `hydrolysis-m3`, `hydrolysis-glass` |
+| Plugin | Its own repository | No (exposes platform boundary at compile time) | `waterui-payment-button` (`PKPaymentButton` via `AppleView`, Google Pay `PayButton` via `AndroidView`) |
+| Self-drawn component | Its own repository | Optionally behind a facade feature | `waterui-barcode`, `waterui-chart`, `waterui-particle`, `waterui-transition`, `waterui-svg`, `waterui-math` |
 
-A new self-drawn component starts as its own repository, never as a crate added
-to the framework tree. It depends on the *published* framework crates and on the
-public `waterui-graphics` APIs, never on another repository's checkout layout:
+The framework repository (`water-rs/waterui`) holds the core, layout, text, and reactive foundations, `waterui-backend-core`, the Apple and Hydrolysis backends, the Cherenkov and Filtrate graphics crates, the WaterUI components realized natively by backends, and the `water` CLI.
+
+A new self-drawn component, style package, or vendor plugin starts in its own repository rather than as a crate inside `water-rs/waterui`. It depends on the published foundation crates (`waterui-core`, `waterui-signal`, `waterui-layout`, `waterui-graphics`) rather than the `waterui` facade or another repository's checkout layout:
 
 ```toml
 [package]
 name = "waterui-barcode"
 edition = "2024"
+rust-version = "1.100"
 
 [features]
 default = []
-# Rasterizing into a standalone image needs a GPU device, so the capability
-# that costs the dependency sits behind a feature.
+# Rasterizing into a standalone `OffscreenImage` needs a GPU device,
+# so only that entry point pulls `waterui-graphics/gpu`.
 gpu = ["waterui-graphics/gpu"]
 
 [dependencies]
-nami = "0.13"
-waterui-core = "0.5.1"
-waterui-graphics = { version = "0.5.1", default-features = false }
+nami = "0.14"
+waterui-accessibility = "0.6.0"
+waterui-core = "0.6.0"
+waterui-signal = "0.6.0"
+waterui-graphics = { version = "0.6.0", default-features = false }
+waterui-layout = "0.6.0"
 ```
 
-Two habits worth copying. **Depend on the specific crates you use**, not the
-`waterui` facade: the facade is for applications, and depending on it from a
-component pulls the whole dependency closure (and creates a cycle if the facade
-re-exports you). And **keep features granular** with `default-features = false`,
-so a consumer that disables `gpu` or targets an embedded device drops your GPU
-code with it.
+Depend on the narrow foundation crates you actually use instead of `waterui`: the facade is for applications, and depending on it from a component pulls in the full dependency closure (and creates a cycle if the facade re-exports your crate). Keep Cargo features granular with `default-features = false` so consumers that omit `gpu` or target constrained hardware drop your GPU dependencies too.
 
-### Consuming an unreleased framework change
+If your self-drawn component ships WGSL shaders (like `waterui-transition`), compile them at build time with `shaderloom`: put `shaderloom = { version = "0.4.0", default-features = false, features = ["build"] }` in `[build-dependencies]` and `shaderloom = { version = "0.4.0", default-features = false, features = ["runtime"] }` in `[dependencies]` so `naga` stays out of the runtime binary.
 
-Between releases, a split repository consumes the framework's `main` branch
-through `[patch.crates-io]`, by `branch`, never by `rev` or `path`. Every
-`waterui-*` crate in the graph has to resolve to the same commit, because a
-registry `waterui-core` next to a git one gives you two `View` traits in one
-graph, so patch each crate your graph reaches:
+### Consuming unreleased framework changes
+
+Between releases, a split repository consumes unreleased commits from `water-rs/waterui` through `[patch.crates-io]` using `branch = "main"`, never `rev` or a local `path` outside your own workspace. Every `waterui-*` crate in the dependency graph must resolve to the same copy, because two versions of `waterui-core` in one graph produce two incompatible `View` traits:
 
 ```toml
 [patch.crates-io]
@@ -70,108 +62,17 @@ waterui-layout = { git = "https://github.com/water-rs/waterui", branch = "main" 
 waterui-testing = { git = "https://github.com/water-rs/waterui", branch = "main" }
 ```
 
-`Cargo.lock` records the exact commit; move it with `cargo update -p <crate>`,
-never by editing the manifest. The framework consumes you the same way in the
-other direction, so neither side waits on the other's release.
+`Cargo.lock` records the exact commit; advance it with `cargo update -p <crate>` instead of editing `Cargo.toml`.
 
 ### The facade only re-exports
 
-The `waterui` facade is a re-export crate, like `crossbeam`. It re-exports
-independently maintained crates (`waterui::barcode`, `waterui::chart`,
-`waterui::particle`, ...) by direct `pub use`, never through wrapper types or a
-second implementation, so `waterui_barcode::Barcode` and `waterui::barcode::Barcode`
-are the same type. Heavyweight components are optional Cargo features of the
-facade, and disabling one removes its dependency graph. Dependencies flow
-facade, then components, then foundations: a component never depends back on
-`waterui`.
+The `waterui` crate is a re-export facade like `crossbeam`. It re-exports independently maintained crates (`waterui::barcode`, `waterui::chart`, `waterui::particle`, `waterui::transition`) via direct `pub use`, with no wrapper types or duplicate implementations, so `waterui_barcode::Barcode` and `waterui::barcode::Barcode` are the exact same type. Heavyweight components sit behind optional Cargo features whose disabling drops their entire dependency graph.
 
-## The `configurable!` macro
+## Building leaves and plugins
 
-`configurable!` defines a view that carries a config struct and can be
-intercepted by downstream consumers. It lives in `waterui-core`, so a component
-crate imports it from there:
+### `raw_view!`
 
-```rust,ignore
-use waterui_core::{configurable, layout::StretchAxis};
-
-// Default stretch axis (None): the view is sized by its content.
-#[derive(Debug)]
-pub struct BadgeConfig {
-    pub count: u32,
-}
-configurable!(Badge, BadgeConfig);
-
-// A fixed stretch axis.
-#[derive(Debug)]
-pub struct GaugeConfig {
-    pub value: f64,
-}
-configurable!(Gauge, GaugeConfig, StretchAxis::Horizontal);
-
-// A stretch axis computed from the config.
-#[derive(Debug)]
-pub struct ProgressConfig {
-    pub circular: bool,
-}
-configurable!(Progress, ProgressConfig, |config| if config.circular {
-    StretchAxis::None
-} else {
-    StretchAxis::Horizontal
-});
-```
-
-It generates the wrapper struct, a `NativeView` impl on the config declaring the
-stretch axis, `ConfigurableView` on the wrapper, `ViewConfiguration` on the
-config, `From<Config>` for the wrapper, and a `View` impl that checks the
-environment for a `Hook` before falling through to the backend.
-
-That hook is how a consumer replaces your view globally without forking your
-crate. Inside the hook, `config.render()` (from `ViewConfiguration`) rebuilds
-the ordinary view: the hook runs in a copy of the environment with itself
-removed, so this wraps the default rendering instead of recursing:
-
-```rust
-use waterui::component::slider::SliderConfig;
-use waterui::prelude::*;
-use waterui::view::ViewConfiguration;
-
-pub fn padded_sliders(env: &mut Environment) {
-    env.insert_hook(|_env: &Environment, config: SliderConfig| {
-        config.render().padding()
-    });
-}
-```
-
-The stretch axis is the third argument, given either statically or as a closure
-over the config. An optional `resolve` clause runs before the config reaches
-the backend, which is where you fold environment state into the payload it
-receives:
-
-```rust,ignore
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Density(pub f32);
-
-#[derive(Debug)]
-pub struct MeterConfig {
-    pub value: f64,
-    pub density: Density,
-}
-
-configurable!(Meter, MeterConfig, StretchAxis::Horizontal, resolve |config, env| {
-    MeterConfig { density: env.get::<Density>().copied().unwrap_or_default(), ..config }
-});
-```
-
-When a hook is installed, it receives the unresolved config and `resolve` does
-not run, so `resolve` shapes only the payload the backend realizes. Use it when
-the backend needs a value it cannot look up itself. Do not use it to snapshot a
-signal: that would freeze a reactive input at build time.
-
-## The `raw_view!` macro
-
-For leaf views with nothing to hook, `raw_view!` implements `NativeView` and
-`View` without the `ConfigurableView` and `Hook` machinery. The facade
-re-exports it:
+For a leaf view that a backend realizes directly without a separate wrapper struct, `raw_view!` implements `NativeView` and `View` (returning `Native::new(self)`). The facade re-exports it:
 
 ```rust
 use waterui::prelude::*;
@@ -188,18 +89,116 @@ pub fn palette() -> impl View {
 }
 ```
 
-The stretch axis follows the layout contract in [the layout engine
-chapter](03-layout-engine.md); backends realize a leaf at the size it reports.
+### `configurable!`
+
+`configurable!` in `waterui-core` generates a wrapper view struct around a configuration struct, implements `NativeView` on the config with the declared `StretchAxis`, adds `config(self)` and `From<Config>`, and implements `View` returning `Native::new(config)`:
+
+```rust,ignore
+use waterui_core::{configurable, layout::StretchAxis};
+
+// Default stretch axis (None): sized by content.
+#[derive(Debug)]
+pub struct BadgeConfig {
+    pub count: u32,
+}
+configurable!(Badge, BadgeConfig);
+
+// Explicit stretch axis.
+#[derive(Debug)]
+pub struct GaugeConfig {
+    pub value: f64,
+}
+configurable!(Gauge, GaugeConfig, StretchAxis::Horizontal);
+
+// Stretch axis derived from the resolved config.
+#[derive(Debug)]
+pub struct ProgressConfig {
+    pub circular: bool,
+}
+configurable!(Progress, ProgressConfig, |config| if config.circular {
+    StretchAxis::None
+} else {
+    StretchAxis::Horizontal
+});
+```
+
+An optional `resolve` clause transforms the config against the active `&Environment` just before handing it to `Native::new`:
+
+```rust,ignore
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Density(pub f32);
+
+#[derive(Debug)]
+pub struct MeterConfig {
+    pub value: f64,
+    pub density: Density,
+}
+
+configurable!(Meter, MeterConfig, StretchAxis::Horizontal, resolve |config, env| {
+    MeterConfig {
+        density: env.get::<Density>().copied().unwrap_or_default(),
+        ..config
+    }
+});
+```
+
+Use `resolve` only for environment metadata a backend cannot look up on its own. Never call `.snapshot()` on a reactive signal inside `resolve`, which would freeze the input at build time.
+
+### Static subtree hooks (`Hook`, `HookableView`, `.hooks(...)`)
+
+Subtree customization does not insert dynamic closures into `Environment`. Instead, hooks are static backend decorators installed on a subtree with `.hooks(...)` (`waterui::view::hook::Hooks`).
+
+Implement `Hook` for a type specifying `type Target: NativeView + 'static` and `apply(&self, target, env) -> Result<impl View, Self::Target>`. Returning `Ok(view)` realizes the target using the inner backend (never recursing into the same hook); returning `Err(target)` declines so the next hook or the backend receives it unchanged:
+
+```rust
+use waterui::prelude::*;
+use waterui::raw_view;
+use waterui::view::hook::Hook;
+
+#[derive(Debug)]
+pub struct Banner {
+    pub title: Str,
+}
+raw_view!(Banner);
+
+#[derive(Clone)]
+struct BrandedBanner;
+
+impl Hook for BrandedBanner {
+    type Target = Banner;
+
+    fn apply(&self, target: Banner, _env: &Environment) -> Result<impl View, Banner> {
+        Ok(text(target.title).headline().padding())
+    }
+}
+
+pub fn screen() -> impl View {
+    vstack((Banner {
+        title: Str::from_static("Release notes"),
+    },))
+    .hooks(BrandedBanner)
+}
+```
+
+On statically dispatched paths, each hook's target `TypeId` check folds to a constant after monomorphization, so unhooked payloads pass straight to the backend with zero overhead.
+
+When a component is not realized natively by backends by default, yet applications should be able to override its presentation via `.hooks(...)`, implement `HookableView` (`compose(self, env) -> impl View`). Backends offer it to active hooks first and fall back to `compose` if none claims it.
+
+### Self-drawn and platform-view contracts
+
+Before defining a new `NativeView`, check whether an existing capability contract already fits:
+
+| Capability | Implement | Expose |
+|------------|-----------|--------|
+| Self-drawn GPU or vector content | `GpuContent` or `Canvas` drawing from `waterui-graphics` | `GpuView` or `Canvas` (renders on every backend without backend-specific code) |
+| Apple-only native view | `waterui_apple::AppleContent` over `objc2` | `waterui_apple::AppleView` |
+| Android-only native view | `hydrolysis::AndroidContent` over `jni` | `hydrolysis::AndroidView` |
+
+A cross-platform plugin such as `waterui-payment-button` wraps `PKPaymentButton` via `AppleView` under `#[cfg(target_vendor = "apple")]` and Google Pay's `PayButton` via `AndroidView` under `#[cfg(target_os = "android")]`, intentionally omitting the component on platforms without a compliant payment button so unsupported builds fail at compile time.
 
 ## The constructor split
 
-WaterUI exposes construction two ways, and libraries should match:
-
-- **`Type::new(...)` is the general constructor.** It takes the most general
-  shape the component renders and shows up by name in type signatures.
-- **Free functions like `button(...)` are the ergonomic entry points.** They
-  accept narrower semantic inputs so a string literal lands in the i18n-aware
-  text pipeline with correct accessibility defaults.
+WaterUI splits every public component's construction into two entry points, and libraries should match this pattern. `Type::new(...)` is the general constructor: it accepts the widest shape the component supports and appears by name in type signatures. Free functions (`button(...)`, `text(...)`, `slider(...)`) are ergonomic entry points accepting narrower semantic inputs so literals enter the localization and accessibility pipelines automatically.
 
 ```rust
 use waterui::prelude::*;
@@ -208,33 +207,25 @@ pub fn actions() -> impl View {
     // Ergonomic: the literal becomes semantic text with a default a11y label.
     let save = button("Save").action(|| {});
 
-    // General: arbitrary visual content, with its spoken text stated separately.
+    // General: arbitrary visual content with explicit spoken text.
     let verified = Button::new(Label::new("Verified account", || {
-        hstack((text("Account"), text("✓")))
-    }));
+        hstack((text("Account"), text("Verified")))
+    }))
+    .action(|| {});
 
     vstack((save, verified))
 }
 ```
 
-`Button::new` takes a `Label`, not an open `impl View`, because an unlabeled
-control is an inaccessible control. `Label::new(semantic_text, builder)` supplies
-arbitrary visual content while keeping the spoken text intact. The content is a
-builder (any closure returning a view), because a control may realize its label
-more than once, for example when a list row scrolls back into view.
+`Button` only implements `View` once an action is attached via `.action(...)` or `.action_async(...)`; a button without an action fails to compile rather than shipping a dead control. `Button::new` takes a `Label` instead of an unconstrained `impl View` so every button carries spoken text for screen readers. `Label::new(semantic_text, builder)` takes a closure rather than a single view value because containers such as recycled list rows may realize a label more than once.
 
-Never add a parallel `Type::custom(...)`. If `Type::new` is not general enough,
-widen `Type::new`.
+Never add parallel constructors like `Type::custom(...)`. If `Type::new` is too narrow, widen `Type::new`.
 
 ## Flexible input types
 
 ### `IntoText` and `IntoLabel`
 
-Use `IntoText` for semantic text and `IntoLabel` for control labels. Both route
-`&'static str`, `String`, `Str`, `StyledStr`, `Text` and reactive `Binding<T>` /
-`Computed<T>` (where `T: IntoText`) through the i18n-aware pipeline, so
-localization and accessibility come along automatically. A `&'static str` is a
-localization key; an owned `String` or `Str` is verbatim:
+Accept `IntoText` for semantic text and `IntoLabel` for control labels. Both route `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and reactive signals (`Binding<T>`, `Computed<T>`) through localization and accessibility. A `&'static str` is a localization key; an owned `String` or `Str` renders verbatim:
 
 ```rust
 use waterui::prelude::*;
@@ -249,19 +240,16 @@ pub fn captions() -> impl View {
 }
 ```
 
-Reach for a bare `impl View` only when the slot is arbitrary visual composition
-rather than a textual label.
+Use bare `impl View` only when the parameter represents arbitrary visual composition rather than a text label.
 
-### `IntoComputed<T>` and `IntoSignalF32`
+### `IntoSignal<T>` and `IntoSignalF32`
 
-For non-textual reactive inputs, accept a signal so callers can pass a constant
-or a live source without wrapping anything:
+For dynamic non-textual inputs, accept `impl IntoSignal<T>` so callers can pass either a plain constant or any live signal without manual wrapping:
 
 ```rust
 use waterui::prelude::*;
-use waterui::reactive::signal::IntoComputed;
 
-pub fn advanced(content: impl View, shown: impl IntoComputed<bool>) -> impl View {
+pub fn advanced(content: impl View, shown: impl IntoSignal<bool>) -> impl View {
     content.visible(shown)
 }
 
@@ -273,42 +261,29 @@ pub fn settings(show_advanced: Binding<bool>) -> impl View {
 }
 ```
 
-This is not a convenience: an API that takes a plain `bool` where the
-underlying state is dynamic forces the caller into a subtree rebuild to change
-one value. New public surfaces take signals whenever the value can change.
+Taking a plain `bool` for a value that can change forces callers into subtree rebuilds (`watch`). Every new public parameter over dynamic state should take `impl IntoSignal<T>`, `impl Signal<Output = T>`, or `&Binding<T>`. If your own custom plain value type should be accepted directly by `impl IntoSignal<T>`, register it with `waterui_core::impl_constant!(MyType)` in its defining module rather than forcing callers to wrap it in `Computed::constant`.
 
-`f32` inputs are the one exception to the generic bound. Numeric literals
-default to `f64`, so `impl IntoComputed<f32>` would make callers write
-`0.5_f32`. `IntoSignalF32` coerces any numeric constant or signal to an `f32`
-signal at the boundary, and `.opacity(0.5)` just works. The trait lives in
-`waterui_core`, and the facade does not re-export it, so a component crate
-imports it from there:
+`f32` inputs are the single exception. Because Rust defaults unsuffixed float literals to `f64`, an `impl IntoSignal<f32>` parameter would force callers to write `0.5_f32` everywhere. Accept `impl IntoSignalF32` (defined in `waterui-signal` and re-exported in `waterui::prelude::*`) to coerce integer literals, float literals, `Binding<f64>`, and `Computed<f32>` into an `f32` signal at the boundary:
 
-```rust,ignore
-use waterui_core::{Binding, Computed, IntoSignalF32, SignalExt};
+```rust
+use waterui::prelude::*;
 
-pub fn spacing(value: impl IntoSignalF32 + 'static) -> Computed<f32> {
+pub fn spacing(value: impl IntoSignalF32) -> Computed<f32> {
     value.into_signal_f32().computed()
 }
 
 pub fn callers(gap: &Binding<f64>) {
-    let _ = spacing(8);           // integer literal
-    let _ = spacing(8.0);         // float literal
-    let _ = spacing(gap.clone()); // Binding<f64>
+    let _ = spacing(8);
+    let _ = spacing(8.0);
+    let _ = spacing(gap.clone());
 }
 ```
 
-It returns a signal, not an `f32`, which is what makes `.spacing(binding)`
-re-lay-out instead of freezing the first value. Do not invent sister traits for
-other types; the generic `IntoComputed<T>` covers them.
+Do not invent sister monomorphic traits (`IntoSignalF64`, `IntoSignalColor`); `impl IntoSignal<T>` plus `impl_constant!` handles every other type.
 
 ## Erased configuration with `Mapping<T>`
 
-A backend configuration stores erased selection state, `Binding<Id>` and
-`Computed<Vec<..>>` of tagged items, because a backend cannot be generic over
-your application's selection type. That erasure is deliberate at the
-configuration layer. The *public* constructor stays generic over the app's type
-and erases through `Mapping<T>`, which assigns stable `Id`s and maps back:
+Backend configuration structs store erased selection state (`Binding<Id>`, `Binding<Option<Id>>`, `Computed<Vec<PickerItem<Id>>>`) because a backend cannot be generic over an application's item type. Keep the public constructor generic over the app's type and erase through `Mapping<T>`, which assigns stable non-zero `Id`s and maps writes back:
 
 ```rust
 use waterui::id::{Id, Mapping};
@@ -316,59 +291,52 @@ use waterui::prelude::*;
 
 pub fn erase(selection: &Binding<String>) -> (Mapping<String>, Binding<Id>) {
     let mapping: Mapping<String> = Mapping::new();
-    // A `Binding<Id>` that reads and writes the caller's `Binding<String>`.
+    // A `Binding<Id>` synchronized two-way with the caller's `Binding<String>`.
     let erased = mapping.binding(selection);
     (mapping, erased)
 }
 ```
 
-`Picker::new<T: Ord + Clone + 'static>` does exactly this and stores the result
-in `PickerConfig`; `NavigationSplitView::new` and `Tabs::new` follow the same
-shape. Writing an `Id` the mapping never issued is a contract violation: a debug
-build panics, a release build drops the write. If your authoring type leaks `Id`
-into app code, add a generic constructor that erases through `Mapping` instead.
+`Picker::new`, `NavigationSplitView::new`, and `Tabs::new` all follow this split. Writing an `Id` that the mapping never issued is a contract violation: debug builds panic and release builds drop the write. Never expose raw `Id` values in an authoring API by putting `raw_view!` directly on the public view struct.
 
 ## Object safety stays private
 
-Never degrade a public trait to make it object-safe. Expose the friendliest
-signature (`-> impl Future`, `-> impl View`, generic methods), and when you need
-dynamic dispatch, add a private object-safe shim trait with a blanket impl and
-store `Box<dyn XxxImpl>` behind a public wrapper. `ViewRenderer` in `waterui-core`
-is the reference:
+Never degrade a public trait's ergonomics to make it object-safe. Expose `-> impl Future`, `-> impl View`, and generic methods on the public trait. For example, `waterui_capture::ViewRenderer` keeps `render_to_rgba<V: View>(&self, view: V, env: &Environment, request: RenderRequest) -> impl Future<Output = Result<RenderResult, RenderError>>` generic so default paths stay statically dispatched.
+
+When a component genuinely requires runtime polymorphism over an open set of implementors, place a private object-safe shim trait (`XxxImpl`) with a blanket `impl<T: Xxx> XxxImpl for T` behind a public wrapper storing `Box<dyn XxxImpl>`:
 
 ```rust,ignore
-// Public: implementors write a plain `async fn`.
-pub trait CustomViewRenderer: 'static {
-    fn render_to_rgba(
-        &self,
-        view: AnyView,
-        request: RenderRequest,
-    ) -> impl Future<Output = Result<RenderResult, RenderError>>;
+// Public trait: callers write a plain `async fn`.
+pub trait TileSource: 'static {
+    fn fetch(&self, key: TileKey) -> impl Future<Output = Result<TileBytes, TileError>>;
 }
 
-// Private shim: the future is pinned and boxed here, behind the erasure boundary.
-trait CustomViewRendererImpl: 'static {
-    fn render_to_rgba<'a>(
+// Private object-safe shim: boxing happens only behind the erasure boundary.
+trait TileSourceImpl: 'static {
+    fn fetch<'a>(
         &'a self,
-        view: AnyView,
-        request: RenderRequest,
-    ) -> Pin<Box<dyn 'a + Future<Output = Result<RenderResult, RenderError>>>>;
+        key: TileKey,
+    ) -> Pin<Box<dyn 'a + Future<Output = Result<TileBytes, TileError>>>>;
 }
 
-impl<T: CustomViewRenderer> CustomViewRendererImpl for T { /* Box::pin(..) */ }
+impl<T: TileSource> TileSourceImpl for T {
+    fn fetch<'a>(
+        &'a self,
+        key: TileKey,
+    ) -> Pin<Box<dyn 'a + Future<Output = Result<TileBytes, TileError>>>> {
+        Box::pin(TileSource::fetch(self, key))
+    }
+}
 
-// Public wrapper: stores the erased renderer.
-pub struct ViewRenderer(Box<dyn CustomViewRendererImpl>);
+// Public erased wrapper.
+pub struct AnyTileSource(Box<dyn TileSourceImpl>);
 ```
 
-The public trait never mentions boxing, and the wrapper's `new` takes any
-`T: CustomViewRenderer`.
+The public trait stays clean, and `AnyTileSource::new` accepts any `T: TileSource`.
 
 ## Environment for context passing
 
-`Environment` is a type-indexed store. `store::<K, V>` gives you a keyed slot
-when the value type alone is not a unique key, and `query::<K, V>` reads it
-back. `store` is a consuming builder:
+`Environment` is a type-indexed store. Use `store::<K, V>` and `query::<K, V>` when a value's type alone is not a unique key:
 
 ```rust
 use waterui::prelude::*;
@@ -384,15 +352,11 @@ pub fn configured() -> Environment {
 }
 ```
 
-Library views should read what they need from the environment rather than making
-callers thread parameters through every function; see [the Environment
-chapter](../02-core/03-environment.md).
+Library views should read contextual settings from `Environment` rather than making callers thread extra arguments through every function. See [the Environment chapter](../02-core/03-environment.md).
 
 ### The `Plugin` trait
 
-Bundle a library's setup into one installable value. `install` takes `self` by
-value; the default implementation just inserts the plugin into the environment,
-so a plugin that is only a bag of settings needs no method body:
+Bundle a library's setup into one installable `Plugin`. `Plugin::install` takes `self` by value and defaults to inserting `self` into the environment, so a plain configuration struct needs no method body:
 
 ```rust
 use waterui::prelude::*;
@@ -415,12 +379,11 @@ pub fn app_environment() -> Environment {
 }
 ```
 
-A plugin that replaces a component installs a hook with `env.insert_hook(..)` in
-`install`. See [the plugins chapter](../06-advanced/07-plugins.md).
+See [the plugins chapter](../06-advanced/07-plugins.md) for plugins that register services or theme overrides.
 
 ## Composition patterns
 
-Prefer a function that composes existing modifiers over a new view type:
+Prefer a plain function composing existing views and modifiers over a new struct:
 
 ```rust
 use waterui::prelude::*;
@@ -430,20 +393,18 @@ pub fn panel(content: impl View) -> impl View {
 }
 ```
 
-Create a dedicated struct only when the component needs one:
+Introduce a dedicated struct only when the component needs one:
 
-- It owns reactive state exposed as `Binding<T>` inputs.
-- It is a native or self-drawn leaf a backend realizes.
-- It has enough configuration to justify `configurable!`.
-- It must intercept or scope environment values for its subtree.
+- It exposes reactive state through `&Binding<T>` inputs or builder methods.
+- It is a native, backend-provided, or self-drawn leaf.
+- It uses `configurable!` or `HookableView`.
+- It scopes environment values for its subtree.
 
-A component's body keeps the shape of its semantics: never wrap otherwise static
-content in a `Dynamic` just because the body branches.
+Keep a component body's shape as simple as its semantics: never wrap static content in `Dynamic` merely to unify branches (use `OneOf2`..`OneOf8`, `view!`, or `#[view_builder]`).
 
 ### State belongs to the caller, not the body
 
-Views are consumed by `body()`. State that must survive a rebuild lives in a
-`Binding` owned above the view and passed in as a parameter:
+`View::body` consumes `self` by value. State that must survive rebuilds belongs in a `Binding` owned above the view and passed in by reference:
 
 ```rust
 use waterui::prelude::*;
@@ -458,49 +419,21 @@ pub fn counter(count: &Binding<i32>) -> impl View {
 }
 ```
 
-Handlers receive state through typed `State<T>` extractor parameters paired with
-`.state(...)` calls. Beyond two or three pieces of state, bundle them into one
-`Clone` struct marked `#[state]`, which a handler then takes as a bare
-parameter. `text!` reads the binding reactively; calling `.snapshot()` in a
-body would read once and never update.
+Handlers receive state through `State<T>` extractors paired with `.state(...)`. Once a handler needs more than two or three bindings, group them into a `#[derive(Clone)]` struct annotated with `#[state]` so the handler takes it as a single bare parameter. Never call `.snapshot()` inside a view body.
 
-There is no renderer-provided local state slot to reach for, and none may be
-introduced: component identity is never inferred from call order. If your
-component seems to need one, the state is owned at the wrong level.
+WaterUI has no renderer-provided local state slots (no hook cursors or body-position state tables), and backends will never add them. If a component feels like it needs hidden slot state, move ownership of the `Binding` up one level.
 
 ## Theming
 
-Backends read theme tokens (`Foreground`, `Background`, `Surface`,
-`SurfaceVariant`, `Border`, `Accent`, `AccentForeground`, `AccentContainer`,
-`MutedForeground`, `TertiaryForeground`, `DisabledForeground`, `Tertiary`,
-`TertiaryContainer`, `SelectionContainer`, `SelectionForeground`,
-`UnemphasizedSelection`, `Error`, `ErrorForeground`) instead of hard-coding
-platform colors. Do the same: a component with no extra modifiers should produce
-platform-correct output, and one that must reach into a backend to get defaults
-right exposes a backend bug, fixed in the backend. See [the styling
-chapter](../03-ui/11-styling.md).
+Backends read semantic theme tokens (`Foreground`, `Background`, `Surface`, `SurfaceVariant`, `Border`, `Accent`, `AccentForeground`, `AccentContainer`, `MutedForeground`, `TertiaryForeground`, `DisabledForeground`, `Tertiary`, `TertiaryContainer`, `SelectionContainer`, `SelectionForeground`, `UnemphasizedSelection`, `Error`, `ErrorForeground`) instead of hard-coding platform colors. Do the same in your library: a component rendered with no extra modifiers should look right on every platform and in both light and dark schemes. See [Styling](../03-ui/11-styling.md).
 
 ## Conveying metadata to tooling
 
-When a proc macro of yours must tell the `water` CLI (or a test, or a packager)
-something about the compiled crate, it does so through one channel: a record in
-a dedicated linker section of the compiled artifact. Do not invent a per-feature
-side channel such as a generated file, an environment variable or source
-scraping, and do not run external processes in a macro: rust-analyzer and every
-`cargo check` re-expand macros, so expansion stays a pure read.
+WaterUI's shipped tooling never scrapes user `.rs` files with regexes or parsers, because source text cannot see through macro expansion, `cfg` attributes, or generics. When a proc macro needs to pass metadata to the `water` CLI, a test runner, or a packager, it emits a record into the `.wmeta` linker section of the compiled library artifact. Never spawn external processes inside a proc macro (`rust-analyzer` and `cargo check` re-expand macros continuously).
 
-The record format is the whole contract, and it lives in `waterui-meta`, a
-zero-dependency `no_std` crate holding the section name, the record builders and
-the section walker. The macro emits a `static` whose item name starts with
-`waterui_meta_`, parks it in the `.wmeta` section (`__DATA,__wmeta` in an Apple
-debug build, `__DWARF,__wmeta,regular,debug` in an Apple release build), and
-makes its bytes a self-describing record: the item's name, NUL, the payload,
-NUL. A record is identified by its own name field rather than the symbol table,
-because a linked MSVC image keeps no COFF symbol table.
+The record format lives in `waterui-meta` (`utils/meta`), a zero-dependency `no_std` crate. A macro emits a `#[used] static` whose item name starts with `waterui_meta_` in `.wmeta` on ELF/COFF (`__DATA,__wmeta` for Apple debug builds, `__DWARF,__wmeta,regular,debug` for Apple release builds so `ld` strips it from final shipped binaries). Its bytes are self-describing: `name`, NUL, `payload`, NUL. Records are identified by their own name field rather than the symbol table because linked MSVC images carry no COFF symbol table.
 
-The `dir_static!` macro applies the right section and retention attributes for
-the invoking crate's target and profile, and `dir_entry` builds the record bytes
-in const context:
+Use `dir_static!` and `dir_entry` to emit a record in const context:
 
 ```rust,ignore
 use waterui_meta::{dir_entry, dir_static};
@@ -515,27 +448,17 @@ dir_static! {
 }
 ```
 
-Reading is the CLI's side: it walks the section with `dir_records`, which yields
-each record's `name` and `payload`, from the project library's artifact of the
-build it just ran. Keep these rules in mind when you emit:
+The CLI reads records from the library artifact it just compiled using `waterui_meta::dir_records`. Follow three rules when emitting records:
 
-- The record is `#[used]` on every target, so a release-consumed record is not
-  dropped by a staticlib's internal linkage.
-- It is never `#[no_mangle]` or `#[export_name]`, which would put it in a
-  cdylib's export table. Exports are for entry points a host calls.
-- A debug-only consumer keeps `#[cfg(debug_assertions)]` so shipped binaries
-  carry none of its records; a record whose consumer also runs on release builds
-  omits the gate.
+- Always keep `#[used]` on every target (`dir_static!` adds it automatically) so staticlib internal linkage does not drop a release-consumed record.
+- Never put `#[no_mangle]` or `#[export_name]` on a metadata static; export tables are reserved for host entry points like `waterui_preview_*`.
+- Gate debug-only metadata with `#[cfg(debug_assertions)]` so release binaries carry zero debug metadata.
 
-## Testing
+## Testing and linting
 
 ### Accessibility-first component tests
 
-`waterui-testing` mounts a view headlessly and queries the accessibility tree it
-produces. Every UI component must produce a meaningful accessibility tree, and one
-that cannot be queried this way has an accessibility bug, not an untestable
-design. `#[waterui::test(view_fn)]` expands to a plain `#[test]`, so these run
-under the normal harness, and nextest runs each in its own process:
+`waterui-testing` mounts views headlessly and queries their accessibility tree. Every UI component must expose a meaningful accessibility tree; a component that `waterui-testing` cannot query has an accessibility bug. `#[waterui::test(view_fn)]` expands to a plain `#[test]` that runs under `cargo nextest run`:
 
 ```rust
 use waterui::prelude::*;
@@ -553,30 +476,20 @@ fn login_smoke(app: &mut SemanticApp) {
 # fn main() {}
 ```
 
-A test that needs pixels, bounds or frame timing carries a style package through
-`theme =` and mounts the rendered runtime with `offscreen`; the animation clock
-is virtual, so advance it by pumping frames (`OffscreenApp::pump_for`) and wait
-on conditions (`wait_for_existence`), never with `std::thread::sleep`. Because
-`waterui-testing` depends on `hydrolysis`, your crate adds it as a
-dev-dependency, ideally in a separate test package so the component's own test
-run does not build and mount a whole framework, as the barcode repository does
-with its `tests/mounted` package. A test of a style package's own metrics,
-rather than of your component, belongs in that style package's repository. See
-[the testing chapter](../07-tools/03-testing.md).
+Tests that check rendered pixels, bounds, or animations use `offscreen` with a style package (`theme = ...`) and advance the virtual animation clock with `OffscreenApp::pump_for`, never `std::thread::sleep`. Because `waterui-testing` depends on `hydrolysis`, place mounted tests in a separate dev-only workspace package (as `water-rs/barcode` does in `tests/mounted`) so your library's own unit tests compile without pulling in the full renderer. See [Testing](../07-tools/03-testing.md).
 
 ### GPU content and scenes
 
-A self-drawn component draws through `waterui-graphics`, and its output is
-tested without a window. Scene content renders through
-`OffscreenRenderer::render`; a canvas `Drawing`, which is what a component drawn
-on a `Canvas` (the barcode, for one) records for its standalone output, renders
-through `OffscreenRenderer::render_drawing(&drawing, size)`; owned `GpuContent` renders through
-`GpuRuntime::render_content` on a runtime from the async `GpuRuntime::new()`.
-Both produce an `OffscreenImage` you can write out with `save_png` and read with
-your own eyes. These types need `waterui-graphics`'s `gpu` feature:
+Self-drawn components built on `waterui-graphics` can render offscreen without a window:
+
+- `OffscreenRenderer::<Gpu>::new()` (`waterui-graphics` `gpu` feature) renders scene content through `render(...)` and recorded `Canvas` drawings through `render_drawing(&drawing, size)`.
+- `OffscreenRenderer::<Raster>::cpu()` (`waterui-graphics` `cpu` feature) runs the same path on `cherenkov-cpu` with no GPU device required.
+- Owned `GpuContent` renders through `GpuRuntime::render_content` on an async `GpuRuntime::new()`.
 
 ```rust,ignore
-use waterui_graphics::{OffscreenRenderer, OffscreenSize, cherenkov_gpu::Gpu};
+use waterui_graphics::{
+    OffscreenRenderer, OffscreenSize, backend::cherenkov_gpu::Gpu,
+};
 
 let size = OffscreenSize::try_from_pixels(768, 768).expect("valid output size");
 let gpu = OffscreenRenderer::<Gpu>::new().expect("a working GPU renderer");
@@ -584,33 +497,34 @@ let image = gpu.render(&mut my_scene_content, size, 1.0).expect("frame renders")
 image.save_png("qr.png").expect("png written");
 ```
 
-Judge rendered output by visual equivalence with a tolerance, not by byte or
-pixel identity, and do not substitute heuristics such as changed-pixel counts
-for looking at the image. Diagnostics inside your crate go through `tracing`,
-never `println!`.
+Judge rendered images visually with perceptual tolerances (such as FLIP), never by byte identity or heuristic pixel counts. Log diagnostics with `tracing` (or `waterui::log`), never `println!`.
+
+### WaterUI lints (`waterui-lints`)
+
+`rustc` and `clippy` catch mechanical Rust mistakes, not WaterUI-specific semantic bugs that compile cleanly. The [`water-rs/lints`](https://github.com/water-rs/lints) repository provides a `dylint` library (`waterui_lints`) that runs inside the compiler on type-resolved HIR.
+
+Install `cargo-dylint` and `dylint-link`, declare the library under `[workspace.metadata.dylint]` in your `Cargo.toml`, and run `cargo dylint --all`. Key lints for library authors:
+
+| Lints | What they catch |
+|-------|-----------------|
+| `binding_parameter_by_value`, `computed_parameter` | Public functions taking `Binding<T>` by value (instead of `&Binding<T>`) or `Computed<T>` (instead of `impl IntoSignal<T>`), with autofix |
+| `signal_get_in_view`, `collection_item_snapshot`, `watch_for_reactive_value` | Frozen `.snapshot()` reads and needless `watch(...)` rebuilds |
+| `blocking_in_ui_context`, `thread_sleep_in_ui` | Synchronous I/O, lock waits, or `std::thread::sleep` inside view bodies, handlers, async UI blocks, or `GpuView::render` |
+| `empty_label_literal`, `image_without_label`, `tappable_without_role` (`waterui_a11y`) | Missing or empty accessibility labels and roles across components |
 
 ## Public API shape
 
-Re-export the constructors, the view types and the style enums at the crate
-root. A config stays in its public module rather than the root: it must be
-public, because hooks and backends receive it, but its fields stay private
-behind getters. A public struct is either fixed-shape plain data with every
-field public, or keeps its fields private behind `Type::new` and getters.
-`#[non_exhaustive]` on a struct with public fields is banned, because it exposes
-the representation while still forcing a constructor.
+Re-export constructors, view types, and style enums at the crate root. Keep configuration structs public in their module (so backends and hooks can name them) with private fields behind getters. A public struct is either fixed-shape plain data with every field public and no `#[non_exhaustive]`, or keeps its fields private behind `Type::new` and getters; `#[non_exhaustive]` on a struct with public fields is banned.
 
 ```rust,ignore
 pub mod button;
 pub use button::{Button, ButtonStyle, button};
-// `button::ButtonConfig` is public in its module, with private fields
-// behind `label()`, `action()`, `style()` and `size()`.
+// `button::ButtonConfig` stays public in its module, with private fields
+// behind getters.
 ```
 
-When a type must be public for macro expansion but has no business in the docs,
-mark it `#[doc(hidden)]`. Style is an attribute, never a parallel type: a
-checkbox is a `Toggle` with a style, not a `CheckboxToggle`.
+Mark items that exist only for macro expansion with `#[doc(hidden)]`, and use `waterui_core::Error` instead of adding a direct `anyhow` dependency.
 
 ## What's next
 
-The [next chapter](../09-philosophy.md) steps back from the code to the design
-principles these conventions come from.
+The [next chapter](../09-philosophy.md) covers the eleven design principles that govern the framework and its ecosystem.

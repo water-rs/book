@@ -1,22 +1,22 @@
 # Charts
 
 > **In this chapter, you will:**
-> - Pick the right chart view for your data from the thirteen kinds `waterui-chart` ships
-> - Feed a chart reactive data and watch it cross-fade between states
-> - Add axes, a legend, and tooltips around a chart
-> - Read which datum is focused or selected, and scroll a cartesian chart along its x domain
-> - Know where `ChartAnimation` fits and what the crate animates for you
+> - Choose from the thirteen chart views `waterui::chart` provides across cartesian, polar, grid, financial, and geographic families
+> - Style charts with theme-aware semantic colors, hex colors, or reactive color signals
+> - Attach reactive axes, legends, tooltips, and custom overlays around any chart
+> - Read focus and selection state with `chart_focus` and `chart_selection`, and add x/y-domain scrolling
+> - Discover sibling rich-content crates (`waterui-math`, `waterui-mermaid`, `waterui-model3d`, `waterui-visualizer`)
 
-Charts are drawn views, like [barcodes](04-barcode.md): WaterUI does not bridge a platform chart framework, and draws every chart itself through the same canvas pipeline on every backend. Each chart is a view whose first argument is a *signal of its data*; change the signal and the chart redraws, cross-fading from the old state to the new one.
+Charts are drawn views, like [barcodes](04-barcode.md): WaterUI does not bridge a platform charting library. Every chart records once onto a retained [`Canvas`](../05-graphics/01-canvas.md) over live operands, so changing the data signal, viewport, theme, or bounds updates the drawing in place on every backend.
 
-> **Dependencies and feature flag.** Charts live in their own crate, `water-rs/chart`. The facade exposes it as `waterui::chart` behind the `chart` feature (`waterui = { version = "...", features = ["chart"] }`). A direct dependency on `waterui-chart` exposes the same types. Every example below imports from `waterui::chart`.
+> **Feature flag:** Charts live in `water-rs/chart`, re-exported through the facade as `waterui::chart` behind the `chart` feature (`waterui = { version = "0.6", features = ["chart"] }`). Depending on `waterui-chart` directly exposes the same API.
 
 ## Quick start
 
 ```rust
 use waterui::chart::{AxisConfig, ChartExt, DataBounds, DataPoint, LineChart};
-use waterui::color::Srgb;
 use waterui::prelude::*;
+use waterui::theme::color::Accent;
 
 fn revenue() -> impl View {
     let points = vec![
@@ -30,7 +30,7 @@ fn revenue() -> impl View {
     let data: Binding<Vec<DataPoint>> = binding(points);
 
     LineChart::new(data)
-        .color(Srgb::from_hex("#22C55E"))
+        .color(Accent)
         .line_width(3.0)
         .axes(bounds)
         .y_axis(AxisConfig::new().tick_count(5).show_grid().label("Revenue"))
@@ -39,17 +39,15 @@ fn revenue() -> impl View {
 }
 ```
 
-Three things to notice:
+Every chart shares a few conventions:
 
-- `LineChart::new(data)` takes a `Signal` whose output is `Vec<DataPoint>`. A `Binding<Vec<DataPoint>>` is one; so is a plain `Vec` of the point types, which is a constant signal.
-- Chart colors are `Srgb`, not `Color`. The data types that carry their own color (`RadarSeries`, `AreaSeries`, `BubblePoint`, `GaugeRegion`) store it as four normalized `f32` components: you pass `(r, g, b, a)` or a hex string (`color_hex`, `GaugeRegion::hex`).
-- `.axes(bounds)` wraps the chart in a `ChartAxes`. Every other chart modifier (`color`, `line_width`, `focused_tooltip`) comes **before** it, because `ChartAxes` is a plain view and no longer has the chart's methods.
+- Constructors take a `Signal` of their data, not `impl IntoSignal`. `Vec<T>` of the point types (`DataPoint`, `BubblePoint`, `Candle`) already implements `Signal` as a constant (`BarChart::new(vec![...])` compiles), while composite structs (`AreaData`, `RadarData`, `GaugeData`, `HeatmapData`, `ContourData`, `DepthData`, `ChoroplethData`) do not; wrap them in `binding(data)`.
+- Color setters on charts, series, regions, tooltips, and legends take `impl IntoSignal<Color>` and default to semantic theme tokens (`Accent`, `Tertiary`, `Error`, `SurfaceVariant`, `Foreground`, `MutedForeground`, `Border`) so charts re-theme live between light and dark modes. Pass theme tokens, `Srgb` / `Color` values, or reactive `Binding<Color>` / `Computed<Color>` signals.
+- `.axes(bounds)` wraps the chart in `ChartAxes`. Chain all chart-specific modifiers (`color`, `line_width`, `chart_selection`, `focused_tooltip`) before `.axes(...)`, because `ChartAxes` is a wrapper view without the inner chart's methods.
 
-Each chart also has a free-function constructor, `line_chart(data)`, `bar_chart(data)`, and so on. They are equivalent to `Type::new`.
+Each chart also has a lowercase free-function constructor (`line_chart(data)`, `bar_chart(data)`, and so on) equivalent to `Type::new(data)`.
 
 ## The chart kinds
-
-Every kind is a struct `XxxChart<S: Signal<Output = ...>>` plus a free function `xxx_chart`. The data type each one reads is the part to remember:
 
 | View | Constructor | Signal output | Family |
 |---|---|---|---|
@@ -67,13 +65,13 @@ Every kind is a struct `XxxChart<S: Signal<Output = ...>>` plus a free function 
 | `DepthChart` | `depth_chart` | `DepthData` | financial |
 | `ChoroplethChart` | `choropleth_chart` | `ChoroplethData` | geographic |
 
-Every data type is plain data with public fields. To change a chart, either `set` a new value on its `Binding` or edit the current one in place with `Binding::with_mut`. That works for the `Vec` kinds and for the composite structs (`AreaData`, `RadarData`, `GaugeData`, `HeatmapData`, `ContourData`, `DepthData`, `ChoroplethData`) alike.
+Every data struct is plain data with public fields. Update a chart by calling `.set(...)` or `.with_mut(...)` on its `Binding`.
 
-Charts have no intrinsic size. Give each one a frame with `.size(width, height)` from `ViewExt`, as the examples do, or place it in a container that proposes one. See [the layout chapter](../03-ui/02-layout.md).
+Charts have no intrinsic size; give each one explicit dimensions with `.size(width, height)` or place it inside a layout container that proposes concrete bounds (see [Layout](../03-ui/02-layout.md)).
 
 ### Cartesian charts: line, bar, scatter, bubble, area
 
-These plot against x and y axes, so they are the kinds you usually wrap with `.axes(..)`. Together with the two financial charts, they also support x-domain selection and scrolling (below).
+Cartesian charts plot against x and y axes and support `.axes(...)`, x/y-domain selection, and viewport scrolling.
 
 ```rust
 use waterui::chart::{
@@ -118,47 +116,54 @@ fn measurements() -> impl View {
 
 fn markets() -> impl View {
     let bubbles: Binding<Vec<BubblePoint>> = binding(vec![
-        BubblePoint::with_color(14.0, 1.4, 100.0, 0.94, 0.27, 0.27, 0.7),
-        BubblePoint::with_color(21.0, 0.33, 80.0, 0.23, 0.51, 0.96, 0.7),
+        BubblePoint::new(14.0, 1.4, 100.0).color(Srgb::from_hex("#EF4444")),
+        BubblePoint::new(21.0, 0.33, 80.0).color(Srgb::from_hex("#3B82F6")),
         BubblePoint::new(3.0, 1.38, 50.0),
     ]);
 
     BubbleChart::new(bubbles)
         .min_radius(10.0)
         .max_radius(50.0)
-        .opacity(0.7)
+        .fill_opacity(0.7)
         .size(400.0, 350.0)
 }
 ```
 
-What each kind adds on top of `color`:
+Additional styling builders on top of `.color(...)`:
 
-- `LineChart`: `line_width(w)` and `fill(opacity)` for an area under the line.
-- `ScatterChart`: `radius(r)`.
-- `BubbleChart`: `BubblePoint::new(x, y, size)` uses the chart's `color`, and `BubblePoint::with_color(x, y, size, r, g, b, a)` sets the point's own. `min_radius` and `max_radius` set the pixel range that `size` maps onto, and `opacity` fades every bubble.
-- `BarChart`: `color` only; bars sit at each point's x.
+- `LineChart`: `.line_width(w)` and `.fill(opacity)` to shade beneath the line.
+- `ScatterChart`: `.radius(r)`.
+- `BubbleChart`: `BubblePoint::new(x, y, size)` uses the chart's default color unless overridden with `.color(color)`. `.min_radius(...)`, `.max_radius(...)`, and `.fill_opacity(...)` control bubble sizing and translucency (named `fill_opacity` rather than `opacity` so it never shadows `ViewExt::opacity`).
+- `BarChart`: `.color(...)`.
 
-`AreaChart` reads an `AreaData`: one shared list of x values, then one `AreaSeries` per band. The bands stack by default.
+`AreaChart` reads an `AreaData` with one shared list of x coordinates and one `AreaSeries` per band (stacked by default):
 
 ```rust
 use waterui::chart::{AreaChart, AreaData, AreaSeries};
+use waterui::color::Srgb;
 use waterui::prelude::*;
 
 fn revenue_streams() -> impl View {
     let data = AreaData::new(vec![1.0, 2.0, 3.0, 4.0])
-        .series(AreaSeries::new("Products", vec![30.0, 45.0, 35.0, 50.0]).color(0.23, 0.51, 0.96, 0.7))
-        .series(AreaSeries::new("Services", vec![20.0, 25.0, 30.0, 35.0]).color_hex("#22C55E"));
+        .series(
+            AreaSeries::new("Products", vec![30.0, 45.0, 35.0, 50.0])
+                .color(Color::from(Srgb::from_hex("#3B82F6")).with_opacity(0.7)),
+        )
+        .series(
+            AreaSeries::new("Services", vec![20.0, 25.0, 30.0, 35.0])
+                .color(Color::from(Srgb::from_hex("#22C55E")).with_opacity(0.7)),
+        );
     let areas: Binding<AreaData> = binding(data);
 
     AreaChart::new(areas).size(400.0, 350.0)
 }
 ```
 
-Every series in an `AreaData` must have one value per x. Call `.stacked(false)` to overlay the bands instead of stacking them. `AreaData::bounds()` gives you the `DataBounds` for `.axes(..)`, and it accounts for stacking. `color_hex` gives the band an alpha of 0.7; use `color(r, g, b, a)` to choose another one.
+Give each `AreaSeries` one value per x coordinate. Call `.stacked(false)` on `AreaData` to overlay series instead of stacking them. `AreaData::bounds()` computes the matching `DataBounds` for `.axes(...)`, accounting for stacking automatically.
 
 ### Polar charts: pie, radar, gauge
 
-Polar charts have no axes, so you size them directly.
+Polar charts do not use cartesian axes, so size them directly.
 
 ```rust
 use waterui::chart::{
@@ -176,26 +181,35 @@ fn share() -> impl View {
         DataPoint::new(3.0, 15.0),
     ]);
 
-    // `donut` takes the inner radius as a fraction of the outer one.
+    // `donut` sets the inner radius as a fraction of the outer radius (0.0..=0.95).
     PieChart::new(slices).donut(0.5).size(300.0, 300.0)
 }
 
 fn skills() -> impl View {
     let data = RadarData::new(5)
         .labels(vec!["Speed", "Power", "Range", "Defense", "Luck"])
-        .series(RadarSeries::new("Warrior", vec![70.0, 95.0, 40.0, 90.0, 50.0]).color_hex("#3B82F6"))
-        .series(RadarSeries::new("Mage", vec![50.0, 30.0, 80.0, 40.0, 60.0]).color_hex("#9333EA"))
+        .series(
+            RadarSeries::new("Warrior", vec![70.0, 95.0, 40.0, 90.0, 50.0])
+                .color(Srgb::from_hex("#3B82F6")),
+        )
+        .series(
+            RadarSeries::new("Mage", vec![50.0, 30.0, 80.0, 40.0, 60.0])
+                .color(Srgb::from_hex("#9333EA")),
+        )
         .max_value(100.0);
     let radar: Binding<RadarData> = binding(data);
 
-    RadarChart::new(radar).ring_count(5).fill_opacity(0.3).size(350.0, 350.0)
+    RadarChart::new(radar)
+        .ring_count(5)
+        .fill_opacity(0.3)
+        .size(350.0, 350.0)
 }
 
 fn load() -> impl View {
     let data = GaugeData::new(72.0, 0.0, 100.0)
-        .region(GaugeRegion::hex(30.0, "#22C55E"))
-        .region(GaugeRegion::hex(70.0, "#EAB308"))
-        .region(GaugeRegion::hex(100.0, "#EF4444"));
+        .region(GaugeRegion::new(30.0, Srgb::from_hex("#22C55E")))
+        .region(GaugeRegion::new(70.0, Srgb::from_hex("#EAB308")))
+        .region(GaugeRegion::new(100.0, Srgb::from_hex("#EF4444")));
     let gauge: Binding<GaugeData> = binding(data);
 
     GaugeChart::new(gauge)
@@ -206,13 +220,13 @@ fn load() -> impl View {
 }
 ```
 
-- `PieChart`: each slice's size comes from its point's `y`, and negative values count as zero. `colors(Vec<Srgb>)` sets the palette. `donut` accepts `0.0..=0.95`, and `full_pie()` undoes it.
-- `RadarChart`: `RadarData::new(axis_count)` needs at least three axes and panics on fewer. Give each `RadarSeries` one value per axis, and give `labels` one entry per axis if you set them. A series raises `max_value` to its largest value, so a `max_value` set after the series replaces that. `ring_count` (at least 1), `line_width`, and `fill_opacity` style the web.
-- `GaugeChart`: a `GaugeRegion` colors the zone up to its threshold. `GaugeData::region` keeps regions sorted by threshold, so you can add them in any order. `GaugeData::new(value, min, max)` panics unless `max > min` and all three are finite. The `GaugeRadii::new(inner, outer)` values are fractions of the chart's shorter side and must satisfy `0.0 <= inner < outer <= 0.5`. The default arc runs from -135° to 135°.
+- `PieChart`: slice angles come from each point's `y` (negative values count as zero). `.colors(iter)` sets the palette from any iterator of `impl IntoSignal<Color>`. `.donut(...)` accepts `0.0..=0.95`, and `.full_pie()` restores a solid pie.
+- `RadarChart`: `RadarData::new(axis_count)` requires at least three axes (panics otherwise). Each `RadarSeries` and optional `labels` vec must match `axis_count`. Adding a series raises `max_value` to its peak, so call `.max_value(...)` afterward to pin an explicit scale. Style the grid with `.ring_count(...)`, `.line_width(...)`, and `.fill_opacity(...)`.
+- `GaugeChart`: each `GaugeRegion::new(threshold, color)` colors the arc up to `threshold`, and `GaugeData::region` keeps regions sorted regardless of insertion order. `GaugeData::new(value, min, max)` requires finite inputs with `max > min`. `GaugeRadii::new(inner, outer)` takes fractions of the shorter side satisfying `0.0 <= inner < outer <= 0.5`. The default arc spans `-135°` to `135°`. `.background_color(...)`, `.value_color(...)`, and `.needle_color(...)` override the default theme tokens.
 
 ### Grid charts: heatmap and contour
 
-Both read a row-major grid of `f32` values.
+Both read a row-major `Vec<f32>` grid.
 
 ```rust
 use waterui::chart::{ContourChart, ContourData, HeatmapChart, HeatmapData};
@@ -249,14 +263,12 @@ fn terrain() -> impl View {
 }
 ```
 
-`ContourData::with_levels(rows, cols, values, levels)` takes explicit level values instead. `HeatmapData::from_matrix(&[&[f32]])` builds a grid from nested slices.
+`ContourData::with_levels(rows, cols, values, levels)` uses explicit contour thresholds, and `HeatmapData::from_matrix(&[&[f32]])` constructs a grid from nested slices.
 
 ### Financial charts: candlestick and depth
 
 ```rust
-use waterui::chart::{
-    Candle, CandlestickChart, DepthChart, DepthData, DepthLevel,
-};
+use waterui::chart::{Candle, CandlestickChart, DepthChart, DepthData, DepthLevel};
 use waterui::color::Srgb;
 use waterui::prelude::*;
 
@@ -287,13 +299,13 @@ fn order_book() -> impl View {
 }
 ```
 
-`Candle::timestamp` is an `f64`, so Unix seconds fit without precision loss. When the chart computes x positions it rebases them on the first candle (`candle_epoch`) before narrowing to `f32`. If you wrap a candlestick chart in `.axes(..)`, build the bounds with `DataBounds::from_candles(&candles)` so they use the same rebasing. The x tick labels then count seconds from the first candle; use a `TickFormat::Custom` formatter (see [Axes](#axes)) to show dates.
+`Candle::timestamp` is an `f64` so Unix timestamps keep full precision. Before narrowing to `f32`, the chart rebases timestamps relative to the first candle (`candle_epoch`). When wrapping a candlestick chart in `.axes(...)`, build bounds with `DataBounds::from_candles(&candles)` so tick labels share that same epoch, and format ticks as dates with `TickFormat::Custom`.
 
-`DepthLevel::new(price, cumulative_volume)` takes the cumulative volume at that price, not the volume of one order. List bids from the highest price down and asks from the lowest price up, as an order book does.
+`DepthLevel::new(price, cumulative_volume)` takes cumulative volume at each price level (bids sorted highest price down, asks sorted lowest price up). `DepthData::bounds()` and `DepthData::mid_price()` compute bounds and midpoint directly.
 
 ### Geographic charts: choropleth
 
-`ChoroplethChart` colors polygons by value. It draws the polygons you give it in plain x/y space; it is not a map and loads no tiles. For a real map, see [Maps and location](02-maps.md).
+`ChoroplethChart` shades 2D polygons by numeric value in plain x/y coordinates; it does not load map tiles. For interactive geographic maps, see [Maps and location](02-maps.md).
 
 ```rust
 use waterui::chart::{ChoroplethChart, ChoroplethData, ColorScale, GeoPolygon};
@@ -318,31 +330,27 @@ fn regions() -> impl View {
 }
 ```
 
-`GeoPolygon::new` triangulates by a fan from the first vertex, which is correct for convex polygons. For concave outlines, tessellate yourself and pass `GeoPolygon::with_indices(id, value, vertices, indices)`. `ColorScale` also has `diverging`, `viridis` (the default), and `heat`; `ChoroplethData::range(min, max)` pins the value range that maps onto the scale.
+`GeoPolygon::new` fan-triangulates from the first vertex (suitable for convex shapes). For concave polygons, tessellate beforehand and use `GeoPolygon::with_indices(id, value, vertices, indices)`. `ColorScale` also has `diverging(low, mid, high)`, `viridis()` (default), and `heat()`. `ChoroplethData::range(min, max)` pins the mapped value domain.
 
 ## The data model
 
-Everything a chart draws is plain data in `waterui::chart`:
-
-| Type | Shape |
+| Type | Construction |
 |---|---|
-| `DataPoint` | `DataPoint::new(x, y)`; the point of line, bar, scatter, and pie |
-| `BubblePoint` | `new(x, y, size)` or `with_color(x, y, size, r, g, b, a)` |
-| `Candle` | `new(timestamp, open, high, low, close, volume)` |
+| `DataPoint` | `DataPoint::new(x, y)` (line, bar, scatter, pie) |
+| `BubblePoint` | `BubblePoint::new(x, y, size).color(...)` |
+| `Candle` | `Candle::new(timestamp, open, high, low, close, volume)` |
 | `DepthLevel` / `DepthData` | `DepthLevel::new(price, cumulative_volume)`, `DepthData::new(bids, asks)` |
 | `HeatmapData` | `new(rows, cols, values)`, `from_matrix(..)`, `get(row, col)` |
 | `ContourData` | `new(rows, cols, values, num_levels)`, `with_levels(..)` |
 | `AreaData` / `AreaSeries` | `AreaData::new(x_values).series(..).stacked(bool)` |
 | `RadarData` / `RadarSeries` | `RadarData::new(axes).labels(..).series(..).max_value(..)` |
-| `GaugeData` / `GaugeRegion` | `GaugeData::new(value, min, max).region(..).show_needle(..)` |
-| `ChoroplethData` / `GeoPolygon` | see above |
-| `DataBounds` | `new(min_x, max_x, min_y, max_y)`; also `from_points`, `from_candles`, and `with_padding(ratio)` |
+| `GaugeData` / `GaugeRegion` | `GaugeData::new(value, min, max).region(GaugeRegion::new(threshold, color))` |
+| `ChoroplethData` / `GeoPolygon` | `ChoroplethData::new(polygons).color_scale(..).range(min, max)` |
+| `DataBounds` | `new(min_x, max_x, min_y, max_y)`, `from_points`, `from_candles`, `with_padding(ratio)` |
 
-The crate also has wrappers around the `Vec` kinds: `BarData`, `LineData`, `PieData`, `ScatterData`, `CandlestickData`, and `BubbleData`, each with `From<Vec<_>>`. No chart view takes them. They are useful for their helpers: `bounds()` on all except `PieData`, which has `total()` instead. For example, `BubbleData::from(points).bounds()` gives the bounds for a bubble chart's axes. `DepthData` has `bounds()` and `mid_price()` of its own.
+### Fallible constructors for runtime data
 
-### Constructors that panic, and their fallible twins
-
-Constructors that take a grid or a dimension check their input and panic when it is malformed, which is right for data you wrote in source. When the data comes from a file or a server, use the `try_` variant and handle `ChartDataError`:
+Grid and dimension constructors validate their inputs and panic on malformed hardcoded data. When parsing external data from files or APIs, use the `try_*` constructors and handle `ChartDataError`:
 
 ```rust
 use waterui::chart::data::ChartDataError;
@@ -356,19 +364,13 @@ fn loaded_grid(rows: u32, cols: u32, values: Vec<f32>) -> Result<impl View, Char
 }
 ```
 
-`HeatmapData::try_new` and `try_from_matrix`, `ContourData::try_new` and `try_with_levels`, and `RadarData::try_new` return `ChartDataError` (`ZeroDimension`, `RaggedMatrix`, `ValueCountMismatch`, `AxisCountTooSmall`, `DimensionTooLarge`). `ChartDataError` is not re-exported at the crate root, so import it from `waterui::chart::data`.
+`HeatmapData::try_new`, `HeatmapData::try_from_matrix`, `ContourData::try_new`, `ContourData::try_with_levels`, and `RadarData::try_new` return `Result<_, ChartDataError>` (`ZeroDimension`, `RaggedMatrix`, `ValueCountMismatch`, `AxisCountTooSmall`, `DimensionTooLarge`), imported from `waterui::chart::data`.
 
-Style parameters follow the same pattern. Some builders accept either a raw `f32` or a validated newtype:
+Style parameters follow the same convention with validated newtypes so you can reject bad raw `f32` values instead of panicking. `PositiveF32` validates stroke widths and radii (`line_width`, `radius`, `min_radius`, `max_radius`, `stroke_width`), `UnitInterval` validates `fill` and `fill_opacity`, and `DonutInnerRadius` validates `donut`. Pair those with `ArcAngles::try_degrees`, `ArcAngles::try_radians`, `GaugeRadii::try_new`, and `RadarChart::try_ring_count`, all of which return `waterui::chart::ChartParamError` on invalid input.
 
-- `line_width`, `radius`, `min_radius`, `max_radius`, and `stroke_width` take `PositiveF32`.
-- `fill`, `opacity`, and `fill_opacity` take `UnitInterval`.
-- `donut` takes `DonutInnerRadius`.
+### Reactive data and live updates
 
-A raw `f32` that is `NaN`, infinite, or out of range panics. Build the newtype with `try_new` to get a `ChartParamError` instead. The gauge's `arc` and `radii` take only `ArcAngles` and `GaugeRadii`. Their panicking constructors are `ArcAngles::from_degrees` / `from_radians` and `GaugeRadii::new`, and their fallible ones are `try_degrees` / `try_radians` and `GaugeRadii::try_new`. `RadarChart::try_ring_count` covers the ring count. `ChartParamError` is exported at `waterui::chart::ChartParamError`.
-
-### Reactive data
-
-Because the chart takes a signal, you update the data by updating a `Binding`. The chart cross-fades from the old state to the new one; see [Animation](#animation) below.
+Because every chart reads a signal and records onto a retained `Canvas`, mutating the `Binding` updates geometry operands directly without rebuilding the view hierarchy:
 
 ```rust
 use waterui::chart::{AxisConfig, ChartExt, DataBounds, DataPoint, LineChart};
@@ -376,7 +378,7 @@ use waterui::prelude::*;
 
 fn live_series() -> impl View {
     let data: Binding<Vec<DataPoint>> = binding(vec![DataPoint::new(0.0, 4.0)]);
-    // Bounds accept any signal, so the axis labels follow the data.
+    // Pass a signal for bounds so axis ticks track incoming samples.
     let bounds = data.map(|points| DataBounds::from_points(&points));
     let writer = data.clone();
 
@@ -395,11 +397,11 @@ fn live_series() -> impl View {
 }
 ```
 
-Pass a signal for the bounds whenever the data can change; a constant `DataBounds` would leave the axis labels describing the first state. For the signal basics, see [Reactive state](../02-core/02-reactive.md).
+Pass a reactive `bounds` signal whenever data can grow or shift; a constant `DataBounds` freezes the axes at the initial range.
 
 ## Axes
 
-`ChartExt::axes(bounds)` is implemented for every view and returns a `ChartAxes`, which draws tick labels and optional grid lines around the chart. Both axes are on by default. Configure each with an `AxisConfig`:
+`ChartExt::axes(bounds)` wraps any view in `ChartAxes` and adds tick labels, optional grid lines, and titles. Both axes are enabled by default:
 
 ```rust
 use std::sync::Arc;
@@ -408,7 +410,11 @@ use waterui::chart::{AxisConfig, BarChart, ChartExt, DataBounds, DataPoint, Tick
 use waterui::prelude::*;
 
 fn percentages() -> impl View {
-    let points = vec![DataPoint::new(0.0, 0.2), DataPoint::new(1.0, 0.65), DataPoint::new(2.0, 0.4)];
+    let points = vec![
+        DataPoint::new(0.0, 0.2),
+        DataPoint::new(1.0, 0.65),
+        DataPoint::new(2.0, 0.4),
+    ];
     let bounds = DataBounds::from_points(&points);
     let data: Binding<Vec<DataPoint>> = binding(points);
 
@@ -432,20 +438,16 @@ fn percentages() -> impl View {
 
 | `AxisConfig` method | Effect |
 |---|---|
-| `tick_count(n)` | Approximate tick count; a "nice numbers" pass may adjust it |
-| `format(TickFormat)` | `Auto` (default), `Fixed(decimals)`, `SI` (1K, 1M), `Percent` (value times 100), `Custom(Arc<dyn Fn(f32) -> Str + Send + Sync>)` |
-| `show_grid()` | Grid lines at the ticks |
-| `label(text)` | Axis title; takes anything `IntoText`, so it localizes like any other text |
+| `tick_count(n)` | Approximate tick count (adjusted to clean step sizes) |
+| `format(TickFormat)` | `Auto` (default), `Fixed(decimals)`, `SI` (`1K`, `1M`), `Percent` (`value * 100`), or `Custom(Arc<dyn Fn(f32) -> Str + Send + Sync>)` |
+| `show_grid()` | Draws grid lines aligned to ticks |
+| `label(text)` | Axis title (`impl IntoText`, localized like any text view) |
 
-`ChartAxes` itself has:
-
-- `no_x_axis()` and `no_y_axis()` to drop an axis.
-- `padding(left, bottom)` and `padding_all(left, bottom, top, right)` for the space the labels get. The defaults are 50, 30, 10, and 10 points.
-- `plot_padding(fraction)`, default 0.1. It tells the axes how far inside its frame the chart plots its data, so the ticks line up. The cartesian, grid, and financial charts all inset by that fraction, so change it only when you wrap a view of your own.
+`ChartAxes` also supports `.no_x_axis()`, `.no_y_axis()`, `.axis_insets(EdgeInsets)` (reserving space for tick labels without shadowing `ViewExt::padding`; defaults are leading 50, bottom 30, top 10, trailing 10), and `.plot_padding(fraction)` (default `0.1`, matching the inner plot inset of cartesian, grid, and financial charts).
 
 ## Legend
 
-A `Legend` is a view that pins itself to a corner or edge of the space it is given, 8 points in. Layer it over a chart in a `zstack`:
+`Legend` pins itself 8 points inside any corner or edge of its box. Layer it over a chart inside a `zstack`:
 
 ```rust
 use waterui::chart::{
@@ -456,17 +458,17 @@ use waterui::prelude::*;
 
 fn sales_by_city() -> impl View {
     let data = AreaData::new(vec![1.0, 2.0, 3.0])
-        .series(AreaSeries::new("北京", vec![30.0, 45.0, 35.0]).color_hex("#3B82F6"))
-        .series(AreaSeries::new("東京", vec![20.0, 25.0, 30.0]).color_hex("#22C55E"))
-        .series(AreaSeries::new("서울", vec![15.0, 20.0, 18.0]).color_hex("#9333EA"));
+        .series(AreaSeries::new("Beijing", vec![30.0, 45.0, 35.0]).color(Srgb::from_hex("#3B82F6")))
+        .series(AreaSeries::new("Tokyo", vec![20.0, 25.0, 30.0]).color(Srgb::from_hex("#22C55E")))
+        .series(AreaSeries::new("Seoul", vec![15.0, 20.0, 18.0]).color(Srgb::from_hex("#9333EA")));
     let areas: Binding<AreaData> = binding(data);
 
     zstack((
         AreaChart::new(areas),
         Legend::new(vec![
-            LegendItem::new("北京", Srgb::from_hex("#3B82F6")),
-            LegendItem::new("東京", Srgb::from_hex("#22C55E")),
-            LegendItem::new("서울", Srgb::from_hex("#9333EA")),
+            LegendItem::new("Beijing", Srgb::from_hex("#3B82F6")),
+            LegendItem::new("Tokyo", Srgb::from_hex("#22C55E")),
+            LegendItem::new("Seoul", Srgb::from_hex("#9333EA")),
         ])
         .position(LegendPosition::TopLeft)
         .orientation(LegendOrientation::Horizontal),
@@ -475,26 +477,26 @@ fn sales_by_city() -> impl View {
 }
 ```
 
-`LegendItem::new(label, color)` takes any `IntoText` label and anything that converts to a `Color`. A chart does not generate its legend: you list the items, so labels and colors stay your decision. `LegendPosition` has `TopRight` (default), `TopLeft`, `BottomRight`, `BottomLeft`, `Top`, and `Bottom`; `LegendOrientation` is `Vertical` (default) or `Horizontal`; `marker_size` and `spacing` tune the entries.
+`LegendItem::new(label, color)` accepts any `IntoText` and `impl IntoSignal<Color>`. `LegendPosition` has `TopRight` (default), `TopLeft`, `BottomRight`, `BottomLeft`, `Top`, and `Bottom`; `LegendOrientation` is `Vertical` (default) or `Horizontal`; `.marker_size(...)` and `.spacing(...)` tune geometry.
 
 ## Tooltips and interaction
 
-Every chart kind tracks two interaction states. **Focused** follows the pointer while it hovers or drags over a datum, and a tap focuses too. **Selected** is set by a tap or click, or where a drag ends. Both resolve to a `HitResult<T>`:
+Every chart tracks two interaction states: focused (hover, drag, or tap) and selected (tap, click, or drag end). Both produce a `HitResult<T>`:
 
 ```rust,ignore
 pub struct HitResult<T> {
     pub series: usize,       // series index for multi-series charts
     pub index: usize,        // datum index within the series
-    pub value: T,            // the datum; its type depends on the chart
-    pub anchor: ChartAnchor, // position in the chart's local coordinates, for placing readouts
+    pub value: T,            // chart-specific datum payload
+    pub anchor: ChartAnchor, // local position for anchored readouts
 }
 ```
 
-`T` is the chart's datum type: `DataPoint` for line, bar, scatter; `BubblePoint`, `Candle`; and dedicated payloads for the rest: `AreaDatum`, `SliceDatum` (pie and gauge), `RadarDatum`, `GridDatum` (heatmap and contour), `DepthDatum` (with `DepthSide`), and `RegionDatum` (choropleth).
+`T` matches the chart kind: `DataPoint` (line, bar, scatter), `BubblePoint`, `Candle`, `AreaDatum`, `SliceDatum` (pie and gauge), `RadarDatum`, `GridDatum` (heatmap and contour), `DepthDatum` (with `DepthSide`), and `RegionDatum` (choropleth).
 
 ### Built-in tooltips
 
-`focused_tooltip` and `selected_tooltip` take a closure from the hit to any view. The chart places the view a few points above the datum's anchor and clamps that position to the chart's frame:
+`.focused_tooltip(|hit| ...)` and `.selected_tooltip(|hit| ...)` anchor any returned view above the datum and clamp it inside the chart's frame:
 
 ```rust
 use waterui::chart::{
@@ -525,11 +527,11 @@ fn hover_readout() -> impl View {
 }
 ```
 
-`Tooltip` is just one view you can return. `TooltipContent` holds an optional title and value lines (`value(label, text)`, or `colored_value(label, text, color)` for a color swatch), and `Tooltip` has `background`, `text_color`, `corner_radius`, and `padding`. Return any other view from the closure to design the readout yourself.
+`TooltipContent` supports `.title(...)`, `.value(label, text)`, and `.colored_value(label, text, color)`. Customize `Tooltip` with `.background_color(...)`, `.text_color(...)`, `.corner_radius(...)`, and `.content_padding(...)` (names chosen to avoid shadowing `ViewExt::background` and `ViewExt::padding`), or return any custom WaterUI view from the closure.
 
-### Reading the state
+### Reading focus and selection state
 
-To act on the hover or tap yourself, pass a binding to `focused(&binding)` or `selected(&binding)`:
+Pass caller-owned bindings to `.chart_focus(&binding)` or `.chart_selection(&binding)` (prefixed with `chart_` so they do not shadow `ViewExt::selected`):
 
 ```rust
 use waterui::chart::{DataPoint, HitResult, LineChart};
@@ -550,17 +552,22 @@ fn selection_label() -> impl View {
         .computed();
 
     vstack((
-        LineChart::new(data).selected(&selected).size(350.0, 240.0),
+        LineChart::new(data)
+            .chart_selection(&selected)
+            .size(350.0, 240.0),
         text!("{readout}"),
     ))
 }
 ```
 
-For overlays that react to the hit, `chart_overlay` and `chart_background` pass a `ChartProxy<T>`. It exposes `focused()`, `selected()`, their `*_anchor()` positions, and the `chart_frame()` and `plot_area_frame()` viewports as signals, so a crosshair or highlight is an ordinary reactive view. Given a `DataBounds`, `ChartViewport` converts between view and data coordinates (`data_to_screen`, `screen_to_data`).
+For custom crosshairs or callout layers, `.chart_overlay(|proxy| ...)` and `.chart_background(|proxy| ...)` hand you a `ChartProxy<T>` exposing `focused()`, `selected()`, `focused_anchor()`, `selected_anchor()`, `chart_frame()`, and `plot_area_frame()` as signals. `ChartViewport` converts between view and data coordinates with `data_to_screen` and `screen_to_data`.
 
-### X selection and scrolling (cartesian charts)
+### X selection and scrolling (cartesian and financial charts)
 
-Line, bar, scatter, bubble, area, candlestick, and depth charts add x-domain controls. `chart_x_selection(&Binding<Option<f32>>)` and `chart_x_selection_range(&Binding<Option<RangeInclusive<f32>>>)`, and their `y` twins, track a selected value or a dragged range. One chart cannot track both a value and a range on the same axis; it panics if you ask for both. For a scrolling window, you supply the window length and a position binding together:
+Line, bar, scatter, bubble, area, candlestick, and depth charts add domain-level selection and scrolling:
+
+- `.chart_x_selection(&Binding<Option<f32>>)` and `.chart_x_selection_range(&Binding<Option<RangeInclusive<f32>>>)` (plus their `y` counterparts) track a single value or dragged range. You cannot combine point and range selection on the same axis.
+- For horizontal or vertical scrolling, pair a visible domain length with a scroll-position binding and scrollable axes:
 
 ```rust
 use waterui::chart::{
@@ -577,7 +584,7 @@ fn scrolling_series() -> impl View {
     let full = DataBounds::from_points(&points);
     let data: Binding<Vec<DataPoint>> = binding(points);
     let position: Binding<f32> = Binding::f32(0.0);
-    // The x axis follows the visible window, not the whole series.
+    // Keep the x axis aligned with the visible window rather than the entire series.
     let bounds = position.map(move |start| {
         DataBounds::new(start, start + WINDOW, full.min_y, full.max_y)
     });
@@ -592,48 +599,26 @@ fn scrolling_series() -> impl View {
 }
 ```
 
-The position binding holds the x value at the window's leading edge. The chart clamps it to the data and writes it back as you drag. The three viewport settings depend on one another:
+`position` stores the leading edge of the visible window; dragging clamps it to the data domain and writes it back. `.chart_x_visible_domain(...)` and `.chart_x_scroll_position(...)` must always be paired, and `.chart_scrollable_axes(...)` requires the corresponding axis's scroll position (missing partners panic when the chart mounts).
 
-- `chart_x_visible_domain` requires `chart_x_scroll_position`, and the reverse.
-- `chart_scrollable_axes` for an axis requires that axis's scroll position.
-- The `y` versions behave the same way.
+### Accessibility
 
-A missing partner panics when the chart's body is built, and the message names the missing call.
+Charts expose both a chart-level summary and per-datum child accessibility elements on the underlying canvas. Use `.a11y_label(...)` to name the overall chart (axis ticks and tooltip overlays do not duplicate it) and `.chart_accessibility_label(|hit| ...)` to customize the spoken description of individual data points (see [Accessibility](../06-advanced/05-accessibility.md)).
 
-When you name a chart with `a11y_label`, the name lands on one accessibility element at the chart's bounds. The axis labels and composed layers (tooltips, `chart_overlay`, `chart_background`) do not repeat it. See [the accessibility chapter](../06-advanced/05-accessibility.md).
+## Other rich-content crates in the ecosystem
 
-## Animation
+Four satellite crates use the same retained-canvas and GPU architecture for specialized content:
 
-Charts animate for you. When the signal's data changes, the chart keeps the previous frame and cross-fades to the new one over a fixed transition (240 ms, ease-in-out), then drops the old frame. The old frame fades out while the new one fades in; points do not move between positions. A change that only resizes or scrolls the chart redraws at once, without the fade. A chart has no builder to change the duration or easing, so the [reactive example](#reactive-data) that appends a sample already animates without any code.
-
-The chart runs that transition on public types from `waterui::chart`, and you can drive them yourself:
-
-- `EasingType`: `Linear`, `EaseIn`, `EaseOut`, `EaseInOut` (default), `Spring`. `apply(t)` maps progress in `0.0..=1.0` through the curve.
-- `ChartAnimator`: a small state machine. `start_transition(now, duration, easing)` begins a run, and `start_entry` begins an entry animation. `update(now)` returns the current `ChartAnimation`, `is_animating()` reports whether a run is in progress, and `finish()` ends it. Time is a `Duration` you supply, so you own the clock.
-- `ChartAnimation`: the plain `#[repr(C)]` value `update` returns. Its fields are `time` (seconds since the run started), `progress` (0 to 1, easing applied), `easing` (as `u32`), and `entry_active` (1 or 0).
-
-`waterui::chart::animation::AnimationConfig` pairs a duration with an easing, with constructors such as `AnimationConfig::ease_in_out(duration)`.
-
-```rust
-use std::time::Duration;
-
-use waterui::chart::{ChartAnimation, ChartAnimator, EasingType};
-
-fn progress_halfway() -> ChartAnimation {
-    let start = Duration::from_millis(0);
-    let mut animator = ChartAnimator::new();
-    animator.start_transition(start, Duration::from_millis(300), EasingType::EaseOut);
-    animator.update(Duration::from_millis(150))
-}
-```
-
-Reach for these only when you are building your own chart-like view on the same primitives. For an ordinary chart, change the signal and let it cross-fade.
+| Crate | What it renders |
+|---|---|
+| `waterui-math` | Typesets LaTeX formulas using OpenType `MATH` tables (STIX Two Math) and emits MathML plus MathCAT spoken labels for screen readers (also available via `waterui`'s `math` and `markdown-math` features) |
+| `waterui-mermaid` | Parses and lays out Mermaid flowcharts and sequence diagrams using WaterUI's `parley` text engine and live theme tokens, with a `MermaidFences` hook for fenced blocks inside Markdown |
+| `waterui-model3d` | Renders interactive glTF 2.0 / GLB 3D assets (`Model`, `Model3D`, `OrbitCamera`, `Lighting`, `Playback`) through `GpuContent` on `wgpu` |
+| `waterui-visualizer` | Draws real-time audio `Waveform`, `SpectrumBars`, and `RadialSpectrum` views from a microphone `AudioCapture` or reactive sample signal |
 
 ## Where to go next
 
-- [Maps and location](02-maps.md) for real geographic maps; a choropleth chart is data art over an x/y plane, not a map.
-- [Barcodes and QR codes](04-barcode.md), another drawn component with the same sizing considerations.
-- [Animation](../06-advanced/01-animation.md) for animating your own state around a chart.
-- [Reactive state](../02-core/02-reactive.md) for the bindings and computed values every chart reads.
-
-Part V starts with [Canvas](../05-graphics/01-canvas.md), the retained vector drawing view for anything the chart types do not cover.
+- [Maps and location](02-maps.md) for real tile-backed geographic maps.
+- [Barcodes and QR codes](04-barcode.md) for canvas-drawn QR and Code 128 views.
+- [Animation](../06-advanced/01-animation.md) for animating signals that drive your chart data or overlays.
+- Part V starts with [Canvas](../05-graphics/01-canvas.md), the retained vector drawing surface behind charts, barcodes, math, diagrams, and audio visualizers.

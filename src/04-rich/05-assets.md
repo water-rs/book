@@ -24,31 +24,38 @@ file in it. Then name it with `asset!`:
 use waterui::prelude::*;
 
 fn hero() -> impl View {
-    vstack((asset!("logo.png"), asset!("intro.mp4")))
+    vstack((
+        photo(asset!("logo.png")),
+        video_player(asset!("intro.mp4")),
+    ))
 }
 ```
 
-`asset!` looks at the file extension and expands to a typed handle.
-`ImageAsset` and `VideoAsset` are views, so they go straight into a stack. The
-path is a logical path relative to the packaged asset root, not a path on your
-disk, and the macro does not check that the file exists. A typo shows up when
-the file is loaded, not when the crate compiles.
+`asset!` looks at the file extension and expands to a typed handle. Handles are
+data, not views: pass an `ImageAsset` straight to `photo(...)` or `Photo::new(...)`,
+and pass a `VideoAsset` straight to `video::video(...)` or `video_player(...)`.
+Each view resolves the handle's `ResourceContext` from the rendering environment
+for you. Because `ImageAsset` also implements `Signal` as a constant value, a
+`Binding<ImageAsset>` or `Computed<ImageAsset>` works anywhere `photo(...)` expects
+a source. The path is a logical path relative to the packaged asset root, not a
+path on disk, and the macro does not check that the file exists. A typo shows up
+when the file is loaded, not when the crate compiles.
 
-> **Feature flags:** `ImageAsset` needs the `media` feature on `waterui` and
+> **Feature flags:** `ImageAsset` needs the `image` feature on `waterui` and
 > `VideoAsset` needs `video`. Without them the extension still picks the kind,
 > but the type does not exist and the expansion fails to compile. See
-> [the media chapter](01-media.md) for the views they build.
+> [the media chapter](01-media.md) for the views they feed.
 
 ## What `asset!` returns
 
 | Extensions | Handle | What it gives you |
 |---|---|---|
-| `png` `jpg` `jpeg` `gif` `webp` `avif` `bmp` `ico` `svg` | `ImageAsset` | a view (renders through `Photo`), `url(&ResourceContext)` |
-| `mp4` `mov` `webm` `avi` `mkv` | `VideoAsset` | a view, `raw(..)`, `player(..)`, `url(..)` |
+| `png` `jpg` `jpeg` `gif` `webp` `avif` `bmp` `ico` `svg` | `ImageAsset` | passes to `photo(..)` / `Photo::new(..)`, `url(..)`, `path(..)`, `load(..)` into `Data`, `logical_path()`, `bundle()` |
+| `mp4` `mov` `webm` `avi` `mkv` | `VideoAsset` | passes to `video::video(..)` / `video_player(..)`, `url(..)`, `logical_path()`, `bundle()` |
 | `mp3` `wav` `ogg` `flac` `aac` `m4a` | `AudioAsset` | `url(..)`, `path(..)` |
 | `ttf` `otf` `ttc` `otc` `woff` `woff2` | `FontAsset` | `path(..)`, `logical_path()` |
 | `onnx` `safetensors` `gguf` `ggml` `pt` `pth` `bin` | `LargeFileAsset` | async `load(..)` into a `LargeFile`, `path(..)` |
-| everything else | `DataAsset` | `load(..)` into `Data`, `path(..)` |
+| everything else | `DataAsset` | sync `load(..)` into `Data`, `path(..)` |
 
 The handles are small `Copy` values holding a `Bundle` and a logical path.
 They resolve to a real location only when you hand them a `ResourceContext`,
@@ -92,7 +99,7 @@ assets!();
 
 fn banner() -> impl View {
     // assets/images/hero.png  ->  assets::images::hero()
-    assets::images::hero()
+    photo(assets::images::hero())
 }
 ```
 
@@ -106,7 +113,7 @@ handles resolve against.
 Because every file gets an accessor, the module needs the features of every
 kind it finds. `water create` puts `Icon.svg` in `assets/`, so `assets!()` in a
 new project emits `assets::icon()`, an `ImageAsset`, and does not compile until
-`media` is enabled on `waterui`. A video file in the directory needs `video` in
+`image` is enabled on `waterui`. A video file in the directory needs `video` in
 the same way.
 
 `assets!()` is optional. The CLI always stages the whole `assets/` directory
@@ -132,8 +139,7 @@ fn manual_asset() -> DataAsset {
 
 Files in a named mount live under a subdirectory named after the mount, which
 is why `manuals::BUNDLE` is `Bundle::new("manuals")` and not the main bundle.
-A named mount can never claim the app icon (below). Declaring the same mount
-twice is an error at package time.
+A named mount can never claim the app icon (see [The app icon](#the-app-icon)). Declaring the same mount twice is an error at package time.
 
 A `Bundle` can also be built by hand. `Bundle::new` takes the mount name as a
 `&'static str`, while `Bundle::path` and `Bundle::url` take the logical path as
@@ -149,8 +155,9 @@ fn manual_path(resources: &ResourceContext) -> PathBuf {
 }
 ```
 
-`include_web!` is a sibling macro for bundling a web frontend; it needs the
-`webview` feature as well and is covered in [the webview chapter](03-webview.md).
+`include_web!` is a sibling macro for bundling a web frontend; it needs both
+`assets` and `webview`, resolves `ResourceContext` from the rendering
+environment on its own, and is covered in [the webview chapter](03-webview.md).
 
 ### How the CLI finds your mounts
 
@@ -165,9 +172,9 @@ You never write one by hand.
 
 ## Loading outside a view body
 
-`ImageAsset` and `VideoAsset` find their own `ResourceContext` when the view
-builds. Everything else (`Data`, `LargeFile`, a path for an audio engine) needs
-the context passed in explicitly.
+`photo(...)`, `video::video(...)`, and `video_player(...)` find their own
+`ResourceContext` when the view builds. Everything else (`Data`, `LargeFile`,
+or a path for an audio engine) needs the context passed in explicitly.
 
 A `ResourceContext` holds two directories supplied by the host: the asset root
 and the font directory. Each app instance owns one, and it travels in the
@@ -271,14 +278,14 @@ fn host_environment() -> Environment {
 }
 ```
 
-`ResourceContext::application()` is what a standalone app uses. It returns an
-`std::io::Result` and captures the directories once: `WATERUI_ASSETS_ROOT` when
-that variable is set, otherwise the first existing `waterui_assets`,
-`resources/waterui_assets` beside the executable, or `Resources/waterui_assets`
-one level up (a macOS bundle's `Contents/Resources`), falling back to the first
-of these when none exists. The font directory is
-`fonts` beside the asset root. [The embedding chapter](../06-advanced/13-embedding.md)
-covers hosts that supply their own.
+`ResourceContext::application()` is what a standalone app uses. It returns an `std::io::Result` and resolves the asset root once in priority order:
+
+1. `WATERUI_ASSETS_ROOT`, if that environment variable is set.
+2. `waterui_assets` beside the executable.
+3. `resources/waterui_assets` beside the executable.
+4. `Resources/waterui_assets` one level up (a macOS bundle's `Contents/Resources`).
+
+If none of those directories exists yet, it falls back to `waterui_assets` beside the executable. The font directory is `fonts` next to the asset root. [The embedding chapter](../06-advanced/13-embedding.md) covers hosts that supply their own.
 
 > **Platforms:** on `wasm32` only `AssetError`, `AssetKind` and `Data` exist;
 > the typed handles, `Bundle` and `ResourceContext` are not compiled. A local
@@ -313,15 +320,9 @@ fn manifest_size() -> impl View {
 }
 ```
 
-`Data::from_remote` downloads into memory every time it is awaited.
-`LargeFile::from_remote` downloads once into the per-user cache directory
-under `waterui/assets`, named by the SHA-256 of the URL, and maps that file on
-later calls. Remote audio is a compile error. A remote image or video expands
-to the `Photo` or `video` view built from the URL directly, which needs the
-`media` or `video` feature; a remote `Photo` also needs `remote` to fetch, and
-without it reports an error naming the missing feature. The `remote` feature
-links an HTTP client, which is why it is off by default: an app that never
-names a URL carries none.
+`Data::from_remote` downloads into memory every time it is awaited. `LargeFile::from_remote` downloads once into the per-user cache directory under `waterui/assets` (named by the SHA-256 of the URL) and memory-maps that cached file on later calls.
+
+Remote audio is a compile error. A remote image or video expands to a `Photo` or `video` view built directly from the URL (requiring `image` or `video`); a remote `Photo` also needs `remote` to fetch, and reports an error naming the missing feature without it. The `remote` feature is off by default so apps without network URLs do not link an HTTP client.
 
 ## Fonts
 
@@ -360,7 +361,7 @@ Each `[[assets.font]]` table takes:
 
 | Key | Meaning |
 |---|---|
-| `name` | the family name views use. Required. Write the family name recorded inside the font file: Apple registers the staged file with Core Text, which knows it by that name, while Android and the web map the declared name to the file |
+| `name` | Required family name that views reference. Use the family name recorded inside the font file: Core Text registers Apple fonts under that embedded name, while Android and the web map the declared name to the staged file |
 | `local_path` | a font file relative to the project root; absolute paths are an error |
 | `remote_path` | a URL to the face, or to an archive containing it |
 | `platforms` | the platforms whose builds bundle it; absent means all. Accepted names are `ios`, `macos`, `tvos`, `watchos`, `visionos`, `android`, `linux`, `windows` and `web`; an unknown name or an empty list is an error |
@@ -410,9 +411,7 @@ water fetch --backend hydrolysis   # only the crates one backend's build scans
 water fetch --path ./my-app
 ```
 
-It reports each family as already cached, fetched, or unsatisfiable, such as a
-missing `local_path` file or an unknown registry name, and exits with an error
-if any are unsatisfiable.
+It reports each family as already cached, fetched, or unsatisfiable. If any family cannot be satisfied (for example, a missing `local_path` file or an unknown registry name), the command exits with an error.
 
 Use it to warm a CI image or a laptop that is about to go offline, then build
 with `--offline`:

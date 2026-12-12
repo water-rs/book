@@ -2,16 +2,16 @@
 
 > **In this chapter, you will:**
 > - Package a cross-cutting concern as a `Plugin` and install it into an `Environment`
-> - Scope a plugin to the whole app or to one view subtree
-> - Use the built-in `Theme` plugin with `ColorSettings`
-> - Make installed values extractable so views read them as typed parameters
-> - Store several values of one type under phantom keys, and register a view hook from `install`
+> - Scope a plugin to the whole application or to a single view subtree
+> - Expose installed values to views through `#[state]` and custom `Extractor` implementations
+> - Disambiguate multiple values of the same type with keyed storage (`Environment::store` and `query`)
+> - Understand how native view plugins (`AppleView` and `AndroidView`) and `waterkit` crates extend WaterUI with platform capabilities
 
-Theming, analytics, default error and loading views: cross-cutting concerns accumulate, and scattering `env.insert(...)` calls through view code hides what an application depends on. A plugin packages one concern as a value that knows how to install itself into an [`Environment`](../02-core/03-environment.md).
+Theming, analytics, localization catalogs, and ambient control settings all cut across a view tree. Scattering `env.insert(...)` calls through view code hides what an application depends on. A plugin packages one concern as a typed value that knows how to install itself into an [`Environment`](../02-core/03-environment.md).
 
-## The Plugin trait
+## The `Plugin` trait
 
-`Plugin` is re-exported at the facade root as `waterui::Plugin`. It is not in the prelude.
+`Plugin` is re-exported at the facade root as `waterui::Plugin` (it is not in the prelude):
 
 ```rust,ignore
 pub trait Plugin: Sized + 'static {
@@ -25,11 +25,11 @@ pub trait Plugin: Sized + 'static {
 }
 ```
 
-Both methods have defaults: `install` stores the plugin keyed by its own concrete type, and `uninstall` removes that entry. Override `install` when the plugin must inject something other than itself: a service, several values, or a hook. An empty `impl Plugin for T {}` is already useful as a feature marker:
+Both methods have defaults: `install` inserts the plugin keyed by its own concrete type, and `uninstall` removes that entry. Override `install` when a plugin needs to insert a different service type, populate multiple slots, or derive signals from what is already in the environment. Even an empty `impl Plugin for T {}` is useful as a feature marker:
 
 ```rust
-use waterui::prelude::*;
 use waterui::Plugin;
+use waterui::prelude::*;
 
 struct DebugOverlay;
 impl Plugin for DebugOverlay {}
@@ -41,14 +41,13 @@ fn marker_roundtrip() {
 }
 ```
 
-## Installing
+## Installing plugins
 
 ### For the whole application
 
-`Environment::install(&mut self, plugin: impl Plugin) -> &mut Self` calls `plugin.install(self)` and returns the environment, so installations chain. The `Environment` your `app` function receives is the place to do it, before you hand it to `App::new`; see [the environment chapter](../02-core/03-environment.md) and [project structure](../01-getting-started/04-project-structure.md) for where that function lives.
+`Environment::install(&mut self, plugin: impl Plugin) -> &mut Self` calls `plugin.install(self)` and returns the environment so installations chain. Install app-wide plugins on the `Environment` your `app` function receives before passing it to `App::new(env).window(...)` (see [Project structure](../01-getting-started/04-project-structure.md)):
 
 ```rust
-use waterui::app::App;
 use waterui::color::Srgb;
 use waterui::prelude::*;
 use waterui::theme::{ColorScheme, ColorSettings, Theme};
@@ -57,25 +56,25 @@ fn home() -> impl View {
     text("Hello")
 }
 
-pub fn app(mut env: Environment) -> App {
+pub fn app(mut env: Environment) -> App<impl Windows> {
     env.install(
         Theme::new()
             .color_scheme(ColorScheme::Dark)
             .colors(ColorSettings::new().accent(Srgb::from_hex("#0066CC"))),
     );
-    App::new(home, env)
+    App::new(env).window(Window::new("Home", home))
 }
 ```
 
-`Theme` is the framework's own plugin. It installs only the parts you set (color scheme, `ColorSettings`, `FontSettings`) and leaves every other slot as it was. Color slots are `WorkingColor` signals, so each setter takes anything that converts into a signal of one: a static color, or a reactive value that restyles the app when it changes.
+`Theme` is the framework's built-in theme plugin. It installs only the parts you specify (color scheme, `ColorSettings`, `FontSettings`) and leaves every other slot untouched. Each color setter takes `impl IntoSignal<WorkingColor>`, accepting either a static color or a reactive signal that restyles the app when it changes.
 
 ### For one subtree
 
-`ViewExt::install(self, plugin: impl Plugin) -> impl View` clones the environment, applies the plugin to the clone, and attaches the clone to the wrapped view. Everything outside the view keeps the original environment.
+`ViewExt::install(self, plugin: impl Plugin) -> impl View` clones the environment, runs `plugin.install` on the clone, and attaches it to the wrapped view. Sibling and ancestor views keep the original environment:
 
 ```rust
-use waterui::prelude::*;
 use waterui::color::Srgb;
+use waterui::prelude::*;
 use waterui::theme::{ColorScheme, ColorSettings, Theme};
 
 fn dark_section() -> impl View {
@@ -91,27 +90,35 @@ fn dark_section() -> impl View {
 }
 ```
 
-Other modifiers use the same mechanism: `.foreground(color)` installs a `ForegroundOverride` plugin, which resolves the color against the environment and installs it into the `Foreground` slot for the subtree. See [Styling](../03-ui/11-styling.md) for the theme tokens views read.
+Several built-in modifiers work through the same mechanism: `.foreground(color)` installs a `ForegroundOverride` plugin into the subtree, and ambient settings such as `ControlSize`, `DefaultFont`, `ToggleStyle`, `PickerStyle`, `ListStyle`, `TextSelectable`, `IconSize`, and `TranslationCatalog` all implement `Plugin`. See [Styling](../03-ui/11-styling.md) for the theme tokens views consume.
 
 ## Building a plugin
 
-### A configuration plugin
+### A configuration plugin with `#[state]`
 
-When the plugin's only job is to make one value available, let the value be the plugin. The default `install` inserts it. Add `impl_extractor!` (re-exported at the facade root) so views receive it as a typed parameter instead of reaching into the environment. The macro requires the type to be `Clone`.
+When a plugin's job is to expose a single `Clone` configuration or model to views and action handlers, annotate the type with `#[state]` (in the prelude). The macro implements `Extractor` by reading `State<Self>` from the environment, so a plugin installs `State(self)` and views extract `Branding` directly as a parameter to `use_env` or event handlers:
 
 ```rust
+use waterui::Plugin;
 use waterui::env::use_env;
 use waterui::prelude::*;
-use waterui::{Plugin, impl_extractor};
 
+#[state]
 #[derive(Clone)]
 pub struct Branding {
     pub app_name: Str,
     pub support_url: Str,
 }
 
-impl Plugin for Branding {}
-impl_extractor!(Branding);
+impl Plugin for Branding {
+    fn install(self, env: &mut Environment) {
+        env.insert(State(self));
+    }
+
+    fn uninstall(self, env: &mut Environment) {
+        env.remove::<State<Self>>();
+    }
+}
 
 fn footer() -> impl View {
     use_env(|branding: Branding| {
@@ -130,25 +137,37 @@ fn install_branding(env: &mut Environment) {
 }
 ```
 
-`use_env` runs the closure with the extracted value. If the plugin was never installed, extraction fails and the closure does not run: that is a contract violation, which panics in a debug build and is logged in a release build, where the view renders nothing. Install what your views read before the first frame, or take `Option<Branding>` when the value is genuinely optional.
+`#[state]` uses the same `State<T>` channel as `.state(&value)` and `App::state(&value)`, so tests and callers can also supply `Branding` directly with `.state(&branding)` without invoking the plugin.
 
-For colors, prefer the built-in theme tokens in `waterui::theme::color` (`Accent`, `Foreground`, `Surface`, and the rest) installed through `Theme`. They resolve reactively and follow the system appearance. A bespoke configuration type is for values the theme system does not model.
+If the value was never installed, `use_env` records a contract violation: debug
+builds panic, and release builds log the error and render nothing. Install
+required plugins before the first frame, or extract `Option<Branding>` when the
+value is optional.
 
-### A service plugin
+For colors, use the built-in theme tokens in `waterui::theme::color` (`Accent`, `Foreground`, `Surface`, and peers) installed through `Theme` rather than a custom config struct; theme tokens resolve reactively and track system appearance changes.
 
-When the installed type differs from the plugin, override `install`. The plugin is a short-lived installer; the service is what views and handlers depend on.
+### A service plugin with a custom `Extractor`
+
+When the installer type differs from the service that views depend on, or when you want to store the service directly in `Environment` without `State<T>`, override `install` and implement `waterui::extract::Extractor` on the service:
 
 ```rust
+use waterui::extract::Extractor;
 use waterui::env::use_env;
 use waterui::prelude::*;
-use waterui::{Plugin, impl_extractor};
+use waterui::{Error, Plugin};
 
 #[derive(Clone)]
 pub struct AnalyticsService {
     endpoint: String,
 }
 
-impl_extractor!(AnalyticsService);
+impl Extractor for AnalyticsService {
+    fn extract(env: &Environment) -> Result<Self, Error> {
+        env.get::<Self>()
+            .cloned()
+            .ok_or_else(|| Error::msg("AnalyticsService is not installed in the environment"))
+    }
+}
 
 impl AnalyticsService {
     pub fn track(&self, event: &str) {
@@ -162,13 +181,21 @@ pub struct AnalyticsPlugin {
 
 impl AnalyticsPlugin {
     pub fn new(endpoint: impl Into<String>) -> Self {
-        Self { endpoint: endpoint.into() }
+        Self {
+            endpoint: endpoint.into(),
+        }
     }
 }
 
 impl Plugin for AnalyticsPlugin {
     fn install(self, env: &mut Environment) {
-        env.insert(AnalyticsService { endpoint: self.endpoint });
+        env.insert(AnalyticsService {
+            endpoint: self.endpoint,
+        });
+    }
+
+    fn uninstall(self, env: &mut Environment) {
+        env.remove::<AnalyticsService>();
     }
 }
 
@@ -179,42 +206,15 @@ fn tracked_button() -> impl View {
 }
 ```
 
-Keeping the two types apart means a view depends on the data, not on which plugin happened to provide it, and a test can insert a fake `AnalyticsService` directly. Diagnostics go through `tracing`, which the facade re-exports as `waterui::log`; never print.
-
-### Framework defaults
-
-`DefaultErrorView` and `DefaultLoadingView` are ordinary environment values, so a plugin is the natural place to set them:
-
-```rust
-use waterui::prelude::*;
-use waterui::widget::error::{BoxedStdError, DefaultErrorView};
-use waterui::widget::suspense::DefaultLoadingView;
-use waterui::Plugin;
-
-pub struct AppChromePlugin;
-
-impl Plugin for AppChromePlugin {
-    fn install(self, env: &mut Environment) {
-        env.insert(DefaultErrorView::new(|error: BoxedStdError| {
-            vstack((text("Something went wrong"), text(error.to_string())))
-        }));
-
-        env.insert(DefaultLoadingView::new(|| {
-            vstack((loading(), text("Loading...")))
-        }));
-    }
-}
-```
-
-`loading()` is the platform's indeterminate loading indicator. See [Error handling](04-error-handling.md) and [Suspense](03-suspense.md) for what consumes these.
+Separating `AnalyticsPlugin` from `AnalyticsService` decouples views from how the service was constructed and lets tests insert a fake `AnalyticsService` straight into the environment. Emit diagnostics through `waterui::log` (the facade's re-export of `tracing`) rather than printing to stdout.
 
 ## Lifecycle
 
-Installation runs once: at the `env.install(...)` call for an app-wide plugin, and when the wrapped view is built for a subtree install. The installed values then stay visible to every view that reads that environment. `uninstall(self, env)` runs the reverse: by default it removes the plugin's own entry. If you override `install` to insert other types, override `uninstall` to remove them too, or the removal is partial.
+Installation runs once: immediately at `env.install(...)` for an app-wide plugin, or when the wrapped view is built for a subtree `.install(...)`. Every view reading that environment sees the installed values. `uninstall(self, env)` reverses installation; whenever you override `install` to insert different or multiple types, override `uninstall` to remove those same entries:
 
 ```rust
-use waterui::prelude::*;
 use waterui::Plugin;
+use waterui::prelude::*;
 
 struct FeatureFlags {
     new_checkout: bool,
@@ -232,11 +232,11 @@ fn toggle_flags() {
 }
 ```
 
-`Environment` is a type-indexed map, so installing the same type twice replaces the first instance. That is the intended way to override a default, not something to guard against. A subtree install overrides for that subtree only, because it works on a clone.
+Because `Environment` is a type-indexed map, installing the same type a second time replaces the earlier entry. That is how defaults get overridden; subtree installs override only for that subtree because they mutate a cloned environment.
 
 ## Keyed storage
 
-When several values of the *same* type carry different meanings, a type key disambiguates them. `Environment::store::<K, V>(self, value) -> Self` takes the environment by value and returns the extended one; `query::<K, V>(&self) -> Option<&V>` reads it back.
+When you need several values of the same Rust type with distinct roles, key them with zero-sized marker types. `Environment::store::<K, V>(self, value) -> Self` consumes and returns the environment; `query::<K, V>(&self) -> Option<&V>` reads the value back:
 
 ```rust
 use waterui::prelude::*;
@@ -257,48 +257,70 @@ fn urls() {
 }
 ```
 
-`ApiBaseUrl` and `CdnBaseUrl` are never constructed; they exist only as keys. The theme system uses the same mechanism: installing a background color also mirrors it into a keyed entry for the graphics layer's background slot, so canvas and shader code sees the same palette as views.
+`ApiBaseUrl` and `CdnBaseUrl` are never instantiated; they exist strictly as type keys. Font slots in the theme system use this exact storage (`Store<Token, Computed<ResolvedFont>>`).
 
-## Registering a hook
+## Plugins vs. view hooks
 
-A plugin's `install` is also where a view hook belongs: a function that intercepts a component's `ViewConfiguration` and returns a replacement view. `Environment::insert_hook` takes `impl Fn(&Environment, C) -> V + 'static` with `C: ViewConfiguration` and `V: View`, and stores it as a `Hook<C>`. An environment holds one hook per configuration type, so inserting a second replaces the first.
+Plugins configure `Environment`: theme slots, services, catalogs, and options such as `waterui-map-gpu`'s `MapGpu` plugin. Intercepting and replacing a component's rendering, such as turning a Markdown `mermaid` fence into a diagram, is handled separately by subtree-scoped `Hook`s attached with `ViewExt::hooks(...)`. The [Resolvers and hooks](08-resolvers.md) chapter covers `Hook`, `HookableView`, and `HookableParent` in detail.
 
-```rust
-use waterui::component::button::ButtonConfig;
-use waterui::prelude::*;
-use waterui::view::ViewConfiguration;
-use waterui::Plugin;
+## Native view plugins and the ecosystem
 
-pub struct LoggingButtonsPlugin;
+Some platform capabilities cannot be drawn portably: a system payment button, an OS camera preview, or a third-party native SDK banner must mount an actual platform control. WaterUI exposes backend-provided view contracts for third-party crates so they stay outside the core component list while still dispatching statically without unnecessary boxing:
 
-impl Plugin for LoggingButtonsPlugin {
-    fn install(self, env: &mut Environment) {
-        env.insert_hook(|_env: &Environment, config: ButtonConfig| {
-            waterui::log::debug!("button realized");
-            config.render()
-        });
-    }
-}
+- On Apple platforms (`waterui-apple`), a plugin implements `AppleContent` against `objc2` (`NSView` on macOS, `UIView` on iOS) and places it in a view tree with `AppleView<T>`. `AppleMount` supplies the `Environment`, `MainThreadMarker`, reactive `bind`/`watch` helpers whose guards drop with the view, and an `AppleInvalidator` for notifying layout or display changes.
+- On Android (`hydrolysis`), a plugin implements `AndroidContent` against `jni` (`android.view.View`) and wraps it in `AndroidView<T>`, which receives host `Activity` transitions through `AndroidLifecycle` (`Start`, `Resume`, `Pause`, `Stop`, `Destroy`).
+
+Both reach their backend through `NativeBackend::provided` (static dispatch) and `provided_dyn` (erased dispatch), answer `ProvidedSemantics` on headless test runtimes without allocating a native view, and report a contract violation if they ever reach an incompatible backend.
+
+### Official plugin example: `waterui-payment-button`
+
+The official [`water-rs/payment-button`](https://github.com/water-rs/payment-button) crate is a complete native view plugin built on these contracts. It exposes a single cross-platform `PaymentButton` view (`PaymentButtonType`, `PaymentButtonStyle`, `.corner_radius(...)`, `.on_press(...)`) backed by `PKPaymentButton` via `AppleView` on macOS and iOS and Google Pay's `PayButton` via `AndroidView` on Android. On unsupported platforms (Linux, Windows, Web), `PaymentButton` is intentionally omitted so an application that uses it fails to compile rather than shipping a non-compliant fake button.
+
+Native plugins also declare their platform packaging requirements in `Cargo.toml` so `water build` and `water package` wire entitlements, Kotlin helpers, Maven coordinates, manifest entries, and R8 keep rules automatically. From `waterui-payment-button`'s manifest:
+
+```toml
+# Request Apple Pay merchant IDs from [app_values] in the app's Water.toml
+[[package.metadata.waterui.app-value]]
+key = "apple_pay_merchant_ids"
+
+[package.metadata.waterui.android]
+kotlin-sources = ["android/PayButtonHelper.kt"]
+maven = ["com.google.android.gms:play-services-wallet:20.0.0"]
+
+[[package.metadata.waterui.android.meta-data]]
+name = "com.google.android.gms.wallet.api.enabled"
+value = true
+
+[[package.metadata.waterui.android.keep]]
+class = "dev.waterui.payment.PayButtonHelper"
+members = [
+    "public static android.view.View createContainer(android.content.Context, int, int, float, java.lang.String, long)",
+    "public static void updateContainer(android.view.View, int, int, float, java.lang.String, long)",
+    "public static void detachContainer(android.view.View)",
+    "public static native void nativeOnClick(long)",
+]
 ```
 
-The hook runs with a copy of the environment from which the hook itself has been removed, and the view it returns renders in that copy. So `config.render()`, which turns the configuration back into a `Button`, produces the ordinary button instead of re-entering the hook. [Resolvers and hooks](08-resolvers.md) covers the mechanism in full.
+### Companion crates: `waterkit` and split components
 
-## Plugins in the ecosystem
+Non-UI platform capabilities live in the [`waterkit`](https://github.com/water-rs/waterkit) 0.4 workspace rather than inside `waterui`. You can pull individual focused crates (such as `waterkit-location`, `waterkit-biometric`, `waterkit-permission`, `waterkit-secret`, `waterkit-notification`, `waterkit-store`, `waterkit-wallet`, `waterkit-bluetooth`, `waterkit-nfc`, or `waterkit-speech`) or depend on the `waterkit` umbrella crate with only the features you need:
 
-Components that live in their own repositories ship their setup the same way: a function, or a plugin, that you call on the environment at the root of the app.
+```toml
+[dependencies]
+waterkit = { version = "0.4", default-features = false, features = ["location", "biometric", "permission"] }
+```
 
-- **GPU maps.** `waterui-map-gpu` exposes `install(env: &mut Environment)`, which registers a hook for `MapConfig` that draws the map on the GPU. It needs a `MapGpuOptions` value in the environment (the crate deliberately does not hard-code a tile service); the hook panics when it realizes a map without one. It installs nothing when a hook for `MapConfig` is already registered, because a backend that bridges a platform map, such as MapKit on Apple, has already supplied the realization the platform wants. See [Maps](../04-rich/02-maps.md).
-- **Mermaid diagrams.** `waterui-mermaid` is a direct dependency, not a facade feature. Its `install(env: &mut Environment)` registers a hook for `CodeConfig`: a fence tagged `mermaid` becomes a diagram, and any other fence keeps the ordinary code rendering. Until you call it, a `mermaid` fence in Markdown stays plain code. Like the map installer, it does nothing when a `CodeConfig` hook is already present.
+The `waterui` facade already re-exports a few `waterkit` crates when their features are enabled (such as `waterkit-haptic` under `waterui::haptic` with the `haptics` feature and `waterkit-hotkey` under `waterui::hotkey` with the `hotkey` feature). Other independent component crates plug into an app through either a `Plugin` or a `Hook`:
 
-Both follow the same shape as the plugins above: configure the environment once, and let components read what they need when they render. Both also show the one-hook-per-type rule at work: an installer that finds a hook already registered yields to it instead of replacing it.
+- `waterui-map-gpu` provides the `MapGpu` plugin (`env.install(MapGpu::new(...))` or `.install(MapGpu::new(...))`) to configure GPU vector map rendering on self-drawn backends without touching Apple's native MapKit bridge (see [Maps](../04-rich/02-maps.md)).
+- `waterui-mermaid` provides the `MermaidFences` hook. Attached to a Markdown view with `.hooks(MermaidFences)`, it renders `mermaid` and `mmd` fenced code blocks as vector diagrams and declines every other fence so ordinary code blocks keep their default rendering.
+
 ## Guidelines
 
-- **One plugin, one concern.** Many small plugins compose; one large one does not.
-- **Separate the installer from the installed** when the installer carries build-time options. Views depend on the service or config, not on the plugin.
-- **Make installed types extractors.** `impl_extractor!` turns on `use_env(|svc: MyService| ...)` and keeps `env.get::<T>()` out of view code.
-- **Do not perform I/O in `install`.** Configure the environment; let the installed service do the work when something calls it.
-- **Document what appears in the environment.** A plugin's public contract is the set of types it inserts.
+Keep each plugin focused on one concern so installing several plugins never creates hidden coupling. When setup requires build-time options, split the installer struct from the runtime service struct so views depend only on the service, and make installed values extractable with `#[state]` or `impl Extractor` instead of making callers reach for `env.get::<T>()`.
+
+Avoid I/O inside `install`; configure the environment and let methods on the installed service run work on demand. Document every type your plugin inserts into the environment, because that set is the plugin's public contract.
 
 ---
 
-Next: [Resolvers and hooks](08-resolvers.md), the machinery that turns a token like `theme::color::Accent` into a reactive value and lets a hook rewrite a component before it renders.
+Next: [Resolvers and hooks](08-resolvers.md), the machinery that turns a token like `theme::color::Accent` into a reactive signal and lets a hook intercept a component before it renders.

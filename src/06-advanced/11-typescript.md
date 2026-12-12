@@ -2,29 +2,29 @@
 
 > **In this chapter, you will:**
 > - Author a view in TSX over the same component catalog the Rust API uses, and mount it with `tsx!`
-> - Declare a props contract with `#[derive(TsProps)]` and know how Rust types map to TypeScript
-> - Use signals, `<Show>`, `<For>`, `<Suspense>`, `<Box>`, contexts, the theme and the locale
-> - Read modifier attribute order the way you read a Rust modifier chain
-> - Know which engine runs your code on each platform, and how a test loads your bundle
+> - Declare a props contract with `#[derive(TsProps)]` and `#[derive(TsType)]`, and map Rust types into TypeScript
+> - Use signals, `<Show>`, `<For>`, `<Suspense>`, `<Box>`, contexts, theme, locale, and catalog localization
+> - Apply modifier attributes in semantic left-to-right order matching Rust modifier chains
+> - Know which JavaScript engine runs on each platform, how tests load bundles, and how `ts-ota` verifies updates
 
-Some views change more often than the binary that hosts them, or are written by people who live in TypeScript. WaterUI lets you author such a view in TSX and mount it from Rust. Nothing is drawn by a web view: the module runs in an embedded JavaScript engine, and every element it creates is a real WaterUI view, so a `<Text>` is the same `Text` you would write in Rust.
+Some views change faster than the shipping binary that hosts them, or belong to teammates who work in TypeScript. WaterUI lets you write those views in TSX and mount them from Rust. Nothing runs inside a web view: the module executes in an embedded JavaScript engine and constructs real native WaterUI views, so a `<Text>` in TSX is the exact same `Text` view you write in Rust.
 
-There is no virtual tree and no diffing pass. An element evaluates once into a native view handle. Reactivity stays fine-grained on both sides of the bridge: a signal write in TypeScript updates exactly the view that reads it, and a `Binding` the Rust side owns reaches TypeScript as a signal. If you have read [the reactive chapter](../02-core/02-reactive.md), the model is the one you already know.
+There is no virtual DOM and no diffing pass. Each element evaluates once into a native view handle, while reactivity stays fine-grained across the bridge: a signal write in TypeScript updates only the view reading it, and a Rust `Binding` crosses into TypeScript as a writable signal. If you have read [Reactive state](../02-core/02-reactive.md), the model is identical.
 
 ## Enabling the feature
 
-TypeScript views are opt-in. Enable the `ts` feature on the `waterui` facade in your application crate:
+TypeScript views are opt-in and deliberately excluded from `waterui`'s `default` and `all` features so apps that do not mount TSX link no JavaScript engine. Enable `ts` on the `waterui` facade:
 
 ```toml
 [dependencies]
-waterui = { version = "*", features = ["ts"] }
+waterui = { version = "0.6", features = ["ts"] }
 ```
 
-Replace the version requirement with the release you build against. The `ts-ota` feature implies `ts` and adds the over-the-air client, covered at the end of this chapter. Without `ts`, none of this chapter's code is linked.
+Enabling `ts-ota` implies `ts` and adds the over-the-air bundle client covered at the end of this chapter.
 
 ## A first module
 
-A module is an ordinary `.tsx` file whose default export is a function from props to an element. Components import from `"waterui"`:
+A module is a `.tsx` file whose default export is a function from props to a JSX element. Components and reactive primitives import from `"waterui"`:
 
 ```tsx
 import { Button, Text, VStack } from "waterui";
@@ -47,24 +47,21 @@ export default function Promo({ headline, unread, onDismiss }: PromoProps) {
 }
 ```
 
-`{headline}` is read once. `{() => ...}` is an accessor, so that `<Text>` re-renders its content whenever `unread` changes and nothing else does. A `<Text>` whose only child is a string treats it as a translation key, even when the string came from Rust; [Localization](#localization) below has the rules.
+`{headline}` is read once as a verbatim string (runtime JS strings never hit the translation catalog; see [Localization](#localization)). `{() => ...}` is an accessor, so that `<Text>` updates in place whenever `unread` changes while the rest of the tree stays untouched.
 
-The vocabulary is the component catalog the facade publishes: `VStack`, `HStack`, `ZStack`, `ScrollView`, `Spacer`, `Divider`, `Text`, `Label`, `Button`, `Toggle`, `Slider`, `Stepper`, `TextField`, `Picker`, `List`, `Progress`, `Link`, `Card`, `Badge`, `Table`, `Column`, `Accordion`, `Avatar`, `NavigationStack`, `NavigationLink`, `Tabs` and `Tab`, plus `Image` when the facade's `media` feature is on. A tag the catalog does not carry is a typed error at mount, never a silent fallback. A component whose content is a builder, such as a navigation destination, takes a render function typed `() => JSX.Element`.
+The component vocabulary matches the catalog published in `waterui::ts::catalog::CATALOG`: `VStack`, `HStack`, `ZStack`, `ScrollView`, `Spacer`, `Divider`, `Text`, `Label`, `Button`, `Toggle`, `Slider`, `Stepper`, `TextField`, `Picker`, `List`, `Progress`, `Link`, `Card`, `Badge`, `Table`, `Column`, `Disclosure`, `Avatar`, `NavigationStack`, `NavigationLink`, `Tabs`, and `Tab`, plus `Image` when the facade's `image` feature is enabled. Naming an unknown tag returns a typed error at mount rather than silently falling back. Any component whose content is a builder (such as a navigation destination or tab page) takes a render function typed `() => JSX.Element`.
 
 ## Mounting from Rust
 
-You mount a module where you use it, with `tsx!`. Its props are a struct literal, and the struct derives `TsProps`:
+Mount a module at its call site with `tsx!` (available in `waterui::prelude::*` and at `waterui::tsx`). Its props argument is a struct literal whose type derives `TsProps`:
 
 ```rust,ignore
 use waterui::prelude::*;
-use waterui::ts::schema::TsProps;
-use waterui::tsx;
 
 #[derive(TsProps)]
 struct PromoProps {
     headline: String,
     unread: Binding<u32>,
-    #[ts(rename = "onDismiss")]
     on_dismiss: Box<dyn Fn()>,
 }
 
@@ -80,27 +77,27 @@ fn promo(unread: Binding<u32>, dismissed: Binding<bool>) -> impl View {
 }
 ```
 
-The fence is not compiled with the book: it needs the `ts` feature and a real `promo.tsx` beside the Rust file.
+The block above is marked `ignore` only because `tsx!` stats `./promo.tsx` at compile time relative to the Rust source file. Notice `on_dismiss` needs no rename attribute: `#[derive(TsProps)]` projects Rust `snake_case` field names to TypeScript `camelCase` (`onDismiss`) automatically.
 
-`tsx!` returns an ordinary view, so it slots anywhere a view goes: inside a `vstack`, under a modifier, as a navigation destination.
+`tsx!` expands to a `waterui::ts::Mount` view, so you can place it inside a `vstack`, attach modifiers to it, or use it as a navigation destination.
 
 ### The path and the module id
 
-The path is relative to the Rust file that writes the `tsx!` call, the way `include_str!` resolves its argument. The macro stats the file at compile time, so a missing file is a compile error naming the path, and it never parses the file. An absolute path, or a file outside the crate, is rejected.
+The path passed to `tsx!` resolves relative to the Rust file containing the macro call, matching `include_str!`. The macro checks that the file exists at compile time without parsing it, and rejects absolute paths or paths escaping the crate root.
 
-The **module id** is the file's path relative to the crate root (`CARGO_MANIFEST_DIR`), with forward slashes and the extension kept. `tsx!("./promo.tsx", ...)` written in `src/lib.rs` mounts the module `src/promo.tsx`. The bundle publishes modules under those ids, and a mount failure names the id.
+The module id is that file's path relative to `CARGO_MANIFEST_DIR`, using forward slashes and keeping the extension. Writing `tsx!("./promo.tsx", ...)` inside `src/lib.rs` mounts `"src/promo.tsx"`. Bundles key modules by these ids, and mount errors name the failing id.
 
-A module that takes no props is mounted with `tsx!("./about.tsx")`. It is typed against `waterui::ts::NoProps`, the empty contract, and is checked like any other.
+A module taking no props mounts with `tsx!("./about.tsx")` and checks against `waterui::ts::NoProps`, the empty contract.
 
 ### Failure at mount
 
-`Mount`, the type `tsx!` expands to, implements `View`, and `View::body` has no error channel. When the module cannot be mounted, `body` panics with a message naming the module and the cause: no runtime installed, a module the bundle does not carry, a contract mismatch, or a module that threw while building its tree. Every one of these means the bundle and the binary disagree, which is a build-time mistake. A caller who wants to decide for itself calls `Mount::try_mount(self, &Environment)`, which returns `Result<AnyView, TsError>`. `Mount` and `TsError` are in `waterui::ts`.
+`Mount` implements `View`, and `View::body` cannot return a `Result`. If mounting fails (no runtime installed, module missing from the bundle, contract hash mismatch, or an exception thrown while building the tree), `body` panics with the module id and cause. All of these indicate that the bundle and binary are out of sync. When you want to handle failure explicitly, call `Mount::try_mount(self, &Environment)`, which returns `Result<AnyView, TsError>` (`Mount` and `TsError` live in `waterui::ts`).
 
 ## The props contract
 
-A `.tsx` module and the Rust struct that mounts it must agree on the shape of the props. `#[derive(TsProps)]` makes that agreement checkable: it derives a **contract hash** from the struct's schema, and the bundle records the hash of the interface each module was built against. At mount, the two are compared. A bundle built against a different contract fails with an error naming both hashes, instead of handing the module an object of a shape it was not compiled for.
+`#[derive(TsProps)]` computes a contract hash from your struct's schema, and the bundle records the hash each module was built against. At mount time, the runtime compares both hashes and fails immediately with both values if they differ, so a module never receives an object with the wrong shape.
 
-Here is how field types project into TypeScript:
+Rust field types project to TypeScript as follows:
 
 | Rust field type | TypeScript prop |
 | --- | --- |
@@ -110,42 +107,67 @@ Here is how field types project into TypeScript:
 | `i64`, `u64`, `isize`, `usize` | `bigint` |
 | `Option<T>` | `T \| null` |
 | `Vec<T>`, `&'static [T]` | `T[]` |
-| `[T; N]` | a fixed-length tuple, `[T, T, ...]` |
-| `BTreeMap<K, V>`, `HashMap<K, V>` with a string key | `Record<string, V>` |
+| `[T; N]` | fixed-length tuple `[T, T, ...]` |
+| `BTreeMap<K, V>`, `HashMap<K, V>` (string keys) | `Record<string, V>` |
 | `Binding<T>` | `Signal<T>`, readable and writable |
 | `Computed<T>` | `Accessor<T>`, read-only |
-| `Box<dyn Fn(A, B)>`, `Arc<dyn Fn(A, B)>` (with or without `Send`/`Sync`), `Rc<dyn Fn(A, B)>`, `fn(A, B)`, up to eight arguments | `(arg0: A, arg1: B) => void` |
+| `Box<dyn Fn(A, B)>`, `Arc<dyn Fn(A, B)>`, `Rc<dyn Fn(A, B)>`, `fn(A, B)` (up to 8 args) | `(arg0: A, arg1: B) => void` |
 | `AnyView` | `View` |
 
-Integers wider than a `number` can hold exactly become `bigint`. Callbacks cross as functions that return nothing, and each argument type must be readable back out of JavaScript, because TypeScript is what calls them.
+64-bit and pointer-sized integers exceed IEEE 754 exact integer precision, so they project to `bigint`. Callback arguments must be readable back from JavaScript (`FromJs`) because TypeScript invokes them.
 
-`#[ts(rename = "onDismiss")]` maps a snake_case Rust field to the camelCase prop TypeScript writes. The rename travels through the schema and the conversions together, so one declaration covers both.
+Struct fields and unit-only enum variants project to `camelCase` by default (`on_dismiss` becomes `onDismiss`, `BottomTrailing` becomes `"bottomTrailing"`). Data-carrying enum variants keep their Rust spelling unless overridden. You can change the convention per type with `#[ts(rename_all = "...")]` (`"camelCase"`, `"PascalCase"`, `"snake_case"`, `"SCREAMING_SNAKE_CASE"`, `"kebab-case"`, or `"verbatim"`) and override individual fields or variants with `#[ts(rename = "...")]`.
 
-Types nested inside a props struct derive `TsType` rather than `TsProps`: a struct becomes an object type, an enum of unit variants becomes a union of string literals, and an enum carrying data becomes a tagged object. Only the root props struct derives `TsProps`, which also records the contract for the build tooling. A nested type that carries a value that only travels outward, such as a callback, declares `#[ts(one_way)]`.
+Nested structs and enums inside props derive `TsType` rather than `TsProps`: a struct becomes an object type, a unit-only enum becomes a union of string literals, and a data-carrying enum becomes a tagged object. Only the root props struct derives `TsProps`, which emits the contract record for build tooling. If a nested type contains a value that only flows Rust-to-JS (such as a callback or `AnyView`), mark it `#[ts(one_way)]`.
 
-Two practical consequences follow. A binary can hold one props type of a given name, because the contract record is named after the type. And because the contract is checked by hash, changing a props struct without rebuilding the bundle is caught when the bundle is loaded or the module mounted, instead of misbehaving later.
+```rust
+use waterui::prelude::*;
+
+#[derive(TsType)]
+enum BannerTone {
+    Info,
+    HighPriority,
+}
+
+#[derive(TsType)]
+#[ts(one_way)]
+struct BannerAction {
+    label: String,
+    on_press: Box<dyn Fn()>,
+}
+
+#[derive(TsProps)]
+struct BannerProps {
+    tone: BannerTone,
+    unread_count: Binding<u32>,
+    #[ts(rename = "cta")]
+    primary_action: BannerAction,
+}
+```
+
+Keep root `TsProps` type names unique within a binary because each contract record is keyed by type name. Because the contract is verified by hash, modifying a `TsProps` struct without rebuilding the bundle surfaces immediately at load or mount time.
 
 ## Attribute order is semantic
 
-Modifier attributes apply in the order you write them, left to right, exactly like a Rust modifier chain. These two elements carry the same attributes and are two different views:
+Modifier attributes apply left to right in written order, exactly like a Rust modifier chain. These two elements carry the same attributes and produce two different layouts:
 
 ```tsx
-// text("Attribute order").padding_with(16.0).background(color)
+// text("Attribute order").padding_with(16.0).background(accent)
 <Text padding={16} background={accent}>Attribute order</Text>
 
-// text("Attribute order").background(color).padding_with(16.0)
+// text("Attribute order").background(accent).padding_with(16.0)
 <Text background={accent} padding={16}>Attribute order</Text>
 ```
 
-The first insets the text and then paints the color behind the inset, so the color covers the padding. The second paints the color behind the text and then insets, so the color hugs the text and the padding is transparent. [The modifiers chapter](../02-core/04-modifiers.md) covers why the same is true in Rust.
+The first insets the text and paints `accent` behind the padded area. The second paints `accent` tightly around the text and leaves the surrounding padding transparent. See [Modifiers](../02-core/04-modifiers.md) for the same rule in Rust.
 
-The modifiers the catalog accepts are `padding`, `background`, `foreground`, `opacity`, `shadow`, `border`, `clip`, `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `disabled`, `onTapGesture`, `a11yLabel`, `a11yValue`, `a11yId` and `a11yHidden`.
+The catalog accepts 21 modifier attributes: `padding`, `background`, `foreground`, `opacity`, `shadow`, `border`, `clip`, `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `disabled`, `onTapGesture`, `a11yLabel`, `a11yValue`, `a11yId`, `a11yHidden`, `a11yChildren`, and `pickerStyle`.
 
-Because order is semantic, a spread may not carry a modifier attribute. `{...rest}` would hide where `padding` sits relative to `background`. The transform rejects it statically, and the runtime throws as a backstop. Configuration attributes such as `spacing={8}` or `onTap={...}` configure the component itself, are not ordered, and may arrive through a spread.
+Because attribute order is observable behavior, object spreads (`{...rest}`) may not contain modifier attributes: hiding `padding` inside a spread would obscure its position relative to `background`. The TSX transform rejects modifier spreads statically, and the runtime throws if one slips through. Component configuration attributes such as `spacing={8}` or `onTap={...}` are unordered and may arrive through a spread.
 
 ## Signals
 
-TypeScript reactivity follows the Rust model. `Signal<T>` has the shape of `Binding<T>`, and `Accessor<T>` has the shape of `Computed<T>`:
+TypeScript reactivity mirrors Rust: `Signal<T>` matches `Binding<T>` and `Accessor<T>` matches `Computed<T>`:
 
 ```tsx
 import { createMemo, createSignal } from "waterui";
@@ -156,12 +178,12 @@ count.set(1);                    // write
 count.update((v) => v + 1);
 
 const doubled = createMemo(() => count() * 2);   // derived, read-only
-const [read, write] = createSignal(10);          // destructuring works too
+const [read, write] = createSignal(10);          // tuple destructuring works too
 ```
 
-Props are getter props. Writing `padding={count()}` in JSX is the live form: the transform emits a getter, so a component that reads `props.padding` reads the current value, never a snapshot taken at setup. Anywhere a value can be dynamic, the position accepts a constant, a signal or an accessor.
+Props are getter-backed. Writing `padding={count()}` in JSX compiles to a getter on the props object, so the host reads the live signal rather than a setup-time snapshot. Anywhere a prop or modifier accepts a dynamic value, you can pass a constant `T`, a `Signal<T>`, or an accessor `() => T`.
 
-State that flows back, such as a toggle's value, a slider's position or a text field's contents, takes a writable `Signal`:
+Two-way controls (such as toggles, sliders, and text fields) accept a writable `Signal`:
 
 ```tsx
 const done = createSignal(false);
@@ -169,13 +191,13 @@ const done = createSignal(false);
 <Toggle value={done}>Mark complete</Toggle>
 ```
 
-On the Rust side that prop is a `Binding<bool>`, and writes in either language land in the same cell. The same primitives you may know from Solid are available from `"waterui"`: `createEffect`, `createRoot`, `batch`, `untrack`, `onCleanup`, `createStore`, `isSignal` and `isAccessor`. Ownership is explicit and not positional, so there are no hook rules: a primitive belongs to the reactive scope that is active when you create it.
+Across the bridge, that prop maps to a Rust `Binding<bool>`, so writes from either side update the same cell. Standard fine-grained primitives (`createEffect`, `createRoot`, `batch`, `untrack`, `onCleanup`, `createStore`, `isSignal`, `isAccessor`) are exported from `"waterui"`. Ownership follows the active reactive scope rather than call order, so there are no positional hook rules.
 
 ## Control flow
 
-Four control-flow components ship with the library. Each branch callback runs under a fresh reactive scope, so a branch that is disposed takes its signals and `onCleanup` callbacks with it.
+Four control-flow components ship with `"waterui"`. Each branch callback runs in its own reactive scope, disposing its signals and `onCleanup` handlers when the branch unmounts.
 
-`<Show>` presents its children while `when` is truthy and `fallback` otherwise. A function child is a render prop receiving an accessor of the current truthy value:
+`<Show>` renders its children while `when` is truthy and `fallback` otherwise. A function child receives an accessor to the current truthy value:
 
 ```tsx
 <Show when={loggedIn} fallback={<Text>Sign in</Text>}>
@@ -185,7 +207,7 @@ Four control-flow components ship with the library. Each branch callback runs un
 <Show when={selected}>{(item) => <Text>{() => item().name}</Text>}</Show>
 ```
 
-`<For>` is keyed reconciliation over a collection. `each` is the list, `by` picks the key (the item's own identity when omitted), and the child is a render function receiving the item and an accessor of its index:
+`<For>` performs keyed reconciliation over a list. `each` provides the collection, `by` extracts a stable unique key (defaulting to item identity), and the render child receives `(item, indexAccessor)`:
 
 ```tsx
 <For each={items} by={(item) => item.id}>
@@ -193,13 +215,13 @@ Four control-flow components ship with the library. Each branch callback runs un
 </For>
 ```
 
-Keys must be unique and stable. A `by` that returns the same key for two rows, or a key the host cannot hold, is an error at mount and a panic on a later update, not a silent mis-render.
+Duplicate keys or keys the host cannot represent fail explicitly at mount and panic on later updates instead of mis-rendering rows.
 
-`<Suspense fallback={...}>` is the host-driven pending state: the fallback shows while the children are pending. It is the TypeScript counterpart of [the suspense chapter](03-suspense.md).
+`<Suspense fallback={...}>` presents `fallback` while child views are pending, matching Rust's [Suspense](03-suspense.md).
 
 ### `<Box>`: a modifier scope
 
-`<Box>` creates no node. It takes exactly one element child and applies its modifier attributes to that child in written order. That makes it the neutral container for putting modifiers on a subtree, and for writing one modifier twice, which JSX's duplicate-attribute rule otherwise forbids:
+`<Box>` emits no native node of its own. It takes one element child and applies its modifier attributes to that child in written order. Use it to wrap a component subtree in modifiers, or to apply the same modifier twice (which JSX's unique-attribute rule forbids on a single tag):
 
 ```tsx
 <Box padding={8}>
@@ -209,11 +231,11 @@ Keys must be unique and stable. A `by` that returns the same key for two rows, o
 </Box>
 ```
 
-`<Box>` accepts only modifier attributes. A configuration attribute or a non-element child is an error.
+`<Box>` accepts only modifier attributes; passing a configuration attribute or a non-element child raises an error.
 
-## Contexts, theme and locale
+## Contexts, theme, and locale
 
-`createContext` and `useContext` are the ordinary context pair, resolved through the owner chain. A context's `Provider` sets the value for everything its subtree creates, and `useContext` outside any provider answers the default:
+`createContext` and `useContext` propagate values down the reactive owner chain. Wrapping a subtree in `<Context.Provider value={...}>` overrides the default for descendants:
 
 ```tsx
 import { createContext, useContext } from "waterui";
@@ -230,7 +252,7 @@ function Row() {
 </Density.Provider>
 ```
 
-Two framework contexts are seeded at mount from the host's environment, and both are read-only accessors:
+Two read-only framework contexts are seeded from the Rust `Environment` at mount:
 
 ```tsx
 import { useLocale, useTheme } from "waterui";
@@ -243,78 +265,78 @@ const locale = useLocale(); // Accessor<{ identifier, languageCode, textDirectio
 </Box>
 ```
 
-`useTheme()` answers the color scheme and every color token the environment installs (`surface`, `accent`, `foreground` and so on). A token that no theme installs is absent rather than defaulted. `useLocale()` answers `identifier`, the canonical BCP-47 tag such as `"en-US"`; `languageCode`, the language subtag alone such as `"en"`; and `textDirection`, `"ltr"` or `"rtl"`. Both throw outside a mounted tree. For the Rust side of the environment, see [the environment chapter](../02-core/03-environment.md).
+`useTheme()` exposes `colorScheme` and every installed color token (`surface`, `accent`, `foreground`, and the rest), omitting any token not installed in the environment rather than inventing a fallback. `useLocale()` exposes `identifier` (canonical BCP 47 tag like `"en-US"`), `languageCode` (like `"en"`), and `textDirection` (`"ltr"` or `"rtl"`). Both throw if called outside a mounted tree.
 
 ### Localization
 
-`<Text>` localizes through the same `TranslationCatalog` as Rust's `text("...")`, so one catalog serves both languages of a codebase:
+Text slots follow the same verbatim-versus-localized boundary as Rust's `text!` and `text(...)`. Runtime JavaScript strings and numbers always render verbatim so user data is never looked up in `TranslationCatalog`. Literal JSX text (emitted by the transform as `{ key }` or `{ key, args }`) and explicit `t(...)` / `` t`...` `` calls from `"waterui"` resolve through the active `TranslationCatalog`:
 
 ```tsx
-<Text>Settings</Text>          // looked up in the catalog for the current locale
-<Text>{count()}</Text>         // a number is the value itself, never a key
+import { t } from "waterui";
+
+<Text>Settings</Text>                 // JSX literal -> catalog lookup for "Settings"
+<Text>Hello, {name()}</Text>          // interpolated literal -> lookup "Hello, {name}" with args
+<Text>{() => order().title}</Text>    // runtime string -> verbatim, never looked up
+<Avatar name={user().displayName} />  // always verbatim
+<Card title={t("Order {id}", { id })} />
+<Card title={t`Settings`} />
 ```
 
-A single string child is a translation key, and a key the catalog does not carry renders as the key itself, exactly like `Text::localized`. A number child is formatted verbatim and never looked up. Text assembled from several children, such as `<Text>Hello {name}</Text>`, is joined and shown verbatim, never looked up: only a string you write as the one child is a key. This differs from Rust's `text!("Hello {name}")`, whose format string is itself a translation key. Catalogs and locales are covered in [the i18n chapter](06-i18n.md).
+When a catalog has no entry for a key, lookup falls back to the key template before interpolating placeholders, and reactive accessors inside `args` update in place alongside locale changes. See [Internationalization](06-i18n.md) for catalog structure and locale fallback rules.
 
 ## Bundling
 
-At run time the engine does not read your `.tsx` files. Your modules are compiled into one **bundle**: a single classic script holding the WaterUI JavaScript library plus every module the binary mounts, with a manifest that records, for each module, the contract hash it was built against.
+At runtime, the engine never reads raw `.tsx` files. Your modules compile into a single bundle: one script containing the WaterUI JavaScript library and every module your binary mounts, paired with a manifest recording each module's contract hash.
 
-The `water` CLI is the intended bundler. The `tsx!` macro and the `TsProps` derive each leave a record in the compiled artifact (`waterui_meta_tsx_*` and `waterui_meta_tsprops_*`, in debug builds), the same channel the rest of the toolchain uses to learn about your code. The CLI reads those records to learn which modules the binary mounts and which contract each must satisfy, and bundles exactly those modules. It never scans your source for `tsx!`.
+`tsx!` and `#[derive(TsProps)]` emit metadata records (`waterui_meta_tsx_*` and `waterui_meta_tsprops_*` in debug builds) into the compiled artifact so tooling discovers mounted modules and their schemas from the build artifact rather than scanning source files.
 
-The bundle is only valid for the runtime it was built against. Its manifest carries a runtime fingerprint, made from a hash of the embedded JavaScript library and a hash of the component catalog, and the loader refuses a bundle whose fingerprint or module contracts do not match the binary.
+Each bundle manifest also carries a `RuntimeFingerprint` (`waterui::ts::RUNTIME_FINGERPRINT`) hashed from the embedded JavaScript library and the component catalog. At startup, `waterui::ts::Loader` verifies the baseline bundle built into the binary against that fingerprint and every required module contract, and returns a `Launched` handle with the runtime and bundle translations installed in the environment.
 
-In an application, the runtime every `tsx!` mount needs is installed at launch. The bundle built into the binary is the **baseline**, and code the CLI generates hands it to `waterui::ts::Loader`, which verifies it against the binary and returns the environment your root view renders under, with the runtime and the bundle's translations installed. You do not write that code yourself.
-
-> **Note.** The `water` CLI at the version this book covers does not yet ship the TSX transform, the bundler or the `water ota` commands. The macros, the records, the manifest format and the loader are in the framework, but there is no supported command that produces a bundle today. Check `water --help` on your installed version.
+> **Note:** At the WaterUI commit this book targets, the `water` CLI does not yet expose the TSX bundler, `water test`, or `water ota` subcommands. The Rust macros, metadata records, manifest format, runtime engines, and `Loader`/`Ota` APIs are implemented in the framework; check `water --help` on your installed CLI version for bundling support.
 
 ## Engines and platform support
 
-The JavaScript engine is chosen by target:
+The JavaScript engine is selected automatically by target platform:
 
 | Target | Engine |
 | --- | --- |
-| iOS, macOS, tvOS, visionOS | the system JavaScriptCore, which adds no binary size |
-| Android, Linux, Windows | QuickJS-NG, embedded |
-| watchOS | unsupported |
+| iOS, macOS, tvOS, visionOS | System JavaScriptCore (`waterui-ts-engine-jsc`), with no extra engine binary size |
+| Android, Linux, Windows | Embedded QuickJS-NG (`waterui-ts-engine-quickjs`) |
+| watchOS | Unsupported (compile error) |
 
-watchOS ships no JavaScriptCore, and embedding QuickJS-NG is not supported there either, so the runtime crate is a compile error on watchOS. That is a deliberate asymmetry, not a missing port. Platform tiers for the rest of WaterUI are in [the platforms chapter](../01-getting-started/05-platforms.md).
+watchOS ships no JavaScriptCore, and embedding QuickJS-NG on watchOS is intentionally unsupported, so enabling `ts` on watchOS fails at compile time. See [Platforms](../01-getting-started/05-platforms.md) for the rest of WaterUI's platform matrix.
 
 ## Testing a mounted module
 
-A `tsx!` view is tested like any other, with `#[waterui::test]` over the mounted tree. A test session has no bundle loader, so it takes the bundle from the `WATERUI_TS_BUNDLE` environment variable instead. Enable the `ts` feature of `waterui-testing` for this:
+Test `tsx!` views with `#[waterui::test]` by enabling the `ts` feature on `waterui-testing`:
 
 ```toml
 [dev-dependencies]
-waterui-testing = { version = "*", features = ["ts"] }
+waterui-testing = { version = "0.6", features = ["ts"] }
 ```
 
-With the feature on, a session started with `waterui_testing::ui()` loads the bundle the variable names and installs its runtime for the view it mounts. `mount_app` runs your application's own environment instead, where the application's loader installs the runtime, and does not read the variable.
+With that feature enabled, `waterui_testing::ui()` reads the bundle path from the `WATERUI_TS_BUNDLE` environment variable (`waterui::ts::BUNDLE_VARIABLE`) and installs the runtime for the mounted view. `mount_app` uses your application's own environment and loader instead, ignoring `WATERUI_TS_BUNDLE`.
 
-The path rules are strict:
+Path resolution rules for `WATERUI_TS_BUNDLE`:
+- An absolute path is opened as given.
+- A relative path resolves against `CARGO_MANIFEST_DIR` (never the current working directory).
+- An empty variable or an unreadable/invalid bundle fails the test session immediately, naming the path.
+- When `WATERUI_TS_BUNDLE` is unset, tests that never mount a `tsx!` view run unaffected; reaching a `tsx!` mount fails with a message naming the variable.
 
-- An absolute path is used as written.
-- A relative path is resolved against `CARGO_MANIFEST_DIR`, which cargo and nextest set for every test binary. Without that variable a relative path is an error, never a path taken from the working directory.
-- A variable that is set but empty fails the session, and so does one naming a file that cannot be read or loaded, with an error naming the path.
-- When the variable is unset, nothing fails until a view reaches a `tsx!` mount, which then fails with a message naming the variable. A test that mounts no TypeScript never needs it.
-
-The framework's messages name `water test` and `water preview` as the commands that build the bundle and set the variable. Neither does so at the version this book covers: the CLI has no `test` command, and no preview host reads the variable yet, so a `#[preview]` of a `tsx!` view fails at the mount. Until the bundler ships, set `WATERUI_TS_BUNDLE` yourself and run `cargo nextest run`. See [the testing chapter](../07-tools/03-testing.md) for the rest of the testing workflow.
+Until CLI bundling ships, set `WATERUI_TS_BUNDLE` explicitly and run `cargo nextest run`. See [Testing](../07-tools/03-testing.md) for the rest of the UI testing workflow.
 
 ## Over-the-air bundles
 
-With the `ts-ota` feature, an application can receive a newer bundle without a new binary. The client fetches a signed manifest and the bundle it names, verifies both, and caches them for the next launch. It fetches the application's own view bundle and nothing else.
+Enabling `ts-ota` adds `waterui::ts::Ota` and `BundleStore` so an app can fetch newer view bundles without shipping a new binary. `Ota` downloads a signed manifest and its referenced bundle, verifies both, and caches the bundle for the next cold launch.
 
-The pieces, in the order the loader uses them:
+The verification and startup rules are strict:
+- The baseline bundle embedded in the binary is always available as the floor and is never marked bad.
+- Before caching any downloaded bundle, the client verifies an ed25519 signature against the embedded public key, the `RuntimeFingerprint`, the contract hash of every mounted module, valid translation catalog syntax, the manifest's size limit, and the bundle's SHA-256 digest. Only bundles newer than the baseline are downloaded.
+- Bundle selection runs only on cold start (there is no live hot-swap). Cached versions are tried newest first, skipping any marked bad. If a bundle throws during evaluation, or if a previous launch crashed before reporting its first frame, that version is marked bad so a broken release cannot loop. If no cached bundle succeeds, the baseline runs.
+- A bundle may include updated translations that shadow the compiled-in catalog.
 
-- The **baseline** is the bundle built into the binary. It is the floor: a launch can always fall back to it, and it is never marked bad.
-- A downloaded bundle must pass, in order, an ed25519 signature check under the key embedded in the binary, the runtime fingerprint, the contract hash of every module the binary mounts, a check that its translations parse, a size bound taken from the signed manifest, and a SHA-256 digest of the bundle bytes. Nothing is cached until every check passes, and a bundle is downloaded only when its version is newer than the baseline's.
-- Selection happens at cold start only. There is no hot swap: cached versions are tried newest first, skipping those marked bad. A bundle that throws while it is evaluated is marked bad and the next one is tried in the same launch. A launch that dies before the application reports its first frame, for example because a mount panicked, marks that version bad at the next launch, so a broken update cannot cause a crash loop. With nothing usable, the baseline runs.
-- A bundle may also carry translations, which then shadow the application's compiled-in catalog.
-
-Because the contract hash is part of verification, an over-the-air update can change what a module does and how it looks, but not the props the Rust side passes it. Changing a props struct needs a new binary.
-
-The full protocol, including the manifest format and the store layout, is specified in `OTA.md` beside the `waterui-ts` crate in the framework repository.
+Because contract hashes are verified before loading, an over-the-air update can change layout, styling, behavior, and copy, but changing a `TsProps` contract requires shipping a new binary. Full wire and storage details are specified in `components/platform/ts/OTA.md` inside the WaterUI repository.
 
 ## Next steps
 
-Try porting one small screen of an existing app: write its props struct and the matching TypeScript interface, and mount the module with `tsx!`. The Rust side, the derive and the mount site compile today; the module runs once a bundle for it is loaded. Then read [the suspense chapter](03-suspense.md) for the Rust side of async views, or [the testing chapter](../07-tools/03-testing.md) for how mounted trees are asserted.
+Try defining a small `#[derive(TsProps)]` contract alongside a matching `.tsx` component to see how Rust bindings and callbacks cross the bridge. From there, read [Suspense](03-suspense.md) for the Rust side of async loading or [Testing](../07-tools/03-testing.md) for asserting over mounted view trees.

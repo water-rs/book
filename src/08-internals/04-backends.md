@@ -2,12 +2,12 @@
 
 > **In this chapter, you will:**
 >
-> - See how the Apple backend maps each realized view to one `NSView` or `UIView`
-> - Understand why Hydrolysis is the only self-drawn backend and what draws for it
-> - Learn what `waterui-backend-core` shares between backends
-> - Know which platforms are tier 1, 2 and 3, and where the experimental backends live
+> - See how `NativeBackend` enforces complete, statically dispatched component coverage with no default fallbacks
+> - Understand how the Apple backend maps views to `NSView` and `UIView` through `objc2` and `cocoa-ui`
+> - Learn how Hydrolysis combines native platform hosts, Cherenkov (GPU and CPU), Android HWUI, and `hydrolysis-style` packages
+> - Know what `waterui-backend-core` shares, how browser engines plug in, and where the experimental GTK4, WinUI 3, and TUI backends live
 
-A backend turns the same Rust view tree into pixels and input on one platform. WaterUI has two mainline backends with opposite designs. The Apple backend wraps the platform's own UI frameworks. Hydrolysis draws everything itself. Your view code is identical for both:
+A backend turns the same Rust view tree into pixels and input on one platform. WaterUI ships two mainline backends with opposite designs: the Apple backend wraps AppKit and UIKit directly, while Hydrolysis draws controls itself. Your application code stays identical across both:
 
 ```rust
 use waterui::prelude::*;
@@ -17,121 +17,188 @@ fn greeting() -> impl View {
 }
 ```
 
-> **Note:** You do not need any of this to use WaterUI. This chapter is for contributors, backend authors, and the curious.
+You do not need this chapter to build applications. Read it when you are contributing to a backend, wrapping a platform-specific view, or tracking down platform behavior.
 
-## One semantic, two realizations
+## One semantic, one `NativeBackend` contract
 
-A component's semantics and API are defined once, in Rust. Each backend realizes that semantic with its platform's look:
+A component's semantics and API are defined once in Rust, and each backend realizes that semantic with its platform's look. The Apple backend (`waterui-apple`) drives AppKit and UIKit directly, using the platform control where it covers the full semantic and composing AppKit or UIKit views in Rust otherwise. Hydrolysis (`hydrolysis`) draws the component through a style package implementing `hydrolysis-style`.
 
-- The **Apple backend** uses AppKit and UIKit: the platform's control where it carries the whole semantic, otherwise a composition of AppKit or UIKit views written in Rust inside the backend.
-- **Hydrolysis** draws the component through a *style package* that implements the widget and theme contracts.
+Style is an attribute, not a separate component, so backends do not grow parallel types like a separate checkbox next to a switch. Visual presentation comes from the backend's platform default, theme tokens in the environment, or a `.style(...)` modifier. See [Styling](../03-ui/11-styling.md).
 
-Style is an attribute, not a separate component, so a backend never grows parallel types such as a checkbox toggle next to a switch toggle. The visual comes from the backend's platform default, the theme tokens in the environment, or a component's `.style(...)` call. The [styling chapter](../03-ui/11-styling.md) covers the author-facing side.
+Self-drawn rendering is a deliberate backend choice, never a runtime fallback. A native bridge that fails is an error to fix, never a trigger to switch renderers silently.
 
-Self-drawn realization is a deliberate backend, never a runtime fallback. A native bridge that fails is an error to fix; it never silently switches renderers.
+"Native" means platform-coupled: the realization projects WaterUI semantics directly into the platform's canonical object model, lifecycle, accessibility, input, graphics, or media pipeline. A portable self-contained engine (such as ExoPlayer/Media3, FFmpeg, GStreamer, or a bundled map engine) is not native even when preinstalled.
 
-"Native" means platform-coupled: the implementation projects WaterUI semantics directly into the platform's object model, lifecycle, accessibility, input, graphics or media pipeline. A package that supplies a largely self-contained, portable engine, such as a bundled media player or map engine, is not native even when it ships on that platform.
+Every backend, experimental ones included, implements every WaterUI component through a single trait in `waterui-backend-core`: `NativeBackend`.
+
+```rust,ignore
+// waterui-backend-core, backends/core/src/native_backend.rs
+pub trait NativeBackend: Sized {
+    type Output: 'static;
+    type Ctx: 'static;
+    type Family: NativeBackendFamily<Output = Self::Output, Ctx = Self::Ctx>;
+    #[cfg(waterui_feature = "webview")]
+    type WebViewController: crate::webview::WebViewController;
+    #[cfg(waterui_feature = "capture")]
+    type Offscreen: ViewRenderer;
+
+    // One required method per WaterUI component and metadata key (no defaults).
+    fn text(&mut self, native: TextConfig, env: &Environment, cx: Self::Ctx) -> Self::Output;
+    fn button<C: ChildView<Self>>(&mut self, native: ButtonConfig<C>, env: &Environment, cx: Self::Ctx) -> Self::Output;
+    // ...
+
+    // Backend-provided components outside the cross-platform set (AppleView, AndroidView, SfSymbol).
+    fn provided<T: NativeView + 'static>(&mut self, native: T, env: &Environment, cx: Self::Ctx) -> Self::Output;
+    fn provided_dyn(&mut self, native: ErasedPayload<'_>, env: &Environment, cx: Self::Ctx) -> Self::Output;
+    fn provided_metadata<K: MetadataKey, C: ChildView<Self>>(&mut self, metadata: Metadata<K, C>, env: &Environment, cx: Self::Ctx) -> Self::Output;
+    fn provided_metadata_dyn(&mut self, metadata: ErasedPayload<'_>, env: &Environment, cx: Self::Ctx) -> Self::Output;
+}
+```
+
+None of the component or metadata methods have default implementations. A backend that misses a component fails to compile rather than shipping a silent stub. Feature-gated components are guarded by `waterui_feature` cfgs derived from `waterui-core`'s `DEP_WATERUI_FEATURES`, so disabling a feature removes both the trait method and the backend code behind it.
+
+Backends realize a tree through `Realize::child(backend, view, env, cx)`. On statically dispatched paths, `Realize` matches each concrete payload type by `TypeId` (which folds to a constant after monomorphization) and calls the corresponding `NativeBackend` method directly. Only an explicit `AnyView` enters the erased `DynBackend` path.
 
 ## The Apple backend
 
-The Apple backend is the `waterui-apple` crate in `backends/apple`. It is Rust on [`objc2`](https://crates.io/crates/objc2) that projects WaterUI semantics directly into AppKit on macOS and UIKit on iOS. There is no C header and no FFI seam between the view tree and the native views: one `NSView` or `UIView` is created per realized view, in Rust.
-
-It has two Rust layers over the platform frameworks, plus a thin Swift package for embedding.
+`waterui-apple` (`backends/apple`) projects WaterUI semantics directly into AppKit on macOS and UIKit on iOS through [`objc2`](https://crates.io/crates/objc2). One `NSView` or `UIView` is created per realized view in Rust, with no C header or FFI bridge between the view tree and the platform widgets.
 
 ```text
 Your Rust app (waterui views)
         |
-waterui-apple          component ports, layout bridging, dispatch,
-        |              windows and scenes, preview, capture
+waterui-apple          AppleBackend (NativeBackend), component ports,
+        |              layout bridging, windows/scenes, preview, capture
 cocoa-ui               safe Rust API over AppKit / UIKit (objc2)
         |
 AppKit / UIKit
 ```
 
-**`waterui-apple`** holds one port per component under `src/components/`. A dispatch table maps each leaf view type to the port that realizes it. The table is built once at startup and is immutable afterwards. A view with no registered handler expands through its `body()` and is dispatched again, the same rule the shared `ViewDispatcher` in `waterui-backend-core` documents.
+`AppleBackend` implements `NativeBackend` directly in `backends/apple/src/backend.rs`, routing each component method to its module under `src/components/`. There is no startup handler table; unused component ports never enter the final binary.
 
-**`cocoa-ui`** is a separate crate: a safe Rust API over AppKit and UIKit that knows nothing about WaterUI. It owns the application and its delegate, windows and scenes, a host view whose layout, resizing and hit testing are Rust closures, and the system notifications around them. Its public API contains no `unsafe` function and no `msg_send!`. Main-thread types need a `MainThreadMarker`, native objects are owned through `Retained`, and a panic in a closure the frameworks call is logged and aborts the process rather than unwinding into Objective-C.
+`cocoa-ui` (`backends/apple/cocoa-ui`) is a standalone crate with no WaterUI dependency. It wraps AppKit and UIKit in a safe Rust API covering application delegates, windows and scenes, host views whose layout and hit testing call Rust closures, and system notifications. Its public API contains no `unsafe` functions and no `msg_send!`: main-thread types require a `MainThreadMarker`, platform objects are held via `Retained`, and panics inside callbacks invoked by Objective-C are logged and abort rather than unwinding across the runtime boundary.
 
-**The application entry** is Rust too. The `waterui_apple::export_app!` macro, invoked in a companion crate the `water` CLI generates, expands to the exported `waterui_apple_main` function, and the generated executable's `main` calls it. That function ends in `waterui_apple::entry::run`, which never returns, so process startup, the environment, native services, declared windows and the run loop all stay in Rust. The CLI generates and manages the Apple project around this; see [project structure](../01-getting-started/04-project-structure.md).
+The application entry stays in Rust. The `waterui_apple::export_app!` macro, invoked in the companion crate the `water` CLI generates, exports `waterui_apple_main`, which enters `waterui_apple::entry::run` and never returns. Process startup, environment setup, native services, declared windows, and the run loop all run from Rust; the generated Xcode target's `main.swift` is a single call into `waterui_apple_main`.
 
-**The Swift package** exists only for embedding WaterUI in an existing native app, and is deliberately thin. `backends/apple/Sources/WaterUI/Embedding.swift` binds the backend's exported runtime, mount and scene entry points through `@_extern(c)`, and the repository-root `Package.swift` publishes it as the `WaterUI` library. A SwiftUI, UIKit or AppKit host creates one `WaterUIRuntime` and mounts content with `WaterUIHost` or `WaterUIHostController`.
+The thin Swift package (`backends/apple/Sources/WaterUI/Embedding.swift`, published by the repository-root `Package.swift` as the `WaterUI` library) exists only for embedding WaterUI inside an existing SwiftUI, UIKit, or AppKit app. It binds the exported runtime, mount, and scene entry points with `@_extern(c)` and exposes `WaterUIRuntime`, `WaterUIHost`, and `WaterUIHostController`.
 
-Apple support is ARM64 only: `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`. Intel Apple targets are retired.
+For third-party or vendor Apple controls that do not belong in the cross-platform API (such as Apple Pay's `PKPaymentButton` in `waterui-payment-button`), `waterui-apple` exposes `AppleContent` and `AppleView`. An `AppleView` travels through `NativeBackend::provided` without boxing, answers `ProvidedSemantics` on semantic test runtimes without creating an `NSView`/`UIView`, and reports a contract violation on any non-Apple presentation backend. `waterui-apple` also re-exports `SfSymbol` on Apple targets.
 
-Layout and gestures behave identically on every backend. Layout is specified once (see [the layout engine](03-layout-engine.md)); a native control whose own behavior differs is non-conforming and is fixed in the backend. Typesetting is the exception by design: the text leaf reports its size and each platform decides line breaking and shaping.
+Apple support is ARM64-only: `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-apple-ios-sim`. Intel Apple targets are retired.
+
+Layout and gestures behave identically across backends (see [The layout engine](03-layout-engine.md)). Typesetting (shaping, line breaking, and line metrics) belongs to each platform's text leaf.
 
 ## Hydrolysis
 
-Hydrolysis (`backends/hydrolysis`) is WaterUI's only self-drawn backend, and it is also the Android backend. It does not bundle a widget theme. A build selects its painter per target, and nothing switches painters at run time.
+Hydrolysis (`backends/hydrolysis`) is WaterUI's self-drawn backend and its Android backend. `HydroBackend` implements `NativeBackend` to build a retained `RenderNode` tree whose per-node `Mount` layers commit to a painter selected at build time via Cargo features:
 
-| Painter | Target | Notes |
-| --- | --- | --- |
-| Cherenkov GPU | every target | the default `gpu` feature, on wgpu; off Android the GPU stack is always linked and the feature changes nothing |
-| Android HWUI | Android | the `hwui` feature: the retained layer tree is recorded into `RenderNode` display lists, and text is laid out by the platform's `StaticLayout` |
+| Painter | Feature | Target | Notes |
+|---------|---------|--------|-------|
+| Cherenkov GPU (`cherenkov-gpu`) | `gpu` (default) | All targets | 2D GPU engine on `wgpu`, targeting 120fps (8.33 ms budget) with precompiled shaders |
+| Cherenkov CPU (`cherenkov-cpu`) | `cpu` | All targets | Multi-core SIMD rasterizer supporting full-frame and 16-row banded targets; presents desktop windows via `softbuffer` and links no `wgpu` in `cpu`-only builds |
+| Android HWUI | `hwui` | Android only | Records the layer tree into Android `RenderNode` display lists replayed by the Kotlin host, with text shaped by Android's `StaticLayout` |
 
-On Android `hwui` and `gpu` may combine, keeping the HWUI painter with the GPU crates present for hosted GPU content, and a pure HWUI build (`--no-default-features --features hwui`) links none of the GPU stack. GPU rendering is Vulkan-only on Linux and Android, DX12-only on Windows and Metal on Apple platforms; the web keeps WebGPU and WebGL. A device without that API fails with an unsupported-device error rather than falling back.
+Painters compose cleanly:
 
-Cherenkov is the 2D engine in `graphics/cherenkov`. Its GPU backend runs on wgpu with shaders precompiled at build time. It also has a CPU backend, `cherenkov-cpu`, a multi-core SIMD rasterizer that can stream 16-row bands instead of keeping a framebuffer, aimed at microcontroller-class devices; Hydrolysis does not link it today. Runtime render paths never read GPU targets back to CPU memory; offscreen snapshot export is a separate verification path.
+- Enabling both `gpu` and `cpu` lets desktop hosts and the offscreen runtime render on the GPU when adapter selection finds a usable hardware adapter, and render on `cherenkov-cpu` otherwise.
+- On Android, enabling `hwui` with `gpu` keeps HWUI as the UI painter while retaining GPU crates for hosted `GpuView` content. A pure HWUI build (`--no-default-features --features hwui`) drops `wgpu` and Cherenkov from the dependency graph.
 
-### Style packages
+GPU rendering is Vulkan-only on Linux and Android, DirectX 12-only on Windows, and Metal on Apple platforms. Web targets use WebGPU with a WebGL2 compatibility path for browsers without WebGPU. On native targets, a GPU-only build fails fast with an unsupported-device error when the platform's GPU API is unavailable instead of falling back to OpenGL; build with `cpu` as well when software rendering is desired. Runtime render paths never read GPU textures back to CPU memory.
 
-Hydrolysis draws widgets through a `Style`, the trait a style package implements:
+### Native platform hosts
+
+Hydrolysis owns its platform hosts directly and does not depend on `winit`:
+
+| Platform | Host implementation (`backends/hydrolysis/src/runner/`) |
+|----------|---------------------------------------------------------|
+| Windows | Native Win32 windows and message loop, DirectComposition presentation, compositor-clock pacing, IME, and `accesskit_windows` (`windows`) |
+| Linux | Native Wayland (`wayland-client`, `smithay-client-toolkit`) and X11 (`x11rb`) desktop protocol clients selected from `WAYLAND_DISPLAY` / `DISPLAY`, XDG portal appearance, and `accesskit_unix` (`linux`) |
+| macOS and iOS | `cocoa-ui` AppKit/UIKit views driven from display links, Metal surfaces, and `accesskit_macos` / `accesskit_ios` (`apple`) |
+| Android | JNI session bridge and Kotlin Gradle host in `backends/hydrolysis/android` (`android`), with `AndroidContent` / `AndroidView` for embedding native `android.view.View` controls |
+| Web | Browser canvas, DOM accessibility mirror, and `requestAnimationFrame` runner via `wasm-bindgen` and `web-sys` (`web_runner`) |
+| Headless and tests | Pump-driven `HeadlessRuntime` and `SemanticRuntime` (`headless`, `semantic`) used by `waterui-testing` and `water preview` |
+
+Reactive updates request frames through `FrameSignals`, shared with the host's frame pump. Idle windows schedule no timers or polling; changes arriving outside a frame wake the host once.
+
+On Android, Hydrolysis exposes `AndroidContent` and `AndroidView` (mirroring `AppleContent` and `AppleView` on Apple) so plugins such as `waterui-payment-button` can host real `android.view.View` controls inside a Hydrolysis tree. On Apple targets, Hydrolysis re-exports `SfSymbol`.
+
+### Style packages (`hydrolysis-style`)
+
+Hydrolysis is theme-independent. Its widget and theme contract lives in a separate crate, `hydrolysis-style` (`backends/hydrolysis-style`), so style packages implement `Style` and `WidgetTheme` without pulling in the renderer, Cherenkov painters, or platform hosts:
 
 ```rust,ignore
+// hydrolysis-style, backends/hydrolysis-style/src/lib.rs
 pub trait Style: theme::WidgetTheme + 'static {
     fn install_tokens(&self, env: &mut Environment);
 }
 ```
 
-`WidgetTheme` and the `theme` module are the public contract. A style records through the render-target-neutral `hydrolysis::draw` vocabulary (`Recorder`, `Paint`, shapes, materials) and depends on no render engine. The Material 3 implementation is `hydrolysis-m3`, maintained in its own repository. Hydrolysis's own tests mount the in-tree `hydrolysis::testing::TestStyle`, which depends on no style package.
+A style package records widgets through `hydrolysis_style::draw` (re-exported from `cherenkov-record`) using render-target-neutral `Recorder`, `Paint`, shapes, and backdrop materials. Applications can install or switch a Hydrolysis style from Rust inside `app(mut env)` with `env.install(RuntimeStyle::new(style))`.
 
-### Unsupported components panic
+Two first-party style packages live in their own repositories. `hydrolysis-m3` (`water-rs/hydrolysis-m3`) implements Material 3 widget styling and bundles the variable Roboto font as a crate-local asset so apps render offline with real weight instances. `hydrolysis-glass` (`water-rs/hydrolysis-glass`) draws translucent glass surfaces that refract, blur, and tint captured backdrops with rim highlights and shape-merging interaction, recorded as Cherenkov backdrop materials grouped through `.material_group()`.
 
-Hydrolysis never draws a stand-in for a component it cannot realize. A view that reaches the backend with no realization, such as a map whose GPU hook was never installed, panics at the earliest point it is seen, either at measure time or at node build, with a message naming the missing piece and how to install it. A system icon panics for a different reason: self-drawn backends have no OS icon catalog, so you use a packaged icon crate (see [icons](../03-ui/12-icons.md)). A stub that merely looks like the component would hide the gap from you, so there is none.
+Hydrolysis's own tests mount the minimal in-tree `hydrolysis::testing::TestStyle` so renderer tests stay independent of external style packages.
 
-### Frames and hosts
+### Web views and browser engines
 
-Reactive closures request frames through `FrameSignals`, a handle shared with the frame pump that drains the requests. An idle window schedules no work: there is no polling and no timer. A change made outside a frame wakes the host once, however many requests arrive before the next frame. Hosts are the winit runner on desktop, the browser window on the web, the Android host library with the Kotlin Gradle project in `backends/hydrolysis/android`, and a headless runner for offscreen rendering. See [rendering](01-rendering.md) for what happens inside a frame and [testing](../07-tools/03-testing.md) for how `waterui-testing` drives the headless runner.
+`WebView` uses compile-time engine selection on Hydrolysis through mutually exclusive features:
+
+- `webview-system`: `WKWebView` on macOS, `android.webkit.WebView` on Android, and `<iframe>` on the web.
+- `webview-cef`: shared Chromium Embedded Framework engine from `waterui-browser-cef` (`water-rs/browsers`) on macOS, Linux, and Windows.
+- `webview-wpe`: bundled WPE WebKit engine from `waterui-browser-wpe` (`water-rs/browsers`) on Linux.
+
+`waterui-apple` bridges `WKWebView` by default (`webview` feature) and also supports `webview-cef` on macOS.
+
+### Capability gates and unsupported components
+
+Hydrolysis never draws a mock or placeholder for a component it cannot realize. Generated host launchers evaluate `const _: () = hydrolysis::assert_host_capabilities();` at compile time so enabling `waterui/map` without `hydrolysis/map-gpu`, or `waterui/webview` without a supported web engine feature, fails the build immediately. If an unrealized leaf (such as a `GpuView` on a `cpu`-only build, or a `Map` without `map-gpu` in a library test) still reaches the renderer, Hydrolysis reports a contract violation (`contract_violation!`) naming the missing capability and how to enable it: debug builds panic, and release builds log the error and measure the node as zero.
 
 ## Shared contracts: `waterui-backend-core`
 
-`backends/core` holds what Rust backends have in common, so no backend re-implements it:
+`waterui-backend-core` (`backends/core`) holds the infrastructure shared across backends:
 
-| Module | What it shares |
-| --- | --- |
-| `dispatcher` | `ViewDispatcher<T, C, R>`: routes a view to a handler registered for its concrete type |
-| `frame_signals` | `FrameSignals`: the cloneable handle reactive closures use to request a redraw or a refresh pass, which also tracks the structural rebuild generation |
-| `gesture` (feature `gestures`) | gesture recognition state machines fed by pointer phases, so thresholds and timing match everywhere |
-| `input` | the platform-agnostic input vocabulary, such as `TouchPhase` |
-| `scroll` | scroll offset and viewport math, with a handle per scroll view |
-| `overlay` (feature `overlay`) | window-space placement of anchored overlays |
-| `time` | a monotonic clock valid on native and web targets |
-| `log` (feature `log`) | the `WATERUI_LOG` / `RUST_LOG` filter every backend's subscriber shares |
-
-`ViewDispatcher` registers one handler per view type and falls back to `body()` when none is registered:
-
-```rust,ignore
-let mut dispatcher: ViewDispatcher<(), Context, Widget> = ViewDispatcher::new();
-dispatcher.register(|state, ctx, view: Native<TextConfig>, env| build_text(state, ctx, view, env));
-let widget = dispatcher.dispatch(view, &env, ctx);
-```
+| Module | What it provides |
+|--------|------------------|
+| `native_backend` | `NativeBackend`, `Realize`, `catalog` (the component catalog), and `report_unprovided` |
+| `child` | `Child<F>`, `ChildView<B>`, `IntoChild<F>`, and `NativeBackendFamily` for typed child slots |
+| `hooked` | `Hooked<B, H, E>`, the static backend decorator that implements `.hooks(...)` scopes |
+| `dynamic` | `DynamicNode`, the receiver protocol for `Dynamic` views |
+| `frame_signals` | `FrameSignals`, the cloneable handle reactive closures use to request redraws, patches, or structural rebuilds |
+| `gesture` (`gestures` feature) | Platform-agnostic gesture state machines so thresholds, timing, and competition match everywhere |
+| `input` | Shared pointer, touch, and key event types (`TouchPhase`, etc.) |
+| `scroll` | Scroll offset, viewport math, and controller handles |
+| `overlay` (`overlay` feature) | Window-space placement of anchored overlays |
+| `app`, `window`, `task` (`runtime` feature) | Application and window lifecycle contracts (`App`, `Window`, `LastWindowPolicy`) and `task::init_main_thread_runtime` |
+| `offscreen` (`offscreen-session` feature) | `OffscreenSession` contract driven by `waterui-testing` and `water preview` |
+| `time` | Monotonic clock valid across native and `wasm32` targets |
+| `log` (`log` feature) | Shared `WATERUI_LOG` / `RUST_LOG` subscriber filter |
+| `sf_symbol` (`target_vendor = "apple"`) | `SfSymbol`, compile-time absent on non-Apple targets |
 
 ### The main-loop executor rule
 
-Whoever owns the main loop supplies the `LocalExecutor`. Every host has an executor bound to its loop, and that executor is what you hand to `try_init_local_executor`. Handing it `native_executor::NativeExecutor` on a non-Apple target is a mistake: its main-thread polyfill expects the thread that called `start_main_executor`, an entry point that blocks and never returns. A host that owns its loop must not call it. The error is made at install time but panics only at the first `spawn_local`, so check it whenever a new host or test harness is added. `NativeExecutor` remains correct for the global executor, which needs no main-thread affinity.
+Whoever owns the main loop supplies the `LocalExecutor`. Every host binds an executor to its own event loop (Apple's main queue, Android's `Looper` via `eventfd`, Win32's message loop, Linux's Wayland/X11 poll loop, GTK's `glib::idle_add_local_once`, or the headless runner's pump) and passes it to `try_init_local_executor`.
 
-## Support tiers and other backends
+Never pass `native_executor::NativeExecutor` as the local executor on a non-Apple host. Its main-thread polyfill asserts that `spawn_main_local` runs on the thread that called `start_main_executor`, which blocks and never returns; calling it from a host that owns its loop leaves the UI thread unregistered and panics on the first `spawn_local`. Call `task::init_main_thread_runtime` at host startup to install the global executor (`NativeExecutor` by default, or Tokio under the `tokio` feature) and hold the returned `MainThreadContextGuard` on the main thread.
 
-| Tier | Platforms | Meaning |
-| --- | --- | --- |
-| 1 | macOS, iOS, Android | tested on real devices |
-| 2 | Windows, Linux | built and tested in CI, failures fixed promptly; Windows does not support dynamic linking, so development builds link statically |
-| 3 | the GTK, WinUI and TUI backends | experimental |
+## Support tiers and experimental backends
 
-Apple and Hydrolysis are the mainline backends: their integration checks define the release contract. The GTK, WinUI and TUI backends live in their own repositories, have no stability or completeness guarantee, and never block a framework release. ESP32 is not supported. For the platform list from a user's side, see [platforms](../01-getting-started/05-platforms.md).
+| Tier | Platforms / Backends | Policy |
+|------|----------------------|--------|
+| 1 | macOS, iOS, Android (Apple and Hydrolysis) | Tested on real devices; required checks gate every release |
+| 2 | Windows, Linux (Hydrolysis) | Built and tested in CI; failures fixed promptly. Windows links statically in dev builds |
+| 3 | GTK4, WinUI 3, TUI | Experimental, maintained in separate repositories; failures never block framework releases |
+
+The three tier-3 backends live in their own `water-rs` repositories and implement `NativeBackend` just like the mainline backends:
+
+| Crate | Repository | Implementation |
+|-------|------------|----------------|
+| `waterui-gtk` | `water-rs/gtk-backend` | Native GTK4 widgets on Linux, layout via `waterui-layout`, and `GpuView` rendered through `GtkGLArea` with an adopted `wgpu` GL context |
+| `waterui-winui` | `water-rs/winui-backend` | Native WinUI 3 controls on Windows via the Windows App SDK (WinRT bindings generated in `build.rs` with `windows-bindgen`) |
+| `waterui-tui` | `water-rs/tui-backend` | Terminal cell grid rendered with `ratatui` and `crossterm`, quantizing logical points to cells (1pt = 1 column, 8pt = 1 row). Supports Kitty, Sixel, and iTerm2 graphics protocols with half-block fallbacks for GPU surfaces and gradients, plus a `preview` feature (`TuiOffscreenRenderer` on `cherenkov-cpu`) for `water preview --all --backend tui` |
+
+ESP32 is not currently supported. For the full platform support matrix, see [Platforms](../01-getting-started/05-platforms.md).
 
 ## Where to go next
 
-- [Rendering](01-rendering.md) follows a frame from view tree to pixels.
-- [The layout engine](03-layout-engine.md) describes the contract every backend implements.
-- [Library authoring](05-library-authoring.md) covers shipping a component that works on both backends.
+- [How WaterUI renders](01-rendering.md) traces static dispatch, Cherenkov, Filtrate, and offscreen capture.
+- [The layout engine](03-layout-engine.md) details the frozen layout contract every backend implements.
+- [Library authoring](05-library-authoring.md) covers building portable components, plugins, and self-drawn crates.
