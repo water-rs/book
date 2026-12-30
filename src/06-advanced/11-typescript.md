@@ -3,7 +3,7 @@
 > **In this chapter, you will:**
 > - Author a view in TSX over the same component catalog the Rust API uses, and mount it with `tsx!`
 > - Declare a props contract with `#[derive(TsProps)]` and `#[derive(TsType)]`, and map Rust types into TypeScript
-> - Use signals, `<Show>`, `<For>`, `<Box>`, contexts, theme, locale, and catalog localization
+> - Use signals, `<Show>`, `<For>`, `<Suspense>`, `<Box>`, contexts, theme, locale, and catalog localization
 > - Apply modifier attributes in semantic left-to-right order matching Rust modifier chains
 > - Know which JavaScript engine runs on each platform, how tests load bundles, and how `ts-ota` verifies updates
 
@@ -121,6 +121,7 @@ Rust field types project to TypeScript as follows:
 | `BTreeMap<K, V>`, `HashMap<K, V>` (string keys) | `Record<string, V>` |
 | `Binding<T>` | `Signal<T>`, readable and writable |
 | `Computed<T>` | `Accessor<T>`, read-only |
+| `AsyncCallback<A, T>` | `(arg0: A) => Promise<T>` |
 | `Box<dyn Fn(A, B)>`, `Arc<dyn Fn(A, B)>`, `Rc<dyn Fn(A, B)>`, `fn(A, B)` (up to 8 args) | `(arg0: A, arg1: B) => void` |
 | `AnyView` | `View` |
 
@@ -226,7 +227,7 @@ Across the bridge, that prop maps to a Rust `Binding<bool>`, so writes from eith
 
 ## Control flow
 
-Three control-flow components ship with `"waterui"`: `<Show>`, `<For>`, and `<Box>` (a modifier scope covered below). Each branch callback runs in its own reactive scope, disposing its signals and `onCleanup` handlers when the branch unmounts.
+Four control-flow components ship with `"waterui"`: `<Show>`, `<For>`, `<Suspense>`, and `<Box>` (the last two are covered below). Each branch callback runs in its own reactive scope, disposing its signals and `onCleanup` handlers when the branch unmounts.
 
 `<Show>` renders its children while `when` is truthy and `fallback` otherwise. A function child receives an accessor to the current truthy value:
 
@@ -238,7 +239,7 @@ Three control-flow components ship with `"waterui"`: `<Show>`, `<For>`, and `<Bo
 <Show when={selected}>{(item) => <Text>{() => item().name}</Text>}</Show>
 ```
 
-`<For>` performs keyed reconciliation over a list. `each` provides the collection, `by` extracts a stable unique key (defaulting to item identity), and the render child receives `(item, indexAccessor)`:
+`<For>` performs keyed reconciliation over a list. `each` provides the collection, `by` extracts a stable unique key (required unless the items are strings, numbers, bigints, or booleans), and the render child receives `(item, indexAccessor)`:
 
 ```tsx
 <For each={items} by={(item) => item.id}>
@@ -248,7 +249,70 @@ Three control-flow components ship with `"waterui"`: `<Show>`, `<For>`, and `<Bo
 
 Duplicate keys or keys the host cannot represent fail explicitly at mount and panic on later updates instead of mis-rendering rows.
 
-To gate a subtree on asynchronously loaded state, flip a signal from your loading task and drive `<Show>`'s `when` (or its `fallback`) with it — the pending branch unmounts cleanly when the signal flips.
+### `<Suspense>`: waiting for data
+
+The embedded engine has no `fetch` and no timers, so data comes from Rust. Put an `AsyncCallback` in the props: it is an async function on the Rust side and one returning a promise in TypeScript.
+
+```rust
+use waterui::prelude::*;
+use waterui::ts::AsyncCallback;
+
+#[derive(TsType)]
+struct User {
+    name: String,
+}
+
+#[derive(TsProps)]
+struct ProfileProps {
+    user_id: Binding<u32>,
+    load_user: AsyncCallback<u32, User>,
+}
+
+fn profile_props(
+    user_id: Binding<u32>,
+    fetch_user: impl AsyncFn(u32) -> Result<User, waterui::Error> + 'static,
+) -> ProfileProps {
+    ProfileProps {
+        user_id,
+        load_user: AsyncCallback::new(fetch_user),
+    }
+}
+```
+
+`fetch_user` is your application's own async function, such as an HTTP request. It runs on the main thread, so await blocking work from a thread pool rather than doing it inline.
+
+`createResource(source, fetcher)` turns that function into a signal, and `<Suspense>` presents its `fallback` until every resource its children read has a value:
+
+```tsx
+import { Button, Show, Suspense, Text, VStack, createResource } from "waterui";
+import type { Signal } from "waterui";
+
+export interface ProfileProps {
+  userId: Signal<number>;
+  loadUser: (id: number) => Promise<{ name: string }>;
+}
+
+export default function Profile(props: ProfileProps) {
+  const [user, { refetch }] = createResource(props.userId, props.loadUser);
+  return (
+    <Suspense fallback={<Text>Loading…</Text>}>
+      <VStack>
+        <Text>{user()?.name}</Text>
+        <Show when={user.error}>
+          <Button onTap={refetch}>Try again</Button>
+        </Show>
+      </VStack>
+    </Suspense>
+  );
+}
+```
+
+- The fetcher runs for the current source and again whenever the source changes. `undefined`, `null`, and `false` mean there is nothing to fetch yet. A slow answer to an earlier source never replaces a newer one.
+- `user()` is `undefined` until the first value arrives, and the children are built before that, so read it as `user()?.name`. It keeps the last value while a later run is in flight and when one fails.
+- `user.loading` and `user.error` describe the latest run. An `Err` from Rust rejects the promise and becomes `user.error`. A failure also ends the wait, so show it inside the children; one that nothing reads is logged.
+- A boundary reveals its children once. `refetch` keeps them on screen instead of bringing the fallback back.
+- Without a `fallback`, `<Suspense>` shows the platform's loading indicator.
+- Unmounting the module cancels the Rust futures still running.
 
 ### `<Box>`: a modifier scope
 
@@ -376,4 +440,4 @@ Because contract hashes are verified before loading, an over-the-air update can 
 
 ## Next steps
 
-Try defining a small `#[derive(TsProps)]` contract alongside a matching `.tsx` component to see how Rust bindings and callbacks cross the bridge. From there, read [Suspense](03-suspense.md) for the Rust side of async loading or [Testing](../07-tools/03-testing.md) for asserting over mounted view trees.
+Try defining a small `#[derive(TsProps)]` contract alongside a matching `.tsx` component to see how Rust bindings and callbacks cross the bridge. From there, read [Suspense](03-suspense.md) for the same boundary in Rust views or [Testing](../07-tools/03-testing.md) for asserting over mounted view trees.
