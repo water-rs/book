@@ -216,6 +216,40 @@ Select a list's presentation with `.style(ListStyle::...)` on `List`, or scope a
 | `Grouped` | Full-width grouped section bands |
 | `Sidebar` | Compact navigation sidebar chrome with pill selection |
 
+### Swipe actions
+
+`.swipe_actions(edge, actions)` attaches actions a swipe reveals on the `SwipeEdge::Leading` or `SwipeEdge::Trailing` (default) edge of a row — on Apple and Hydrolysis. Build each with `swipe_action(label, handler)` and refine it with `.icon(view)`, `.tint(color)`, `.destructive()`, `.enabled(signal)`, or `.disabled(signal)`; pass a single action, an array or `Vec`, a reactive `Computed<Vec<SwipeAction>>`, or `SwipeActions::new(actions).allows_full_swipe(signal)` to control whether a full swipe fires the first enabled action:
+
+```rust
+use waterui::prelude::*;
+
+#[derive(Clone, PartialEq, Identifiable)]
+struct Email {
+    #[id]
+    id: u64,
+    subject: Str,
+}
+
+fn inbox(emails: BindingList<Email>) -> impl View {
+    List::for_each(emails, |email| {
+        text(email.subject)
+            .swipe_actions(
+                SwipeEdge::Leading,
+                swipe_action("Pin", || {}).tint(Srgb::from_hex("#F59E0B")),
+            )
+            .swipe_actions(
+                SwipeEdge::Trailing,
+                SwipeActions::new([
+                    swipe_action("Archive", || {}),
+                    swipe_action("Delete", || {}).destructive(),
+                ]),
+            )
+    })
+}
+```
+
+Chaining leading and trailing `.swipe_actions(...)` combines both edges on the same row; `Row::swipe_actions` does the same for a static `row(...)` inside `List::content`. Custom trailing actions replace the built-in swipe-to-delete on that row, while leading actions leave it intact. Enabled actions also surface as accessibility custom actions on the row.
+
 ## Selection
 
 Selection lives on the list and stores your own value type (`T: Ord + Clone`), never raw row indices. Call `.selection(&Binding<Option<T>>)` for single selection or `.multi_selection(&Binding<BTreeSet<T>>)` for multi-selection (at most one mode per list; a later call replaces an earlier one).
@@ -341,7 +375,7 @@ fn scrolled_content(body: impl View) -> impl View {
 
 ## Virtualized stacks without list chrome
 
-When you want lazy scrolling without list selection, editing, or section chrome, put `VStack::for_each` or `HStack::for_each` inside a matching `ScrollView` (`scroll` or `scroll_horizontal`). The stack virtualizes along the scroll axis and keeps standard stack modifiers like `.spacing(...)` and `.leading()`. Chain `.eager()` if you want every child materialized up front:
+When you want lazy scrolling without list selection, editing, or section chrome, put `VStack::for_each` or `HStack::for_each` inside a matching `ScrollView` (`scroll` or `scroll_horizontal`). The stack virtualizes along the scroll axis and keeps standard stack modifiers like `.spacing(...)` and `.leading()`. `Grid::for_each` virtualizes by row inside a vertical `scroll(..)` or `scroll_both(..)` the same way (see [the layout chapter](02-layout.md#grid)). Chain `.eager()` if you want every child materialized up front:
 
 ```rust
 use waterui::prelude::*;

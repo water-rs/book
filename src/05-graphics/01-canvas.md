@@ -419,6 +419,37 @@ fn interactive_pad() -> impl View {
 
 `Canvas::on_input` receives `&SurfaceInputEvent` in canvas-local logical points. Return `SurfaceInputHandling::Handled` to consume platform shortcuts (such as `Cmd+W` on macOS) instead of letting the host menu process them, or return `()` / `SurfaceInputHandling::Ignored` to keep default platform dispatch. `Canvas::on_ime_caret` returns `Option<Rect>` in canvas-local points so the host positions IME candidate panels beside your text caret. See the [Input section of GPU content](02-gpu-surface.md#input) for the full list of `SurfaceInputEvent` variants.
 
+`Canvas::on_cursor_style(query)` answers which pointer cursor style the canvas wants while the pointer hovers it. The Apple backend honors it on macOS; Hydrolysis honors it on every host with a pointer. Like the caret query, it needs `.on_input`: a canvas that takes no input is never asked. The query returns `Option<CursorStyle>` (`waterui::cursor::CursorStyle`, the same styles `.cursor(style)` accepts) — `None` defers to the surroundings. It re-runs as input arrives, so it can track pointer position and modifier state captured in `.on_input`:
+
+```rust
+use waterui::canvas::Canvas;
+use waterui::cursor::CursorStyle;
+use waterui::graphics::input::{SurfaceInputEvent, SurfaceInputHandling};
+use waterui::layout::Size;
+use waterui::prelude::*;
+
+fn link_region() -> impl View {
+    let hovered = Binding::bool(false);
+
+    Canvas::new(|_cx| {})
+        .intrinsic_size(Size::new(120.0, 40.0))
+        .on_input({
+            let hovered = hovered.clone();
+            move |event| {
+                if let SurfaceInputEvent::PointerMove { position } = event {
+                    hovered.set(position.x <= 80.0);
+                }
+                SurfaceInputHandling::Ignored
+            }
+        })
+        .on_cursor_style(move || {
+            hovered
+                .snapshot()
+                .then_some(CursorStyle::PointingHand)
+        })
+}
+```
+
 ## Size, layout, and accessibility
 
 Without `intrinsic_size`, a `Canvas` stretches on both axes and fills whatever box layout gives it. `cx.size()` returns that box as a `Computed<Size>`. Because the closure runs at mount before the first layout pass, `cx.size()` reads zero initially and updates as soon as layout places the view.

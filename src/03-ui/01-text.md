@@ -34,7 +34,7 @@ fn greeting(name: &Binding<String>) -> impl View {
 }
 ```
 
-`Text` sizes itself to its content and claims no extra space inside a stack. When a parent constrains its width, it wraps across lines. To cap the line count, call `.line_limit(...)` with a `NonZeroUsize`, an `Option<NonZeroUsize>`, or a reactive signal of `Option<NonZeroUsize>`. Text past the limit truncates at the last visible line, and passing `None::<NonZeroUsize>` lifts the cap:
+`Text` sizes itself to its content and claims no extra space inside a stack. When a parent constrains its width, it wraps across lines. To cap the line count, call `.line_limit(...)` with a plain count like `.line_limit(1)`, a `NonZeroUsize`, or a reactive signal of `Option<NonZeroUsize>` that toggles the cap in place. A zero or negative count panics when the limit is read. Text past the limit truncates at the last visible line, and `.unlimited_lines()` lifts the cap:
 
 ```rust
 use std::num::NonZeroUsize;
@@ -485,7 +485,7 @@ The copy button writes to the system clipboard on Windows, Linux, macOS, iOS, An
 | `.selectable(sig)` / `view.text_selectable(sig)` | Opt in to read-only selection and copy on a leaf or subtree |
 | `.color(c)` / `.background_color(c)` | Text foreground / background (accept signals) |
 | `.text_align(a)` | Paragraph alignment for multi-line text |
-| `.line_limit(opt_n)` | Cap lines (`None` removes the cap; accepts signals) |
+| `.line_limit(n)` / `.unlimited_lines()` | Cap lines (plain count, `NonZeroUsize`, or a signal; `unlimited_lines()` lifts the cap) |
 | `code(lang, src)` | Native-backed highlighted code block (`highlight` feature) |
 | `RichText`, `include_markdown!`, `flow_markdown` | Inline, block, and streaming Markdown (`flow-markdown` feature) |
 | `waterui::math::view::Math` | Standalone LaTeX formula rendering (`math` feature; `markdown-math` for Markdown) |

@@ -482,7 +482,11 @@ fn icon_only_button_keeps_its_name(app: &mut SemanticApp) {
 ```
 
 If a control cannot be found by role and label, treat that as a bug in the
-control rather than weakening the test. Before shipping, also walk through your
+control rather than weakening the test. The inspector's Audit pane checks the
+live tree the same way — run `water inspector` against a debug build and it
+flags nodes missing a role or label, hit targets below the platform minimum,
+and duplicate sibling labels ([Inspector](../07-tools/05-inspector.md#audit)).
+Before shipping, also walk through your
 app with VoiceOver or TalkBack enabled: automated queries verify tree
 structure, while real screen-reader testing catches focus order and verbosity
 issues.

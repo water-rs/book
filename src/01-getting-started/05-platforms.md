@@ -25,7 +25,7 @@ override, a `Toggle` is a checkbox `NSButton` on macOS and a `UISwitch` on iOS.
 Hydrolysis (`hydrolysis`) is self-drawn. It lays out the view tree and renders
 every widget itself through Cherenkov (WaterUI's 2D engine) or, on Android when
 selected, through Android HWUI `RenderNode` display lists. Hydrolysis is the
-backend for Android, Windows, and the web, and an option on Linux, macOS, and
+backend for Android, Windows, Linux, and the web, and an option on macOS and
 iOS.
 
 In both cases, component semantics and APIs are defined once in Rust while the
@@ -56,7 +56,7 @@ Platform limits and deployment floors:
 | macOS | `apple` (AppKit) | `hydrolysis` |
 | iOS and iOS simulator | `apple` (UIKit) | `hydrolysis` (UIKit host; no preview) |
 | Android | `hydrolysis` | none |
-| Linux | `gtk4` (experimental) | `hydrolysis` |
+| Linux | `hydrolysis` | `gtk4` (experimental) |
 | Windows | `hydrolysis` | `winui` (experimental) |
 | Web | `hydrolysis` (WASM + WebGPU) | none |
 
@@ -67,10 +67,10 @@ Hydrolysis draws every component itself.
 The GTK4 (`waterui-gtk`), WinUI (`waterui-winui`), and TUI (`waterui-tui`)
 backends are experimental. They live in separate repositories
 (`water-rs/gtk-backend`, `water-rs/winui-backend`, `water-rs/tui-backend`),
-carry no stability guarantee, and never block a mainline release. On Linux, the
-CLI still defaults undeclared projects to `gtk4` and asks for confirmation
-(`-y`); declare `hydrolysis` in `Water.toml` to use the mainline renderer
-without passing `--backend hydrolysis` every time.
+carry no stability guarantee, and never block a mainline release. Selecting one
+asks for confirmation (`-y` skips the prompt); declare
+`[platforms.linux] backend = "gtk4"` in `Water.toml` to use GTK4 without
+passing `--backend gtk4` every time.
 
 ## Choose a backend in Water.toml
 
@@ -109,6 +109,12 @@ On Android, Hydrolysis supports three painters:
 | `gpu` (default) | Cherenkov GPU into a `SurfaceView` (`HydrolysisGpuBand`) | API 33 (painter floor 26, raised to framework floor 33) |
 | `cpu` | Cherenkov CPU RGBA8 frames through `ANativeWindow` (`HydrolysisCpuBand`) | API 33 (painter floor 26, raised to framework floor 33) |
 | `hwui` | Android `RenderNode` display lists through the host view hierarchy | API 34 (`Canvas.drawMesh`) |
+
+Within-window `Material` backgrounds (`Regular`, `Thick`, `UltraThick`) render
+on the `hwui` painter through quarter-resolution `RenderNode` backdrop
+captures; custom WGSL `ChromeMaterial` backdrops — what `hydrolysis-glass` uses
+— have no HWUI pipeline and fail as a contract violation, so glass materials
+need the `gpu` or `cpu` painter.
 
 Set the project default in `Water.toml`:
 

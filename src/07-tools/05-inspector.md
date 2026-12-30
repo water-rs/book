@@ -5,7 +5,7 @@
 > - Understand how the `inspector` and `inspector-signals` features work, why `wasm32` excludes them, and what a debug build binds
 > - Attach the inspector desktop app to a running debug build with `water inspector`
 > - Reach remote macOS, Linux, Windows, iOS, and Android endpoints using `--platform`, `--target`, `--device`, and `WATERUI_INSPECTOR_TOKEN`
-> - Read the six inspector sections: overview, frames, tree, tasks, logs, and signals
+> - Read the seven inspector sections: overview, frames, tree, audit, tasks, logs, and signals
 > - Wire the inspector recorders and probes into a custom backend
 
 `water preview` shows what a single view looks like, but it cannot explain why a live frame took 40 ms, which future stalled the main thread, or which `Binding` triggered a subtree update. The inspector handles live diagnostics. It is a standalone WaterUI desktop app built and launched by `water inspector` that connects over TCP to an endpoint compiled into your running app and streams live telemetry.
@@ -132,13 +132,14 @@ On iOS and Android, the app cannot launch a desktop inspector window on the phon
 
 ## What the inspector shows
 
-The inspector window has six sidebar sections. During the handshake, the app advertises which channels its build supports so unsupported channels appear disabled rather than waiting forever.
+The inspector window has seven sidebar sections. During the handshake, the app advertises which channels its build supports so unsupported channels appear disabled rather than waiting forever.
 
 | Section | Channel | Producer |
 |---------|---------|----------|
 | Overview | none | Connection status, target summary, and channel toggles |
 | Frames | `frames` | Rendering backend via `FrameRecorder` |
 | Tree | `tree` | Rendering backend via `TreeRecorder` |
+| Audit | none — derived in the inspector from the `tree` snapshot | Accessibility audit rules over the live tree |
 | Tasks | `tasks` | Main-thread `TaskProbe` on the monitored local executor |
 | Logs | `logs` | `InspectorLayer` attached to `tracing_subscriber` |
 | Signals | `signals` | Reactive-graph `SignalBridge` (requires `inspector-signals`) |
@@ -156,11 +157,17 @@ Neither bundled backend calls `InspectorRuntime::observe_signals` automatically 
 
 ### Frames
 
-Each sample records the frame kind (`idle` when no work occurred, `refresh` when the retained tree patched, laid out, and encoded), phase durations (layout, encode, present, and total wall time), the frame budget derived from display refresh rate, composited layer count, and deepest clip nesting. Reporting idle frames is intentional: confirming the renderer did nothing is often the answer to a battery or scrolling question.
+Each sample records the frame kind (`idle` when no work occurred, `refresh` when the retained tree patched, laid out, and encoded), phase durations (layout, encode, present, and total wall time), the frame budget derived from display refresh rate, composited layer count, and deepest clip nesting. On backends that attribute layout work, a sample also carries `view_costs` — a per-view breakdown of `measure_calls`, `layout_calls`, exclusive `self_us`, and inclusive `total_us` — which the pane ranks under "Layout cost by view". Recent frames stay selectable in a history list so you can inspect an earlier spike; a "Follow latest" button returns to the live stream. Reporting idle frames is intentional: confirming the renderer did nothing is often the answer to a battery or scrolling question.
 
 ### Tree
 
 Displays the live accessibility tree with each node's role, label, value, window-coordinate bounds, state flags (enabled, selected, checked, expanded, hidden), and children. The first snapshot after subscribing sends the full tree; subsequent updates stream incremental deltas of changed and removed nodes, sending nothing when the tree is unchanged. This is the exact tree exercised by [`waterui-testing`](03-testing.md) and screen readers ([Accessibility](../06-advanced/05-accessibility.md)).
+
+Selecting a row sends a `Highlight` message to the target, which outlines that node in the running app — a highlight layer on Apple, a blue border on Hydrolysis — so you can connect a tree entry to the pixel it describes. A "Clear highlight" button removes the outline, and the highlight clears on its own when the last inspector disconnects.
+
+### Audit
+
+Runs accessibility audit rules over the same tree snapshot — no extra channel — and lists findings with a severity: a node missing a role or missing an accessible label is an error; a hit target below the platform minimum or a label duplicated by a sibling is a warning. The minimums are 24 pt on desktop (WCAG 2.2 AA success criterion 2.5.8), 44 pt on iOS (Human Interface Guidelines), and 48 pt on Android (Material 3). Selecting a finding reveals that node in the tree.
 
 ### Tasks
 
@@ -169,6 +176,8 @@ Aggregates main-thread executor occupancy inside the target process over the con
 ### Logs
 
 Streams structured `tracing` events (level, target, message, source file/line, and fields) matching what `water run --logs debug` prints in the terminal whenever the backend installs `InspectorRuntime::tracing_layer`.
+
+The filter bar accepts free text and `key=value` predicates over structured fields — `node=42`, `signal=7`, `task="FramePump"` — with quoted strings allowed; predicates and text terms combine, and an event passes when all of them match. Rows render their structured fields under the message, and an event carrying `node=<id>` shows a "node #N" button that reveals the node in the Tree pane. Events emitted inside a span inherit the span's fields, so the runtime helpers `node_span`, `signal_span`, and `task_span` (which attach the canonical `node` / `signal` / `task` fields) correlate log output with tree nodes, reactive signals, and executor tasks.
 
 ### Signals
 
@@ -212,7 +221,9 @@ fn start(mut environment: Environment) {
 
 `task_probe` returns an `Arc<TaskProbe>`, which implements `waterui::task::RuntimeProbe` for `waterui::task::monitored_local_executor_with_probes`. `observe_signals` must run on the UI thread because the reactive graph is thread-confined, and observation stops as soon as the returned `ObserverScope` drops.
 
-`inspector::install(&mut environment, inspector)` inserts `FrameRecorder`, `TreeRecorder`, and `InspectorRuntime` into the `Environment` (doing nothing when passed `None`). Inside your renderer, fetch them with `environment.get::<FrameRecorder>()` and `environment.get::<TreeRecorder>()`. Both expose `is_active()` as a single relaxed atomic load so you can skip recording work when nobody is watching. `FrameRecorder::record` accepts a `FrameSample`, and `TreeRecorder::record_snapshot(root, focus, nodes)` computes incremental tree deltas automatically. Protocol types are re-exported under `waterui::inspector::protocol`.
+`inspector::install(&mut environment, inspector)` inserts `FrameRecorder`, `TreeRecorder`, and `InspectorRuntime` into the `Environment` (doing nothing when passed `None`). Inside your renderer, fetch them with `environment.get::<FrameRecorder>()` and `environment.get::<TreeRecorder>()`. Both expose `is_active()` as a single relaxed atomic load so you can skip recording work when nobody is watching. `FrameRecorder::record` accepts a `FrameSample` (populate `view_costs` with `ViewLayoutCost` entries when your layout pass can attribute work to views), and `TreeRecorder::record_snapshot(root, focus, nodes)` computes incremental tree deltas automatically. Protocol types are re-exported under `waterui::inspector::protocol`.
+
+For the tree-selection highlight, call `inspector.on_highlight(callback)` once to receive `Option<NodeId>` updates (or poll `highlighted_node()`, which `set_highlighted_node` also writes) and draw the selection overlay yourself — `NodeId` is the same id your `TreeRecorder` snapshots emit. In `tracing` instrumentation, attach the canonical field keys with `waterui::inspector::node_span`, `signal_span`, and `task_span` so the Logs pane can filter and cross-link your events.
 
 ## Where to go next
 

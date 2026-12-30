@@ -729,9 +729,9 @@ Every method of `ViewExt` (`waterui/src/view.rs`) and `FilterViewExt` (`waterui/
 | Category | Modifiers |
 |----------|-----------|
 | Layout | `padding`, `padding_with`, `padding_horizontal`, `padding_vertical`, `padding_on`, `width`, `height`, `ideal_width`, `ideal_height`, `size`, `min_width`, `max_width`, `min_height`, `max_height`, `min_size`, `max_size`, `alignment`, `horizontal_alignment_guide`, `vertical_alignment_guide`, `aspect_ratio`, `layout_priority`, `report_size`, `ignore_safe_area` |
-| List layout (`list`, default) | `list_style`, `list_min_row_height`, `list_row_deletable`, `list_row_insets` |
+| List layout (`list`, default) | `list_style`, `list_min_row_height`, `list_row_deletable`, `list_row_insets`, `swipe_actions` |
 | Visual | `background`, `material_group`, `foreground`, `font`, `muted`, `tint`, `control_size`, `icon_size`, `text_selectable`, `opacity`, `visible`, `overlay`, `shadow`, `border`, `border_with`, `border_shape`, `clip`, `mask`, `floating`, `dynamic_range`, `transition`, `frame_rate` |
-| Control styles | `button_style`, `toggle_style` (`toggle`, default), `picker_style` (`picker`, default) |
+| Control styles | `button_style`, `toggle_style` (`toggle`, default), `picker_style` (`picker`, default), `text_field_style` (`text-field`, default) |
 | Transform | `scale`, `scale_xy`, `scale_from`, `scale_xy_from`, `rotation`, `rotation_from`, `offset` |
 | Interaction | `on_tap`, `on_long_press`, `gesture`, `hittable`, `window_drag_region`, `disabled`, `selected`, `interaction_state`, `state` |
 | Feedback | `cursor`, `tooltip`, `badge`, `sensory_feedback` (`haptics` feature) |

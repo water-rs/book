@@ -364,7 +364,9 @@ standard pointers (`PointingHand`, `IBeam`, `Crosshair`, `NotAllowed`, `Wait`,
 arrows (`ResizeLeft`, `ResizeRight`, `ResizeUp`, `ResizeDown`,
 `ResizeLeftRight`, `ResizeUpDown`), and `Hidden` (which hides the pointer inside
 the view for fullscreen video or custom drawing reticles). Styles unavailable on
-a given platform fall back to the default arrow.
+a given platform fall back to the default arrow. On iPadOS, Hydrolysis maps any
+non-text, non-arrow style (such as `PointingHand`) to a `UIPointerEffect` hover
+highlight over the view's bounds.
 
 ## Reactive pressed and focus visuals
 

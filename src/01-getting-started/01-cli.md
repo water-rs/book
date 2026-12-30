@@ -76,7 +76,10 @@ covered in [Project structure and Water.toml](04-project-structure.md).
 same `--bundle-id`, `--channel`, `--waterui-path`, and `--framework-manifest`
 flags. With `--web new` it scaffolds a Vite frontend into `web/`; with
 `--web <path>` it adopts an existing web project, either copied into `web/` or
-referenced in place (`--web-mode copy|reference`).
+referenced in place (`--web-mode copy|reference`). The package manager is
+inferred from that project's lockfile (`bun.lock`, `pnpm-lock.yaml`,
+`yarn.lock`, or `package-lock.json`), defaulting to `bun`; pass
+`--package-manager` to override it.
 
 ## Framework channels
 
@@ -111,7 +114,7 @@ water channel dev --rev <SHA> # pin dev to an exact commit
 water run                                   # host platform
 water run --platform ios                    # iPhone or iOS Simulator
 water run --platform android --device <ID>
-water run --platform linux --backend hydrolysis
+water run --platform linux --backend gtk4 -y # experimental GTK4 backend
 water run --backend hydrolysis --theme glass
 water build --platform macos --release
 water package --platform android --arch arm64 --distribution
@@ -126,9 +129,9 @@ platforms (`macos`, `linux`, `windows`) always mean the current host OS, so
 running `--platform linux` on macOS is an error.
 
 Without `--backend` or a `[platforms.<platform>]` entry in `Water.toml`, Apple
-platforms use `apple`; Android, Windows, and the web use `hydrolysis`; and
-Linux defaults to the experimental `gtk4` backend, which is why the example
-above passes `--backend hydrolysis`. See
+platforms use `apple` and Android, Windows, Linux, and the web use
+`hydrolysis`. The experimental `gtk4` backend is opt-in on Linux, which is why
+the example above confirms the prompt with `-y`. See
 [Platforms and backends](05-platforms.md) for the full matrix.
 
 Flags shared across `run`, `build`, and `package`:
@@ -155,7 +158,9 @@ Flags shared across `run`, `build`, and `package`:
 | `--env <NAME>` | Forward a named variable from your shell environment into the app. Repeatable; takes a variable name, never `NAME=VALUE`. |
 | `--profiling` | Release optimization with debug symbols kept for a profiler. |
 | `--no-dev-server` | Skip the Vite dev server for `include_web!` mounts and render the staged bundle instead. |
+| `--artifact <PATH>` | Launch a prebuilt artifact instead of building: a macOS or iOS `.app` bundle, an Android `.apk` (an `.aab` cannot be installed directly), or a standalone executable. Nothing compiles, so `--path` and the build flags (`--backend`, `--features`, `--release`, `--painter`, `--yes`, and friends) are rejected; `--platform` disambiguates, and `--device` applies to iOS and Android only. Apple bundle artifacts run on macOS only. |
 | `--tui` | Run in the current terminal with the experimental TUI backend. |
+| `-- <ARGS>` | Anything after a literal `--` is passed to the app as launch arguments (rejected on Android). |
 
 `water run` stays attached while the app runs and streams its logs. If
 `water run` exits on its own, the app crashed; check the tail of the log output.
@@ -194,7 +199,9 @@ water preview test --all --code-file checks.rs
 expression via `--expr`) to a PNG without launching the full app. By default it
 writes `preview.png` at `375x667` (`-f, --frame`) and `2.0` scale (`--scale`),
 and accepts `--color-scheme light|dark`, `--theme material3|glass` (Hydrolysis
-only), `--hdr`, `--content-timeout`, `--scenario`, and `--video` / `--fps`.
+only), `--locale <BCP47>` and `--safe-area <INSETS>` to render under a
+different locale or window inset, plus `--hdr`, `--content-timeout`,
+`--scenario`, and `--video` / `--fps`.
 Passing `--all` discovers every `#[preview]` in the crate and renders both light
 and dark appearances into `--output-dir`, optionally comparing against a
 `--reference` backend with FLIP tolerances. `water preview test` runs semantic
@@ -213,8 +220,11 @@ water mcp                  # serve the app to an agent over MCP
   takes `--samples`, `--warmups`, `--repetitions`, `--format human|json|html`,
   `--output`, `--gha`, and `--max-*` caps (`--max-p95-us`, `--max-mean-us`,
   `--max-rebuild-ratio`, `--max-scene-layers`, `--max-gpu-surface-layers`,
-  `--max-clip-layers`) that tighten a benchmark's budgets. See
-  [Frame benchmarks](../07-tools/04-benchmarks.md).
+  `--max-clip-layers`) that tighten a benchmark's budgets. With
+  `--build-artifact <PATH>` it packages the benchmarks into a portable zip
+  archive instead of running them, and `--artifact <PATH>` runs that archive
+  (or an extracted copy) on a machine without Cargo, nextest, or your sources.
+  See [Frame benchmarks](../07-tools/04-benchmarks.md).
 - `water inspector` attaches to a debug build running on this machine, or to a
   remote target with `--platform` and `--target host:port`. See
   [The inspector](../07-tools/05-inspector.md).
@@ -222,6 +232,21 @@ water mcp                  # serve the app to an agent over MCP
   `--scale` (default `2.0`), and `--offline`. It cannot be combined with
   `--json` because stdout carries the MCP protocol. See
   [Driving your app from an agent](../07-tools/06-mcp.md).
+
+## TypeScript views and agent skills
+
+- `water ota keygen` writes an Ed25519 `[ota]` signing configuration into
+  `Water.toml`, and `water ota publish` verifies and signs a TypeScript view
+  bundle for over-the-air updates. See
+  [TypeScript views](../06-advanced/11-typescript.md).
+- `water components` prints the component and modifier catalog your app
+  exports to TypeScript views (`--json` for a machine-readable dump). See
+  [TypeScript views](../06-advanced/11-typescript.md).
+- `water skill` installs or refreshes `.claude/skills/waterui/` from your
+  project's resolved framework revision and restores a missing `.mcp.json`.
+  Refreshing replaces the directory's contents, so keep customizations out of
+  it; `water create` installs the initial copy. See
+  [Project structure](04-project-structure.md).
 
 ## Devices
 
@@ -263,8 +288,8 @@ automatically for prebuilt and copy-on-write local compilation caching. Set
 
 `--json` is a global flag accepted before or after any subcommand (except
 `water mcp`). Status, warning, and error lines become newline-delimited JSON
-objects on stdout, and `devices`, `device`, and `doctor` emit structured JSON
-records:
+objects on stdout, and `devices`, `device`, `doctor`, `components`, and `ota`
+emit structured JSON records:
 
 ```bash
 water --json devices

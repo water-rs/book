@@ -24,6 +24,8 @@ my-app/
   .cargo/config.toml  # Apple deployment-target variables kept in sync by the CLI
   .gitignore
   .mcp.json           # lets MCP clients find `water mcp` (see the MCP chapter)
+  .claude/
+    skills/waterui/   # agent skill matching the project's framework revision
   assets/
     README.md         # keeps the directory tracked until you add assets
     Icon.svg          # single root-level Icon.* for every platform icon
@@ -38,9 +40,13 @@ my-app/
 `Launch.svg`, `i18n/`, and `web/` unless you pass `--template web`). Projects
 on a release channel also get `Cargo.lock` and `Water.lock` pinned to that
 channel. The CLI creates `.mcp.json` only if none exists, so you own it
-afterward. In `.cargo/config.toml`, the CLI manages only the Apple
-`*_DEPLOYMENT_TARGET` entries and leaves the rest of your Cargo configuration
-intact.
+afterward. It also installs `.claude/skills/waterui/`, the WaterUI agent skill
+matching the framework revision the project resolves to, so coding agents get
+documentation for exactly your version. `water skill` re-installs or refreshes
+that directory (replacing its contents — keep your own edits out of it) and
+restores a missing `.mcp.json`. In `.cargo/config.toml`, the CLI manages only
+the Apple `*_DEPLOYMENT_TARGET` entries and leaves the rest of your Cargo
+configuration intact.
 
 Generated native host projects live under `~/.water/build_cache`, not in your
 project tree. The CLI renders them from templates when a command needs them and
@@ -238,7 +244,7 @@ default:
 | macOS | `apple` | `hydrolysis` |
 | iOS, iOS simulator | `apple` | `hydrolysis` (UIKit host; no preview) |
 | Android | `hydrolysis` | none |
-| Linux | `gtk4` (experimental) | `hydrolysis` |
+| Linux | `hydrolysis` | `gtk4` (experimental) |
 | Windows | `hydrolysis` | `winui` (experimental) |
 | Web | `hydrolysis` | none |
 
@@ -475,6 +481,23 @@ cast_receiver_app_id = "CC1AD845"
 The CLI places each value where the platform expects it: `google-services.json`
 in the Android module, merchant IDs in the Apple Pay entitlement, and the Cast
 receiver ID as an Android string resource.
+
+### `[ota]`
+
+```toml
+[ota]
+public_key = "<64 hex chars>"
+manifest_url = "<URL of the signed manifest.json>"
+```
+
+`[ota]` configures over-the-air updates for TypeScript views (`ts`/`ts-ota`
+features). `public_key` is the hex-encoded Ed25519 verifying key embedded into
+builds so the runtime accepts only bundles signed with the matching private
+key; `manifest_url` is the endpoint the runtime client polls for signed
+manifests. `water ota keygen` generates the keypair, writes this table for you
+(`--manifest-url` sets the URL), and stores the private key under `~/.water/`
+rather than in `Water.toml`. See
+[TypeScript views](../06-advanced/11-typescript.md).
 
 ## Where to go next
 

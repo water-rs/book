@@ -318,7 +318,7 @@ See [the gradients chapter](../05-graphics/06-gradients.md) for radial, angular,
 
 ### `Material`
 
-`Material` has five levels: `UltraThin`, `Thin`, `Regular` (default), `Thick`, and `UltraThick`. `Regular`, `Thick`, and `UltraThick` blur the window's own content behind the view, clipped to the view's shape. `UltraThin` and `Thin` blend what lies *behind the window*: Apple backends realize them on views as well (behind-window on macOS, in-window on iOS), whereas Hydrolysis supports `UltraThin` and `Thin` only on `Window::background(...)` (see [the windows chapter](08-windows.md)) and panics if used on an interior view.
+`Material` has five levels: `UltraThin`, `Thin`, `Regular` (default), `Thick`, and `UltraThick`. `Regular`, `Thick`, and `UltraThick` blur the window's own content behind the view, clipped to the view's shape — including on Android's `hwui` painter, where they lower to quarter-resolution `RenderNode` backdrop captures. `UltraThin` and `Thin` blend what lies *behind the window*: Apple backends realize them on views as well (behind-window on macOS, in-window on iOS), whereas Hydrolysis supports `UltraThin` and `Thin` only on `Window::background(...)` (see [the windows chapter](08-windows.md)) and panics if used on an interior view. Custom WGSL `ChromeMaterial` backdrops — what `hydrolysis-glass` uses — have no `hwui` pipeline; requesting one on that painter is a contract violation.
 
 ### `Glass` and `GlassStyle`
 

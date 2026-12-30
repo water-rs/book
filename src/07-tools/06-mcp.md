@@ -49,7 +49,7 @@ The headless app prefers a hardware GPU and falls back to a software Vulkan adap
 }
 ```
 
-`water` never overwrites an existing `.mcp.json`. Because clients typically launch from the project root, no `--path` flag is needed; add `--viewport` or `--scale` to `args` if you want a non-default canvas.
+`water` never overwrites an existing `.mcp.json`. Running `water skill --path path/to/app` refreshes the project's `.claude/skills/waterui/` and also restores a missing `.mcp.json` using this same registration — point it at the app directory itself, not a workspace root, since only an app gets the MCP registration. Because clients typically launch from the project root, no `--path` flag is needed; add `--viewport` or `--scale` to `args` if you want a non-default canvas.
 
 For Codex, add the equivalent entry to `~/.codex/config.toml`:
 
@@ -167,7 +167,7 @@ Setting `inverted: true` forbids that condition, so the wait fails immediately w
 
 ### Seeing the screen and calling `preview`
 
-`screenshot` captures the live app's current frame as PNG image content (advancing the virtual clock by one frame). Use it when layout, clipping, contrast, or visual polish matters; rely on the accessibility tree for state and content assertions.
+`screenshot` captures the live app's current frame as PNG image content (advancing the virtual clock by one frame). The image expands to the union of the main window and any open popup windows, so an open context menu or popup that overflows the window still appears. Use it when layout, clipping, contrast, or visual polish matters; rely on the accessibility tree for state and content assertions.
 
 To inspect an isolated component without driving the full app, call `preview`. Because `water mcp` serves `preview` directly from the CLI process rather than the child app, it can run even before the app finishes starting (concurrent Cargo builds still serialize on Cargo's lock). `preview` renders the PNG into the project's managed build cache and returns it directly as `image/png` image content. Its arguments match `water preview` ([Previews](01-preview.md)):
 
@@ -179,6 +179,8 @@ To inspect an isolated component without driving the full app, call `preview`. B
 | `backend` | from `Water.toml` or platform | Any backend declared in `[package.metadata.waterui.preview-backends]` (`apple`, `hydrolysis`, `gtk4`, `winui`, `tui`) |
 | `theme` | `material3` | Hydrolysis style (`material3` or `glass`) |
 | `color_scheme` | host default | `light` or `dark` |
+| `locale` | host locale | BCP 47 tag (`en-US`, `ar`, `ja-JP`) |
+| `safe_area` | host safe area | Edge insets: `all`, `vertical,horizontal`, or `top,leading,bottom,trailing` in logical points |
 | `scale` | `2.0` | Display scale factor |
 | `platform` | host OS | `ios`, `macos`, `android`, `linux`, or `windows` |
 | `device` | remembered or picked | Android serial or AVD name (only with `platform: "android"`) |

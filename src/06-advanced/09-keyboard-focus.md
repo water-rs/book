@@ -354,9 +354,9 @@ fn verification_code() -> impl View {
 
 Return-key behavior follows the field's line limit. Fields are single-line by
 default (`line_limit` of 1): Return triggers `.on_submit(...)` if set, and
-bubbles to key handlers otherwise. Calling `.line_limit(NonZeroUsize)` caps a
+bubbles to key handlers otherwise. Calling `.line_limit(n)` caps a
 multi-line field while still honoring `.on_submit(...)`. Calling
-`.disable_line_limit()` makes Return insert a newline instead of submitting.
+`.unlimited_lines()` makes Return insert a newline instead of submitting.
 
 ### Input methods (IME)
 

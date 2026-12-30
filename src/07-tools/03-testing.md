@@ -4,7 +4,7 @@
 >
 > - Write a `#[waterui::test]` that mounts a view and drives it through the accessibility tree
 > - Query elements, run semantic actions, and wait on conditions with frame or wall-clock budgets
-> - Mount a rendered, styled session (`OffscreenApp`) for pointer gestures, animation sampling, FLIP perceptual diffs, and HTML gallery reports
+> - Mount a rendered, styled session (`OffscreenApp`) for pointer gestures, animation sampling, FLIP perceptual diffs, golden baselines, and HTML gallery reports
 > - Catch silent reactivity, i18n, layout, and accessibility bugs at compile time with `waterui-lints`
 > - Run the suite with `cargo nextest`
 
@@ -18,8 +18,8 @@ Add `waterui-testing` to the crate that owns the views:
 
 ```toml
 [dev-dependencies]
-waterui-testing = "0.6"   # match your `waterui` release line
-hydrolysis-m3 = "0.4"     # only for styled or offscreen-rendered tests (or `hydrolysis-glass`)
+waterui-testing = "0.7"   # the release line paired with `waterui` 0.6
+hydrolysis-m3 = "0.5"     # only for styled or offscreen-rendered tests (or `hydrolysis-glass`)
 ```
 
 A style-free semantic test needs no style package. The `#[waterui::test]` macro resolves `waterui-testing` from your `Cargo.toml` (including renamed keys) and produces a compile error naming the crate if it is missing.
@@ -116,7 +116,7 @@ fn settings_row(enabled: &Binding<bool>) -> impl View {
 }
 ```
 
-A resolved `ElementRef` holds a snapshot of its node. `element.node()` returns a `NodeSnapshot` with `role()`, text accessors (`label()`, `identifier()`, `value()`, `placeholder()`), state accessors (`enabled()`, `checked()`, `expanded()`), and `children()`:
+A resolved `ElementRef` holds a snapshot of its node. `element.node()` returns a `NodeSnapshot` with `role()`, text accessors (`label()`, `identifier()`, `value()`, `placeholder()`), state accessors (`enabled()`, `checked()`, `expanded()`), scroll probes (`supports_scroll_down()`, `supports_scroll_up()`, `supports_scroll_left()`, `supports_scroll_right()`, `supports_scroll_into_view()`), and `children()`:
 
 ```rust
 use waterui::prelude::*;
@@ -168,7 +168,8 @@ fn typing_updates_the_summary(app: &mut SemanticApp) {
 | `.focus()` | Focus |
 | `.set_text("..")` | Replace text field contents |
 | `.increment()` / `.decrement()` | Step a stepper or slider |
-| `.scroll_down()` | Scroll |
+| `.scroll_down()` / `.scroll_up()` / `.scroll_left()` / `.scroll_right()` | Scroll a scrollable container along one axis |
+| `.scroll_into_view()` | Scroll enclosing containers until the element is visible |
 | `.expand()` / `.collapse()` | Expand or collapse (fails as unhandled until a widget advertises these actions) |
 
 For session-level keyboard and text input without a specific element target, call `app.text_input("..")`, `app.press_named_key("Tab")`, or `app.press_character_key("a")` (plus `press_named_key_with` and `press_character_key_with` when passing `Modifiers`). Each `press_*` call dispatches a full press-and-release keystroke so behavior matches across semantic and rendered runtimes. To hold a key across calls, use `key_down(KeyCode, Modifiers)` and `key_up(KeyCode, Modifiers)`. Both `KeyCode` and `Modifiers` are re-exported from `waterui_testing`.
@@ -177,7 +178,7 @@ After every interaction, the session automatically settles: it pumps until no in
 
 ### Pointer gestures
 
-Accessibility actions bypass pointer gesture recognizers. To test drags, hover states, secondary clicks, file drops, or pinch-to-magnify, mount a rendered `OffscreenApp` (next section). On `OffscreenApp`, `Query` adds `hover()`, `hover_at(nx, ny)`, `tap_at(nx, ny)`, `drag_between(fx, fy, tx, ty)`, `drag_by(dx, dy)`, `drag_by_with(dx, dy, options)`, and `magnify(factor)`. Normalized coordinates run from `0.0` to `1.0` inside the element's bounds; `drag_by` takes a delta in logical points from the element's center:
+Accessibility actions bypass pointer gesture recognizers. To test drags, hover states, secondary clicks, file drops, or pinch-to-magnify, mount a rendered `OffscreenApp` (next section). On `OffscreenApp`, `Query` adds `hover()`, `hover_at(nx, ny)`, `tap_at(nx, ny)`, `secondary_click()`, `secondary_click_at(nx, ny)`, `drag_between(fx, fy, tx, ty)`, `drag_by(dx, dy)`, `drag_by_with(dx, dy, options)`, `scroll_by(axis, delta)`, and `magnify(factor)`. Normalized coordinates run from `0.0` to `1.0` inside the element's bounds; `drag_by` takes a delta in logical points from the element's center. `secondary_click` performs a right-button click, the gesture that opens `.context_menu` on desktop pointers; `scroll_by` takes `waterui_testing::Axis::{Horizontal, Vertical}` and a delta in logical points (positive scrolls forward, `Axis::All` panics). `long_press(duration)` and `long_press_at(nx, ny, duration)` hold a press for the given `Duration` and release — `waterui_testing::DEFAULT_LONG_PRESS_DURATION` gives the framework's 500 ms hold — so long-press context menus can be tested the same way:
 
 ```rust,ignore
 use waterui::prelude::*;
@@ -202,7 +203,7 @@ fn slider_follows_a_drag(ui: UiBuilder) {
 
 `with_frame_per_step(true)` pumps one frame between samples so gesture recognizers observe motion velocity instead of receiving every point in a single tick. The default is six steps with a mouse pointer and no intermediate frame pumps; `.with_pointer(PointerKind::Touch)` dispatches touch events instead. Scroll views claim touch drags only after `app.set_touch_scroll_config(..)` provides platform scroll parameters (such as Hydrolysis's `TouchScrollConfig::android_default()`).
 
-On `OffscreenApp` itself, you can also send viewport-coordinate input directly: `tap_at`, `scroll_at`, `hover_at`, `secondary_click_at`, `pointer_down_at`, `pointer_up_at`, `magnify_at`, `hover_files_at`, `drop_files_at`, and `cancel_files_hover`, along with `queue_*` twins that enqueue events without settling.
+On `OffscreenApp` itself, you can also send viewport-coordinate input directly: `tap_at`, `scroll_at`, `hover_at`, `secondary_click_at`, `long_press_at`, `pointer_down_at`, `pointer_up_at`, `magnify_at`, `hover_files_at`, `drop_files_at`, and `cancel_files_hover`, along with `queue_*` twins that enqueue events without settling.
 
 ## Wait on conditions, never on the clock
 
@@ -307,7 +308,7 @@ fn fade_in_phases(ui: UiBuilder) {
 }
 ```
 
-`snapshot()` pumps one frame and returns a `Snapshot` with `width()`, `height()`, and `rgba8()`. For work backed by real external I/O, `pump_until(timeout, || ready)` pumps frames, yields to the local executor while idle, and returns whether the predicate became true before `timeout`.
+`snapshot()` pumps one frame and returns a `Snapshot` with `width()`, `height()`, and `rgba8()`. `snapshot_with_popups()` does the same but expands the image bounds to the union of the main window and any open popup windows — context menus and other popup presentations that overflow the window — leaving the extra area transparent. For work backed by real external I/O, `pump_until(timeout, || ready)` pumps frames, yields to the local executor while idle, and returns whether the predicate became true before `timeout`.
 
 ### Snapshots, FLIP visual diffs, and HTML gallery reports
 
@@ -336,14 +337,32 @@ fn check_visual_diff(reference: &Snapshot, candidate: &Snapshot) {
 
 Use blank-frame checks and FLIP diffs for what they are good at: catching blank surfaces and spotting regressions against a known reference render. For judging whether a new view actually looks right, open the PNG and inspect it by eye. Avoid ad-hoc pixel-count heuristics or dominant-color checks, and verify layout geometry through `bounds()` rather than tagging decorative fills with accessibility identifiers.
 
+### Golden baselines
+
+When a checked-in PNG should be the reference, `GoldenStore` compares a `Snapshot` against a baseline committed beside your tests. Baselines live at `<root>/<case>/<stage>.png`, and the threshold picks the comparison: `GoldenThreshold::exact()` requires every pixel identical, `tolerant(max_channel_delta, max_differing_fraction)` allows small per-channel drift, and `perceptual()` / `perceptual_display_p3()` run the FLIP perceptual metric (the `perceptual_*` variants need the default `flip` feature).
+
+```rust
+use waterui_testing::{GoldenStore, GoldenThreshold, Snapshot};
+
+fn check_golden(shot: &Snapshot) {
+    let goldens = GoldenStore::new("tests/golden")
+        .with_threshold(GoldenThreshold::perceptual_display_p3());
+    goldens.assert_match("card", "light", shot);
+}
+# fn main() {}
+```
+
+`assert_match(case, stage, &snapshot)` returns the `GoldenReport` on success and panics on mismatch; `check(...)` returns `Result<GoldenReport, VisualDiffError>` when you need the report instead of a panic. On a mismatch the baseline is left untouched and `<stage>.actual.png` plus a `<stage>.diff.png` visualization are written under `golden-diffs/<case>/` inside `WATERUI_TEST_ARTIFACTS_DIR`. Run the suite once with `WATERUI_UPDATE_GOLDENS=1` to record or refresh baselines in place (`1`, `true`, `yes`, `all` enable; `0`, `false`, `no` or unset compare only; any other value is an error). `Snapshot::compare_golden(baseline_path, threshold)` and `Snapshot::assert_golden(baseline_path, threshold)` give the same check for a single baseline file without a `GoldenStore`; `Snapshot::compare_exact` and `pixel_diff_snapshot` are the underlying exact-diff and magenta-overlay tools.
+
 ## Catch silent bugs with `waterui-lints`
 
 Standard `rustc` and `clippy` catch syntax and type errors, but some WaterUI bugs compile cleanly and fail only at runtime: freezing a view with `.snapshot()` inside its body, dropping a `wait_for_*` boolean, sleeping on the UI thread, or hiding a control visually with `.opacity(0.0)` while leaving it exposed to screen readers.
 
-[`water-rs/lints`](https://github.com/water-rs/lints) is a [dylint](https://github.com/trailofbits/dylint) library that checks WaterUI code on type-resolved HIR inside the compiler:
+[`water-rs/lints`](https://github.com/water-rs/lints) is a [dylint](https://github.com/trailofbits/dylint) library that checks WaterUI code on type-resolved HIR inside the compiler. The lint library runs on a pinned nightly toolchain — check the `rust-toolchain.toml` of the revision you pin for the exact nightly (it does not replace your project's default toolchain):
 
 ```bash
-cargo install cargo-dylint dylint-link
+cargo install --locked cargo-dylint dylint-link
+rustup toolchain install nightly-2026-10-30 --component rustc-dev --component llvm-tools-preview
 ```
 
 Add the library to your workspace `Cargo.toml` (pin a commit revision while releases are untagged):
@@ -353,10 +372,10 @@ Add the library to your workspace `Cargo.toml` (pin a commit revision while rele
 libraries = [{ git = "https://github.com/water-rs/lints", rev = "<commit-sha>" }]
 ```
 
-Then run:
+Then run from the workspace root (`--fail-on-no-libraries` catches an empty configuration rather than silently passing):
 
 ```bash
-cargo dylint --all
+cargo dylint --all --fail-on-no-libraries -- --all-targets
 ```
 
 Lints are organized into five groups that behave like ordinary `rustc` lints (`#[allow(...)]` and `-W <group>` work directly):
@@ -367,9 +386,9 @@ Lints are organized into five groups that behave like ordinary `rustc` lints (`#
 | `waterui_suspicious` | warn | `state_created_in_rebuilt_scope`, `non_reactive_ui_state`, `blocking_in_ui_context`, `watch_for_reactive_value`, `watch_over_collection`, `format_in_text`, `plural_bypass`, `list_in_scroll`, `spacer_in_zstack`, `opacity_as_visibility`, `on_tap_on_control` |
 | `waterui_style` | warn | `binding_parameter_by_value`, `computed_parameter`, `handler_captures_binding`, `if_else_view`, `manual_binding_mutation`, `manual_signal_combinator`, `needless_anyview` |
 | `waterui_pedantic` | allow | `missing_translation`, `orphan_translation`, `long_text_key`, `hardcoded_theme_value`, `on_change_derives_binding` |
-| `waterui_a11y` | allow | `empty_label_literal`, `image_without_label`, `tappable_without_role` (opt in with `-W waterui_a11y`) |
+| `waterui_a11y` | allow | `empty_label_literal`, `image_without_label`, `tappable_without_role` |
 
-Many style and correctness lints provide automatic fixes (`cargo dylint --all --fix`).
+`--all` loads every configured library but does not enable the opt-in (`allow`) groups; prefix the check with `DYLINT_RUSTFLAGS='-W waterui_pedantic -W waterui_a11y'` to include them, or use `#[warn(...)]` on the items you want. Many style and correctness lints provide automatic fixes (`cargo dylint --all --fix -- --all-targets`).
 
 ## Run the suite
 
