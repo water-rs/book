@@ -95,7 +95,7 @@ Hydrolysis (`backends/hydrolysis`) is WaterUI's self-drawn backend and its Andro
 |---------|---------|--------|-------|
 | Cherenkov GPU (`cherenkov-gpu`) | `gpu` (default) | All targets | 2D GPU engine on `wgpu`, targeting 120fps (8.33 ms budget) with precompiled shaders |
 | Cherenkov CPU (`cherenkov-cpu`) | `cpu` | All targets | Multi-core SIMD rasterizer supporting full-frame and 16-row banded targets; presents desktop windows via `softbuffer` and links no `wgpu` in `cpu`-only builds |
-| Android HWUI | `hwui` | Android only | Records the layer tree into Android `RenderNode` display lists replayed by the Kotlin host, with text shaped by Android's `StaticLayout` |
+| Android HWUI | `hwui` | Android only | Records the layer tree into Android `RenderNode` display lists replayed by the Kotlin host, with text shaped by Android's `StaticLayout`; within-window `Material` lowers to quarter-resolution `RenderNode` backdrop captures, while custom WGSL `ChromeMaterial` backdrop shaders report a contract violation |
 
 Painters compose cleanly:
 
@@ -133,6 +133,8 @@ pub trait Style: theme::WidgetTheme + 'static {
 ```
 
 A style package records widgets through `hydrolysis_style::draw` (re-exported from `cherenkov-record`) using render-target-neutral `Recorder`, `Paint`, shapes, and backdrop materials. Applications can install or switch a Hydrolysis style from Rust inside `app(mut env)` with `env.install(RuntimeStyle::new(style))`.
+
+A look also declares how a control's drag maps to its value. `SliderLook::new` takes `drag: impl Into<SliderDrag>`, a mapping per pointer kind (`hydrolysis_style::theme::SliderDrag` has `touch`, `mouse`, and `pen` fields) — `SliderDrag::uniform(mapping)` or a bare `DragMapping` applies one mapping to all three. `DragMapping::Absolute` sets the value from the pointer's position along the track, `DragMapping::Relative { knob_only }` tracks the pointer's movement from the press point, and `DragMapping::SeekOnTrack` seeks absolutely when the press lands outside the knob's visual frame (`Knob::frame`) but drags relatively from inside it. `SliderLook::get_drag()` returns the `SliderDrag` a look was built with.
 
 Two first-party style packages live in their own repositories. `hydrolysis-m3` (`water-rs/hydrolysis-m3`) implements Material 3 widget styling and bundles the variable Roboto font as a crate-local asset so apps render offline with real weight instances. `hydrolysis-glass` (`water-rs/hydrolysis-glass`) draws translucent glass surfaces that refract, blur, and tint captured backdrops with rim highlights and shape-merging interaction, recorded as Cherenkov backdrop materials grouped through `.material_group()`.
 

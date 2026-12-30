@@ -64,7 +64,7 @@ water build --platform linux --backend hydrolysis
 
 Key `water build` flags:
 
-- `--backend <apple|gtk4|hydrolysis|winui>`: selects the backend and must agree with any `[platforms.<platform>]` declaration in `Water.toml`. Defaults are `apple` on Apple platforms, `hydrolysis` on Android, Windows, and Web, and `gtk4` on Linux. Because `gtk4` and `winui` are experimental, unattended builds using them need `-y`.
+- `--backend <apple|gtk4|hydrolysis|winui>`: selects the backend and must agree with any `[platforms.<platform>]` declaration in `Water.toml`. Defaults are `apple` on Apple platforms and `hydrolysis` on Android, Windows, Linux, and Web. Because `gtk4` and `winui` are experimental, unattended builds using them need `-y`.
 - `--arch <arm64|x86-64|armv7|x86>`: selects the target architecture. Apple targets are ARM64-only (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`); Intel Apple targets are retired and rejected. Android defaults to `arm64`.
 - `--release` builds optimized output with static dispatch; `--debug` builds fully unoptimized. Development builds (`debug` and default development profile) automatically enable `waterui/erased-dispatch` for faster compile times, while release and packaging builds keep full static dispatch and never rely on dynamic linking.
 - `--offline` mirrors `cargo build --offline` (as does `CARGO_NET_OFFLINE`). Declared fonts absent from the local font cache fail the build instead of downloading; run `water fetch` ahead of time to populate the cache.
@@ -131,7 +131,7 @@ Supply custom automation Rust code with `--code` or `--code-file`, receiving `ap
 water preview test my_form --code-file ci/checks/my_form.rs --path ./app
 ```
 
-Useful flags include `--platform`, `--backend`, `--theme` (`material3` by default on Hydrolysis), `--frame WIDTHxHEIGHT` (`375x667` by default), `--expr`, and `--offline`.
+Useful flags include `--platform`, `--backend`, `--theme` (`material3` by default on Hydrolysis), `--frame WIDTHxHEIGHT` (`375x667` by default), `--locale <BCP47>` and `--safe-area <INSETS>` for localized and inset-adjusted renders, `--expr`, and `--offline`.
 
 To generate a light/dark visual gallery across every `#[preview]` (writing PNGs, `report.json`, and `index.html`), run `water preview --all --output-dir ./gallery`. You can also compare against a reference backend with `--reference`, `--flip-mean-max`, and `--flip-p95-max`, or capture scripted interaction timelines with `--scenario` and `--video`.
 
@@ -141,9 +141,11 @@ Review rendered PNGs visually in pull requests rather than relying on byte-level
 
 ```bash
 water bench --path ./app --format json --output bench.json
+water bench --path ./app --build-artifact bench.zip   # package for a quiet runner
+water bench --artifact bench.zip --format json --output bench.json
 ```
 
-Pass a positional filter to narrow by benchmark name, `--warmups` / `--samples` / `--repetitions` to configure the run, and `--gha <path>` to emit `github-action-benchmark` JSON. CI can tighten budgets with `--max-p95-us`, `--max-mean-us`, `--max-rebuild-ratio`, `--max-scene-layers`, `--max-gpu-surface-layers`, and `--max-clip-layers`.
+Pass a positional filter to narrow by benchmark name, `--warmups` / `--samples` / `--repetitions` to configure the run, and `--gha <path>` to emit `github-action-benchmark` JSON. CI can tighten budgets with `--max-p95-us`, `--max-mean-us`, `--max-rebuild-ratio`, `--max-scene-layers`, `--max-gpu-surface-layers`, and `--max-clip-layers`. `--build-artifact` packages every bench binary and its declared fonts into a portable zip; `--artifact` runs that archive (or an extracted copy) on a machine with no source checkout, Cargo, or `cargo-nextest` — the pattern for measuring on a dedicated quiet device.
 
 Shared CI runners have noisy wall-clock timing. Gate pull requests on deterministic counters (`--max-rebuild-ratio`, layer counts) and treat runner wall-clock numbers as informational; real wall-clock and energy regressions are measured on dedicated hardware.
 
@@ -253,6 +255,8 @@ water gc build-cache --shared-target   # drop the shared Cargo target directory
 | `WATERUI_LOG` | `tracing` log filter passed to the app (set by `--logs` on `water run`; `RUST_LOG` overrides it) |
 | `WATERUI_TEST_ARTIFACTS_DIR` | Output directory for `waterui-testing` snapshot PNGs |
 | `WATERUI_ANDROID_STORE_PASSWORD`, `WATERUI_ANDROID_KEY_PASSWORD` | Release keystore and key passwords for signed Android packages (`WATERUI_ANDROID_DEBUG_*` for debug keystores) |
+| `WATERUI_OTA_SIGNING_KEY` | 64-hex Ed25519 signing seed `water ota publish` reads instead of the on-disk keypair (`keygen` writes keys under `~/.water/ota/` and prints the export line for CI) |
+| `WATERUI_UPDATE_GOLDENS` | `1`, `true`, `yes`, or `all` records or updates `waterui-testing` golden snapshot baselines in place instead of failing on a mismatch (`0`, `false`, `no`, or unset compares normally) |
 | `WATERUI_SKIP_RUST_BUILD` | Set internally by the CLI during native builds so Xcode and Gradle do not re-invoke Cargo |
 | `WATERUI_ANDROID_UNSIGNED`, `WATERUI_ANDROID_ABIS` | Set internally by the CLI when invoking Gradle (`--unsigned`, `--arch`) |
 | `RUSTC_WRAPPER` | Explicit compiler wrapper; when set to a non-stow wrapper (or empty), the CLI leaves it untouched |

@@ -13,7 +13,7 @@ Every WaterUI control starts with a semantic label, configures itself through bu
 
 *A Hydrolysis preview of WaterUI controls rendered from real bindings. [Example source](https://github.com/water-rs/book/tree/main/examples/book-visuals).*
 
-All of the free functions in this chapter (`button`, `toggle`, `slider`, `stepper`, `field`, `label`, `progress`, `loading`) and their types (`Button`, `ButtonStyle`, `Toggle`, `ToggleStyle`, `Slider`, `Stepper`, `TextField`, `Label`, `LabelDisplayMode`, `ControlSize`, `Progress`, `Shortcut`) live in `waterui::prelude`.
+All of the free functions in this chapter (`button`, `toggle`, `slider`, `stepper`, `field`, `label`, `progress`, `loading`) and their types (`Button`, `ButtonStyle`, `Toggle`, `ToggleStyle`, `Slider`, `Stepper`, `TextField`, `TextFieldStyle`, `Label`, `LabelDisplayMode`, `ControlSize`, `Progress`, `Shortcut`) live in `waterui::prelude`.
 
 ## Labels come first
 
@@ -438,7 +438,7 @@ fn rich_field(value: &Binding<StyledStr>) -> impl View {
 
 ### Lines, keyboards, capitalization, and submission
 
-`.line_limit(...)` accepts `impl IntoSignal<Option<NonZeroUsize>>`. Fields default to a single line; pass `NonZeroUsize::new(n)` to cap at `n` lines, `None::<NonZeroUsize>` for unlimited multi-line input, or a signal to toggle limits dynamically. A line-limited field rejects edits that would exceed the cap rather than truncating existing text.
+`.line_limit(...)` accepts `impl IntoNonZeroUsizeSignal`: a plain count like `.line_limit(4)`, a `NonZeroUsize`, or a signal of `Option<NonZeroUsize>` to toggle the cap in place. Fields default to a single line, and `.unlimited_lines()` removes the cap so Return inserts a line break and the field grows with its content. A zero or negative count panics when the limit is read. A line-limited field rejects edits that would exceed the cap rather than truncating existing text.
 
 `.on_submit(handler)` runs when the user presses Return or Enter in a line-limited field (in an unlimited multi-line field, Return inserts a newline instead). Without `on_submit`, Return bubbles to ancestors.
 
@@ -451,8 +451,6 @@ Input behavior enums live in `waterui::component::text_field` (outside the prelu
 - `.submit_label(SubmitLabel)` sets the software keyboard's Return key label (`Return`, `Done`, `Go`, `Next`, `Search`, `Send`, `Join`, `Continue`).
 
 ```rust
-use std::num::NonZeroUsize;
-
 use waterui::component::text_field::{Capitalization, ContentType, KeyboardType, SubmitLabel};
 use waterui::prelude::*;
 
@@ -475,10 +473,24 @@ fn checkout_fields(
         field("Price", price).keyboard(KeyboardType::Decimal),
         field("Notes", notes)
             .prompt("Delivery instructions")
-            .line_limit(None::<NonZeroUsize>),
+            .unlimited_lines(),
     ))
 }
 ```
+
+### Field styling
+
+`TextFieldStyle` selects the field's chrome: `Automatic` (the platform or installed theme's default appearance) or `Plain` (a borderless field with no bezel, border, or fill — input, focus, and accessibility behavior are unchanged). Apply it with `.style(TextFieldStyle::Plain)` or the `.plain()` shorthand, or scope a default across a subtree with `.text_field_style(TextFieldStyle::Plain)`:
+
+```rust
+use waterui::prelude::*;
+
+fn search_bar(query: &Binding<Str>) -> impl View {
+    field("Search", query).plain()
+}
+```
+
+A plain field suits content-shaped containers such as an in-content search bar or an inline editor inside a list row.
 
 ### Selection menu
 

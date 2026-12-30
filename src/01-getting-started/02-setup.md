@@ -205,7 +205,7 @@ is the mainline Linux renderer. See [Platforms and backends](05-platforms.md).
 
 | Piece | How `water doctor --fix` handles it |
 | --- | --- |
-| MSVC C++ build tools (`link.exe`) | Installs the Visual Studio Build Tools C++ workload (~2 GB download, ~6 GB installed, administrator rights required; needs `--yes` when non-interactive). |
+| MSVC C++ build tools (`link.exe`) | Installs the Visual Studio Build Tools C++ workload (~2 GB download, ~6 GB installed, administrator rights required; needs `--yes` when non-interactive). The check identifies the real Microsoft linker by its version banner, so a GNU coreutils `link.exe` ahead of it on `PATH` is reported as missing rather than used; the matching `*-pc-windows-msvc` Rust target is required alongside it. |
 | DirectX Shader Compiler (`dxc`) | Unpacks a pinned release into `~/.water/tools`. |
 | Long-path support | Enables Windows long paths via an elevated registry write (triggers a UAC prompt; needs `--yes` when non-interactive) so deep build-cache paths succeed. |
 | Windows ARM64 LLVM tools | Required on Windows ARM64 hosts by native assembly dependencies; installs via winget or the LLVM MSI (needs `--yes` when non-interactive). |

@@ -73,11 +73,10 @@ Design 3, the default) and `hydrolysis-glass` (translucent glass surfaces built
 on Cherenkov backdrop materials). Pick one with `[hydrolysis] theme = "glass"`
 in `Water.toml` or `--theme glass` on `water run` and `water preview`.
 
-Android, Windows, and the web build with Hydrolysis by default; macOS and iOS
-default to the Apple backend. On Linux the `water` CLI still defaults to the
-experimental GTK4 backend for an undeclared project, so pass
-`--backend hydrolysis` or declare `[platforms.linux] backend = "hydrolysis"` in
-`Water.toml`.
+Android, Windows, Linux, and the web build with Hydrolysis by default; macOS
+and iOS default to the Apple backend. The experimental GTK4 backend is opt-in
+on Linux: pass `--backend gtk4` or declare
+`[platforms.linux] backend = "gtk4"` in `Water.toml`.
 
 The GTK4 (`waterui-gtk`), WinUI (`waterui-winui`), and TUI (`waterui-tui`)
 backends are experimental. They live in their own repositories outside the

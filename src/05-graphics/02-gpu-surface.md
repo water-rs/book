@@ -290,13 +290,14 @@ The `Option` field is only there because `setup` runs after construction. Upload
 | `on_input(handler)` | Receive pointer, keyboard, IME, and scroll events as `&SurfaceInputEvent` |
 | `on_frame(hook)` | Run a UI-thread closure once per visible frame before content renders |
 | `on_ime_caret(query)` | Return `Option<waterui::graphics::gpu::Rect>` in logical view-local points for IME panels |
+| `on_cursor_style(query)` | Return `Option<waterui::cursor::CursorStyle>` for the pointer to show while hovering the view |
 | `offered_label(text)` | Default accessibility name (overridden by `.a11y_label(...)`) |
 | `offered_value(text)` | Default accessibility value (overridden by `.a11y_value(...)`) |
 | `prefer_hdr_surface()` / `prefer_sdr_surface()` | Override the dynamic-range preference for this view |
 
 Set `offered_label` (or an outer `.a11y_label`) on every GPU view. A raw texture carries no semantic structure for screen readers on its own.
 
-Calling `on_input` is what opts the view into raw input routing. `on_input`, `on_frame`, and `on_ime_caret` accept plain `Fn` closures (no `Send` bound) that run on the UI thread, while `GpuContent` runs on the render thread. `on_frame` pauses automatically while the host reports the view hidden, which fits UI-thread producers that only need to tick while visible.
+Calling `on_input` is what opts the view into raw input routing. `on_input`, `on_frame`, `on_ime_caret`, and `on_cursor_style` accept plain `Fn` closures (no `Send` bound) that run on the UI thread, while `GpuContent` runs on the render thread. `on_frame` pauses automatically while the host reports the view hidden, which fits UI-thread producers that only need to tick while visible. The cursor query is consulted only while the pointer hovers a view that takes input: a view without `on_input` never becomes an input target, so `on_cursor_style` is never asked.
 
 ### Layout
 
@@ -429,7 +430,7 @@ How `ExternalFrameSource` and `FrameOutput` behave:
 - Always import planes onto `output.device()` (or `output.shared_device()` for low-level importers). Once a layer tears down or loses its device, `present` returns `Err(RetiredOutput)` (`waterui::graphics::gpu::RetiredOutput`) so your producer stops using that output.
 - Sources without an inherent resolution (such as a browser compositor) query `output.presented_size()` to render at the exact physical pixel extent and scale of the layer. It returns `None` until the first host pass runs.
 - Video streams can declare their natural frame cadence with `output.set_source_rate(Some(FrameRate::fixed(24.0)))` (and `None` when paused) so the host scheduler matches the stream cadence without extra wakes.
-- `ExternalFrameView` provides the same view hooks as `GpuView`: `on_input`, `on_frame`, `on_ime_caret`, `offered_label`, `offered_value`, `prefer_hdr_surface`, and `prefer_sdr_surface`. Because frames stretch to the view's bounds, override `ExternalFrameSource::measure` if you need to preserve aspect ratio.
+- `ExternalFrameView` provides the same view hooks as `GpuView`: `on_input`, `on_frame`, `on_ime_caret`, `on_cursor_style`, `offered_label`, `offered_value`, `prefer_hdr_surface`, and `prefer_sdr_surface`. Because frames stretch to the view's bounds, override `ExternalFrameSource::measure` if you need to preserve aspect ratio.
 
 In most applications you will not implement `ExternalFrameSource` by hand; media and camera views build on it directly (see [media](../04-rich/01-media.md)).
 

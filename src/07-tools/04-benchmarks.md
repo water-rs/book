@@ -147,6 +147,8 @@ water bench --format html -o report.html
 water bench --format json               # write JSON to stdout, or to a file with -o
 water bench --gha bench.json            # export github-action-benchmark JSON
 water bench --max-p95-us 8000           # tighten p95 budget from the command line
+water bench --build-artifact bench.zip  # package benches into a portable archive
+water bench --artifact bench.zip        # run a prebuilt archive (no Cargo needed)
 ```
 
 `water bench` requires `cargo-nextest` (and prints installation instructions if missing). Inside `--path`, it executes `cargo nextest run --no-fail-fast` with filter `test(waterui_bench_)` (or `test(waterui_bench_) & test(<FILTER>)`), passing the run configuration and any `--max-*` caps via environment variables.
@@ -159,6 +161,8 @@ water bench --max-p95-us 8000           # tighten p95 budget from the command li
 | `--warmups` | `10` | Unrecorded warmup frames before sampling |
 | `--repetitions` | `7` | Independent repetitions, each mounting a fresh app (must be greater than `0`) |
 | `--report-dir` | temp dir | Directory for per-bench JSON files (existing `.json` files in it are cleared first) |
+| `--build-artifact` | none | Build a self-contained bench archive at `PATH` instead of running; rejects `--report-dir`, `--output`, and `--gha` |
+| `--artifact` | none | Run benches from a prebuilt archive or extracted directory instead of building with Cargo; conflicts with `--path` |
 | `--format` | `human` | `human`, `json`, or `html` |
 | `-o`, `--output` | stdout (`json`), `waterui-bench-report.html` (`html`) | Output path for `json` or `html` |
 | `--gha` | none | Write `customSmallerIsBetter` JSON for `github-action-benchmark` |
@@ -167,6 +171,10 @@ water bench --max-p95-us 8000           # tighten p95 budget from the command li
 | `--max-scene-layers`, `--max-gpu-surface-layers`, `--max-clip-layers` | none | Tighten renderer layer budgets |
 
 CLI `--max-*` flags can only tighten budgets: the stricter of the attribute budget and the CLI flag wins, and a CLI flag can also add a budget to a bench that declared none. If any bench panics or breaches a budget, `water bench` exits with an error.
+
+### Portable bench artifacts
+
+Wall-clock numbers are only meaningful on quiet hardware, so `water bench` can carry the suite to the machine that runs it. `--build-artifact bench.zip` compiles every `#[waterui::bench]` test binary for the host triple and packs it with the crate's declared fonts into one self-contained zip (optionally narrowed by the positional filter); `--report-dir`, `--output`, and `--gha` are rejected in this mode because nothing is measured. Copy the archive to the benchmark machine and run `water bench --artifact bench.zip` — it needs no sources, Cargo, `cargo-nextest`, or network, and every run flag (`--samples`, `--max-*`, `--format`, `--gha`) applies exactly as in a local run. `--artifact` also accepts the extracted archive directory and conflicts with `--path`.
 
 Every output format reports the same underlying data:
 

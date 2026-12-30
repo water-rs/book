@@ -413,7 +413,32 @@ fn properties(pairs: Vec<(&'static str, &'static str)>) -> impl View {
 }
 ```
 
-`GridRow<S>` only groups cells while constructing the grid and carries no size or alignment of its own. Asking for zero columns is a contract violation (panics in debug builds, logs and falls back to 1 column in release builds). For data whose membership changes reactively, use [Dynamic children](#dynamic-children).
+`GridRow<S>` only groups cells while constructing the grid and carries no size or alignment of its own. Asking for zero columns is a contract violation (panics in debug builds, logs and falls back to 1 column in release builds).
+
+`.spacing(gap)` sets both directions at once; `.horizontal_spacing(x)` and `.vertical_spacing(y)` set each axis independently, and all three take a plain number or a signal.
+
+For a reactive, identity-keyed collection, `Grid::for_each(columns, data, builder)` diffs per item instead of rebuilding the grid. Inside a vertical `scroll(..)` (or a `scroll_both(..)`) it virtualizes rows so only the visible region materializes; call `.eager()` to realize every cell up front. Under a finite width the columns divide the width equally like a static grid; under an unspecified width (`scroll_both` asks for one) each column sizes to the widest cell realized in it so far, growing only as newly visible cells report wider natural widths:
+
+```rust
+use waterui::prelude::*;
+
+#[derive(Clone, PartialEq, Identifiable)]
+struct Photo {
+    #[id]
+    id: u64,
+    title: Str,
+}
+
+fn photo_grid(photos: BindingList<Photo>) -> impl View {
+    scroll(
+        Grid::for_each(3, photos, |photo| text(photo.title))
+            .horizontal_spacing(8.0)
+            .vertical_spacing(12.0),
+    )
+}
+```
+
+See [Dynamic children](#dynamic-children) for the collections `for_each` accepts and how row identity works.
 
 ## Overlay and background
 

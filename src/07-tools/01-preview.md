@@ -113,6 +113,8 @@ water preview sidebar --platform macos --path ./my-app --output preview.png
 | `--backend`           | Backend declared in `preview-backends` (`apple`, `hydrolysis`, `gtk4`, `winui`, `tui`) | from `Water.toml` or platform |
 | `--theme`             | Hydrolysis widget theme: `material3` or `glass`                                    | `material3` on Hydrolysis         |
 | `--color-scheme`      | Override appearance: `light` or `dark` (omitted with `--all`)                      | host default                      |
+| `--locale`            | Override the preview locale with a BCP 47 tag (`en-US`, `ar`, `ja-JP`)             | host locale                       |
+| `--safe-area`         | Override edge insets: `all`, `vertical,horizontal`, or `top,leading,bottom,trailing` in logical points | host safe area |
 | `--scale`             | Display scale factor applied to captured output                                    | `2.0`                             |
 | `--frame`, `-f`       | Logical size `WIDTHxHEIGHT` (overrides `#[preview(width = ..., height = ...)]`)    | declared frame or `375x667`       |
 | `--output`, `-o`      | Output PNG path for single-frame captures                                          | `preview.png`                     |
@@ -139,7 +141,7 @@ Preview backends are declared in the framework's `[package.metadata.waterui.prev
 | `macos`, `linux`, `windows` | `hydrolysis` | Generated Hydrolysis preview binary                                                     |
 | `android` | `hydrolysis` | Hydrolysis preview host instrumentation on a connected device or emulator over `adb`    |
 
-Backend resolution checks `--backend`, then `[platforms.<platform>] backend` in `Water.toml`, then the platform default (`apple` on macOS and iOS, `hydrolysis` on Android and Windows, `gtk4` on Linux). An explicit `--backend` that disagrees with `Water.toml` fails before building. Desktop platforms must match the host OS: you cannot run `--platform windows` on macOS.
+Backend resolution checks `--backend`, then `[platforms.<platform>] backend` in `Water.toml`, then the platform default (`apple` on macOS and iOS, `hydrolysis` on Android, Windows, and Linux). An explicit `--backend` that disagrees with `Water.toml` fails before building. Desktop platforms must match the host OS: you cannot run `--platform windows` on macOS.
 
 On macOS, `--platform ios` compiles for `aarch64-apple-ios-sim` (install the target with `water doctor --fix`) and runs against the Xcode iOS Simulator runtime directly without booting SpringBoard. To verify interactive device behavior or full compositor effects on hardware, use `water run --platform ios` ([Platforms](../01-getting-started/05-platforms.md)).
 
@@ -225,7 +227,7 @@ water preview test sidebar \
     --code 'app.query().role(Role::BUTTON).label("Save").assert_exists();'
 ```
 
-The automation body receives `app: &mut waterui_testing::SemanticApp`, with `waterui_testing::*` and `waterui::prelude::*` in scope. Pass `--code-file <path>` for multi-line checks (`--code` and `--code-file` are mutually exclusive). Use `--all` to test every `#[preview]` in the crate (mutually exclusive with a positional target, `--expr`, and `--video`). You can also record the test timeline with `--video <path>` and `--fps <fps>`.
+The automation body receives `app: &mut waterui_testing::SemanticApp`, with `waterui_testing::*` and `waterui::prelude::*` in scope. Pass `--code-file <path>` for multi-line checks (`--code` and `--code-file` are mutually exclusive). Use `--all` to test every `#[preview]` in the crate (mutually exclusive with a positional target, `--expr`, and `--video`). `--locale` and `--safe-area` work here too, so the assertions run against the overridden environment. You can also record the test timeline with `--video <path>` and `--fps <fps>`.
 
 `water preview test` works with any backend that declares `session-entry` in `[package.metadata.waterui.preview-backends]` (`apple` on macOS/iOS and `hydrolysis` on desktop). `--platform android` is rejected because Android runs through instrumentation rather than a host session. For the full testing API, see [Testing](03-testing.md); for frame-time budgets, see [Benchmarks](04-benchmarks.md).
 

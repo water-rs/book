@@ -3,7 +3,7 @@
 > **In this chapter, you will:**
 > - Author a view in TSX over the same component catalog the Rust API uses, and mount it with `tsx!`
 > - Declare a props contract with `#[derive(TsProps)]` and `#[derive(TsType)]`, and map Rust types into TypeScript
-> - Use signals, `<Show>`, `<For>`, `<Suspense>`, `<Box>`, contexts, theme, locale, and catalog localization
+> - Use signals, `<Show>`, `<For>`, `<Box>`, contexts, theme, locale, and catalog localization
 > - Apply modifier attributes in semantic left-to-right order matching Rust modifier chains
 > - Know which JavaScript engine runs on each platform, how tests load bundles, and how `ts-ota` verifies updates
 
@@ -49,7 +49,17 @@ export default function Promo({ headline, unread, onDismiss }: PromoProps) {
 
 `{headline}` is read once as a verbatim string (runtime JS strings never hit the translation catalog; see [Localization](#localization)). `{() => ...}` is an accessor, so that `<Text>` updates in place whenever `unread` changes while the rest of the tree stays untouched.
 
-The component vocabulary matches the catalog published in `waterui::ts::catalog::CATALOG`: `VStack`, `HStack`, `ZStack`, `ScrollView`, `Spacer`, `Divider`, `Text`, `Label`, `Button`, `Toggle`, `Slider`, `Stepper`, `TextField`, `Picker`, `List`, `Progress`, `Link`, `Card`, `Badge`, `Table`, `Column`, `Disclosure`, `Avatar`, `NavigationStack`, `NavigationLink`, `Tabs`, and `Tab`, plus `Image` when the facade's `image` feature is enabled. Naming an unknown tag returns a typed error at mount rather than silently falling back. Any component whose content is a builder (such as a navigation destination or tab page) takes a render function typed `() => JSX.Element`.
+The component vocabulary matches the catalog published in `waterui::ts::catalog::CATALOG`: `VStack`, `HStack`, `ZStack`, `ScrollView`, `Spacer`, `Divider`, `Text`, `Label`, `Button`, `Toggle`, `Slider`, `Stepper`, `TextField`, `Picker`, `List`, `Progress`, `Link`, `Card`, `Badge`, `Table`, `Column`, `Disclosure`, `Avatar`, `NavigationStack`, `NavigationLink`, `Tabs`, `Tab`, `Section`, and `SecureField`, plus `Image` when the facade's `image` feature is enabled. Naming an unknown tag returns a typed error at mount rather than silently falling back. Any component whose content is a builder (such as a navigation destination or tab page) takes a render function typed `() => JSX.Element`.
+
+Beyond the children slot, several components carry notable configuration attributes. `<Text>` accepts `font` (`"body"`, `"title"`, `"headline"`, `"subheadline"`, `"caption"`, or `"footnote"`), `weight` (`"thin"` through `"black"`), and `lineLimit` (`number | null`, where `null` removes the limit). `<Label>` accepts `icon`, a `() => JSX.Element` builder rendered beside its text. `<Slider>` and `<Stepper>` accept `range={[min, max]}` and `step={n}`. `<SecureField>` is the masked counterpart of `<TextField>` for passwords and other secrets: it binds the same writable `Signal<string>` as `value` and takes the same `prompt` placeholder, while the host wraps the value in `Secure`, which masks the text in `Debug` output and zeroes it on drop.
+
+```tsx
+<SecureField value={secret} prompt="Password">
+  Password
+</SecureField>
+```
+
+`<List>` takes only `<For>` and `<Section>` children: a row written directly into a list is rejected at mount, because the backend may need to realize it again after recycling. Group rows inside `<Section title={…} footer={…} expanded={signal}>` — each `<Section>` still takes `<For>` children — and note that a sectioned list cannot also take list-level `onDelete` or `onMove`.
 
 ## Mounting from Rust
 
@@ -161,7 +171,28 @@ Modifier attributes apply left to right in written order, exactly like a Rust mo
 
 The first insets the text and paints `accent` behind the padded area. The second paints `accent` tightly around the text and leaves the surrounding padding transparent. See [Modifiers](../02-core/04-modifiers.md) for the same rule in Rust.
 
-The catalog accepts 21 modifier attributes: `padding`, `background`, `foreground`, `opacity`, `shadow`, `border`, `clip`, `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `disabled`, `onTapGesture`, `a11yLabel`, `a11yValue`, `a11yId`, `a11yHidden`, `a11yChildren`, and `pickerStyle`.
+The catalog accepts 24 modifier attributes: `padding`, `background`, `foreground`, `opacity`, `shadow`, `border`, `clip`, `width`, `height`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `disabled`, `onTapGesture`, `a11yLabel`, `a11yValue`, `a11yId`, `a11yHidden`, `a11yChildren`, `a11yRole`, `a11yState`, `pickerStyle`, and `dialog`.
+
+`a11yRole` takes a static role: any unit `AccessibilityRole` variant as a string (`"button"`, `"link"`, `"switch"`, `"tabList"`, and the rest, spelled in camelCase), or `{ heading: n }` for a heading with outline level `n` in `1..=6` — other levels are rejected. `a11yState` takes an object of flags (`{ disabled, selected, checked, expanded, busy, hidden, invalid }`, where `checked` is `boolean | "mixed"` and `invalid` is `boolean | string`), a `Signal` of that object, or an accessor returning one, and omitted fields inherit the surrounding state. `dialog` presents a window-modal alert or confirmation while its binding is true:
+
+```tsx
+<Button
+  onTap={() => confirmDelete.set(true)}
+  dialog={{
+    presented: confirmDelete,
+    title: "Delete this stamp?",
+    message: "This cannot be undone.",
+    actions: [
+      { label: "Cancel", role: "cancel", onTap: () => {} },
+      { label: "Delete", role: "destructive", onTap: () => remove() },
+    ],
+  }}
+>
+  Delete
+</Button>
+```
+
+`dialog` maps to Rust's `Dialog`: `presented` is a writable `Signal<boolean>`, `message` is optional, and each action's `role` may be `"cancel"` or `"destructive"` for platform placement and styling ([Overlays](../03-ui/10-overlays.md)).
 
 Because attribute order is observable behavior, object spreads (`{...rest}`) may not contain modifier attributes: hiding `padding` inside a spread would obscure its position relative to `background`. The TSX transform rejects modifier spreads statically, and the runtime throws if one slips through. Component configuration attributes such as `spacing={8}` or `onTap={...}` are unordered and may arrive through a spread.
 
@@ -195,7 +226,7 @@ Across the bridge, that prop maps to a Rust `Binding<bool>`, so writes from eith
 
 ## Control flow
 
-Four control-flow components ship with `"waterui"`. Each branch callback runs in its own reactive scope, disposing its signals and `onCleanup` handlers when the branch unmounts.
+Three control-flow components ship with `"waterui"`: `<Show>`, `<For>`, and `<Box>` (a modifier scope covered below). Each branch callback runs in its own reactive scope, disposing its signals and `onCleanup` handlers when the branch unmounts.
 
 `<Show>` renders its children while `when` is truthy and `fallback` otherwise. A function child receives an accessor to the current truthy value:
 
@@ -217,7 +248,7 @@ Four control-flow components ship with `"waterui"`. Each branch callback runs in
 
 Duplicate keys or keys the host cannot represent fail explicitly at mount and panic on later updates instead of mis-rendering rows.
 
-`<Suspense fallback={...}>` presents `fallback` while child views are pending, matching Rust's [Suspense](03-suspense.md).
+To gate a subtree on asynchronously loaded state, flip a signal from your loading task and drive `<Show>`'s `when` (or its `fallback`) with it — the pending branch unmounts cleanly when the signal flips.
 
 ### `<Box>`: a modifier scope
 
@@ -292,7 +323,11 @@ At runtime, the engine never reads raw `.tsx` files. Your modules compile into a
 
 Each bundle manifest also carries a `RuntimeFingerprint` (`waterui::ts::RUNTIME_FINGERPRINT`) hashed from the embedded JavaScript library and the component catalog. At startup, `waterui::ts::Loader` verifies the baseline bundle built into the binary against that fingerprint and every required module contract, and returns a `Launched` handle with the runtime and bundle translations installed in the environment.
 
-> **Note:** At the WaterUI commit this book targets, the `water` CLI does not yet expose the TSX bundler, `water test`, or `water ota` subcommands. The Rust macros, metadata records, manifest format, runtime engines, and `Loader`/`Ota` APIs are implemented in the framework; check `water --help` on your installed CLI version for bundling support.
+`water components` prints the compiled catalog your modules build against — every component tag and modifier name with a one-line summary and its TypeScript signature — and `--json` emits the same report with full attribute schemas for tooling. It reads the `waterui_meta_ts_catalog` record out of a built host library, so pass `--path <dir>` when you are not at the project root and `--features <flags>` to match the feature set your build enables.
+
+When a project links `waterui-ts` and mounts `tsx!` modules, any command that initializes a managed backend (such as `water build`, `run`, `package`, `preview`, or `mcp`) also writes editor-facing declarations into the managed build cache at `~/.water/build_cache/<absolute-project-path>/managed_backends/ts_types/`: `waterui/index.d.ts` and `waterui/jsx-runtime.d.ts` for the framework modules, one `.d.ts` per mounted module under `modules/`, and `mount-checks.ts`, which makes `tsc` fail when a mounted module's default export does not accept its `Props`. Point `tsconfig.json`'s `paths` at that directory to type-check `.tsx` sources against the exact catalog the host compiled. The generated leaf crate receives `requirement.json` and `src/ts_requirement.rs` — the binary requirement manifest that OTA verification compares each bundle's module contract hashes against.
+
+> **Note:** The `water` CLI has no TSX bundler and no `water test` subcommand: you compile `.tsx` sources and produce the bundle plus its unsigned `manifest.json` with your own toolchain, while the framework verifies whatever it loads.
 
 ## Engines and platform support
 
@@ -312,7 +347,7 @@ Test `tsx!` views with `#[waterui::test]` by enabling the `ts` feature on `water
 
 ```toml
 [dev-dependencies]
-waterui-testing = { version = "0.6", features = ["ts"] }
+waterui-testing = { version = "0.7", features = ["ts"] }
 ```
 
 With that feature enabled, `waterui_testing::ui()` reads the bundle path from the `WATERUI_TS_BUNDLE` environment variable (`waterui::ts::BUNDLE_VARIABLE`) and installs the runtime for the mounted view. `mount_app` uses your application's own environment and loader instead, ignoring `WATERUI_TS_BUNDLE`.
@@ -334,6 +369,8 @@ The verification and startup rules are strict:
 - Before caching any downloaded bundle, the client verifies an ed25519 signature against the embedded public key, the `RuntimeFingerprint`, the contract hash of every mounted module, valid translation catalog syntax, the manifest's size limit, and the bundle's SHA-256 digest. Only bundles newer than the baseline are downloaded.
 - Bundle selection runs only on cold start (there is no live hot-swap). Cached versions are tried newest first, skipping any marked bad. If a bundle throws during evaluation, or if a previous launch crashed before reporting its first frame, that version is marked bad so a broken release cannot loop. If no cached bundle succeeds, the baseline runs.
 - A bundle may include updated translations that shadow the compiled-in catalog.
+
+The CLI owns the signing side of a release. `water ota keygen` generates an Ed25519 key pair, stores the private key under `~/.water/ota/` with owner-only permissions, and records the public key in `Water.toml` under `[ota]` — `--manifest-url <url>` also stores the manifest URL the app polls, and `--force` rotates an existing key. `water ota publish --bundle <file> --out <dir>` then verifies the unsigned bundle manifest (read from `<bundle_dir>/manifest.json` unless `--manifest <file>` says otherwise) — the runtime fingerprint, every mounted module's contract hash, and the bundle's declared size and SHA-256 against the real file — signs it, and writes the bundle plus a signed `manifest.json` into `<dir>`. The signing key comes from the environment variable named by `--signing-key-env` (`WATERUI_OTA_SIGNING_KEY` by default, holding the 64-hex seed for CI) or from `~/.water/ota/`. Without `--requirement <file>`, `publish` builds the project's host library to extract `requirement.json` itself, forwarding `--features` when given.
 
 Because contract hashes are verified before loading, an over-the-air update can change layout, styling, behavior, and copy, but changing a `TsProps` contract requires shipping a new binary. Full wire and storage details are specified in `components/platform/ts/OTA.md` inside the WaterUI repository.
 

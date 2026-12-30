@@ -109,7 +109,7 @@ Mutable UI state is an explicit `Binding`, `Computed`, or `impl Signal` owned at
 
 ### Layout is frozen
 
-The layout system (the proposal protocol, `StretchAxis`, stack sizing and allocation, every container in `waterui-layout`, and backend leaf contracts) is frozen as of 0.5.0 and normatively specified in `docs/layout-spec.md`, with a single major-version amendment at 0.6.0 adding response geometry. Layout and gestures behave identically across every backend; typesetting (shaping, line breaking, and line metrics) belongs to each platform's text leaf.
+The layout system (the proposal protocol, `StretchAxis`, stack sizing and allocation, every container in `waterui-layout`, and backend leaf contracts) is frozen as of 0.5.0 and normatively specified in `docs/layout-spec.md`, with a major-version amendment at 0.6.0 adding response geometry. Layout and gestures behave identically across every backend; typesetting (shaping, line breaking, and line metrics) belongs to each platform's text leaf.
 
 Any disagreement between `docs/layout-spec.md` and code is a bug in the code. Changes to layout semantics require a major-version maintainer decision and are gated mechanically in CI by `.github/workflows/layout-decision.yml`. See [The layout engine](08-internals/03-layout-engine.md).
 

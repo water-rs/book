@@ -124,11 +124,13 @@ water run --platform android --device Pixel_9   # boots a stopped AVD automatica
 
 ### Linux: backend choice and system packages
 
-The CLI's default Linux backend is `gtk4`, which is experimental (Tier 3). For the mainline self-drawn backend, pass `--backend hydrolysis` (or declare it in `Water.toml`):
+Linux builds use `hydrolysis`, the mainline self-drawn backend, by default. The experimental GTK4 backend (Tier 3) is opt-in — pass `--backend gtk4` or declare it in `Water.toml` (experimental backends prompt for confirmation; `-y` accepts):
 
 ```bash
-water run --platform linux --backend hydrolysis
+water run --platform linux --backend gtk4 -y
 ```
+
+The `gtk4` backend needs GTK4 4.14 and Pango 1.50 or newer. `water doctor` reports older system versions, and `--fix` cannot upgrade them: use a newer distribution or build with Hydrolysis.
 
 Run `water doctor --fix` to install required distribution development packages (`pkg-config`, Wayland, XCB, fontconfig, ALSA, GBM, and GTK4 headers when using `gtk4`).
 

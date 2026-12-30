@@ -59,6 +59,17 @@ done < <(
   ' <<<"$artifacts" | xargs -r -n1 dirname | sort -u
 )
 
+# The native search paths the dependencies' build scripts report. Cargo passes
+# them when it links a doctest itself; an rlib does not carry them.
+link_paths=()
+while IFS= read -r path; do
+  if [ -n "$path" ]; then
+    link_paths+=("$path")
+  fi
+done < <(
+  jq -r 'select(.reason == "build-script-executed") | .linked_paths[]' <<<"$artifacts" | sort -u
+)
+
 # WaterUI's proc macros locate the `waterui` and `waterui-testing` crates
 # through the manifest `CARGO_MANIFEST_DIR` names, and the widget and preview
 # export macros name their symbols after the package. rustdoc runs outside
@@ -92,6 +103,9 @@ if [ "$need_edition" -eq 1 ]; then
 fi
 for dir in "${deps_dirs[@]}"; do
   extra_flags+=("-L" "dependency=$dir")
+done
+for path in ${link_paths[@]+"${link_paths[@]}"}; do
+  extra_flags+=("-L" "$path")
 done
 
 # Compiled fences import only the `waterui` facade and, in the testing

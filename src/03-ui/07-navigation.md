@@ -432,6 +432,46 @@ Presentation is an attribute rather than a separate container type. `TabStyle::A
 
 Where a platform supports them, `TabRole::Search` places a tab in iOS's trailing search slot (rendering as a regular tab elsewhere), `TabBarMinimizeBehavior` (`Automatic`, `Never`, `OnScrollDown`, `OnScrollUp`) lets iOS 26 collapse the tab bar on scroll, and `.bottom_accessory(view)` mounts a floating bar such as a mini-player above the iOS 26 tab bar (ignored on platforms without that slot).
 
+### Standalone tab strip
+
+`Tabs` owns and switches a whole content tree per tab. When the strip is decoupled from the content area — an editor document strip, browser tab bar, or terminal session bar whose active pane you render elsewhere — use `TabStrip::new(&selection, items)` with `TabStripItem::new(label)`. The items take the same collection shapes as `Tabs` (tuples, arrays, `Vec`, or a `ForEach` over a reactive `BindingList`), the strip stays compact, scrolls horizontally on overflow, and supports per-tab close affordances, drag-to-reorder, and pinned leading/trailing action slots — on Apple and Hydrolysis:
+
+```rust
+use waterui::navigation::{TabMove, TabStrip, TabStripItem};
+use waterui::prelude::*;
+
+#[derive(Clone, PartialEq, Identifiable)]
+struct DocTab {
+    #[id]
+    id: u64,
+    title: Str,
+    pinned: bool,
+}
+
+fn document_strip(active: Binding<u64>, docs: BindingList<DocTab>) -> impl View {
+    let close_docs = docs.clone();
+    let move_docs = docs.clone();
+
+    TabStrip::new(
+        &active,
+        ForEach::new(docs, |doc: DocTab| {
+            TabStripItem::new(doc.title).closable(!doc.pinned)
+        }),
+    )
+    .on_close(move |id: u64| {
+        if let Some(pos) = close_docs.position(&id) {
+            let _ = close_docs.clone().remove(pos);
+        }
+    })
+    .on_move(move |mv: TabMove<u64>| {
+        move_docs.clone().move_item(mv.from(), mv.to());
+    })
+    .trailing(button("+").borderless().action(|| {}))
+}
+```
+
+`TabStrip::on_close(id)` gives every tab a close affordance unless an item opts out with `.closable(false)` (a reactive signal works too, as above for pinned tabs); a per-item `.on_close(..)` replaces the strip handler for that tab. `TabMove<T>` exposes `mv.id()`, `mv.target()`, `mv.from()`, and `mv.to()` — the post-removal insertion index, matching `ListMove` semantics — so `BindingList::move_item` applies it directly. `.leading(view)` and `.trailing(view)` pin action chrome (a `"+"` new-tab button, a profile chip) outside the horizontally scrolling tab track.
+
 ## Split view
 
 `NavigationSplitView` builds two- and three-column layouts for mail clients, browsers, and settings windows. You own a `Binding<Option<T>>` (`T: Clone + Ord + 'static`), and the detail closure receives the unwrapped `T` and returns a `NavigationView`:

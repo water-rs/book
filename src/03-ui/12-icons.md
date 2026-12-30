@@ -139,7 +139,7 @@ When one codebase wants SF Symbols on Apple and a portable icon set elsewhere, p
 waterui-backend-core = { version = "0.6", default-features = false }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
-waterui-icons-lucide = "0.5"
+waterui-icons-lucide = "0.6"
 ```
 
 ```rust,ignore

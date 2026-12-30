@@ -32,15 +32,15 @@ Platform support follows the framework tiers: macOS, iOS, and Android are verifi
 
 ## Choosing a backend
 
-Each platform defaults to one backend: `apple` on macOS and iOS, `hydrolysis` on Android, Windows, and Web, and `gtk4` on Linux. Override a platform's default in `Water.toml` under `[platforms.<name>]`; an explicit `--backend` flag must match that declaration if present:
+Each platform defaults to one backend: `apple` on macOS and iOS, `hydrolysis` on Android, Windows, Linux, and Web. Override a platform's default in `Water.toml` under `[platforms.<name>]`; an explicit `--backend` flag must match that declaration if present:
 
 ```toml
 [platforms.linux]
-backend = "hydrolysis"
+backend = "gtk4"
 ```
 
 ```bash
-water package --platform linux --backend hydrolysis
+water package --platform linux --backend gtk4 -y
 ```
 
 Valid backend names are `apple`, `gtk4`, `hydrolysis`, and `winui`. Incompatible host/platform/backend combinations fail before compilation starts: desktop packages build on their matching OS, the Apple backend requires macOS, and Android and Web cross-compile from any host. Experimental backends (`gtk4`, `winui`) prompt for confirmation unless you pass `-y` (required in non-interactive CI).
@@ -79,8 +79,8 @@ water package --platform ios --device 00008110-001234567890401E
 On Linux, `--format` controls the output package:
 
 ```bash
-water package --platform linux --backend hydrolysis --format deb
-water package --platform linux --backend hydrolysis --format rpm
+water package --platform linux --format deb
+water package --platform linux --format rpm
 ```
 
 `dir` (the default) writes a staged directory. `deb` and `rpm` install the app under `/opt/<bundle id>`, symlink `/usr/bin/<binary>`, and place desktop entries and icons under `/usr/share`. Both read `Maintainer`, `license`, and `description` from the app crate's `Cargo.toml` (`[package] authors`, `license`, `description`) and fail if any field is missing.
@@ -279,4 +279,4 @@ Those three keys are the complete table (unknown keys fail parsing):
 
 ## Next steps
 
-Test release packages on physical devices before shipping, and iterate with [Previews](01-preview.md) and [The inspector](05-inspector.md) on debug builds. For toolchain or build environment issues, see [Troubleshooting](../appendix/troubleshooting.md).
+Test release packages on physical devices before shipping: `water run --artifact <PATH>` installs and launches a packaged `.app`, `.apk`, or standalone executable without rebuilding it. See the `--artifact` flag in [The water CLI](../01-getting-started/01-cli.md). Iterate with [Previews](01-preview.md) and [The inspector](05-inspector.md) on debug builds. For toolchain or build environment issues, see [Troubleshooting](../appendix/troubleshooting.md).

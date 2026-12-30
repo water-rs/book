@@ -8,7 +8,7 @@
 > - Write a custom layout that obeys those contracts
 > - Learn what a backend does with the result, and where safe areas fit
 
-A parent proposes a size, the child answers with the size it chooses, and the parent places the child. Everything in this chapter follows from that negotiation. The rules live in [`docs/layout-spec.md`](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md), frozen as of 0.5.0 and amended once at 0.6.0 to add response geometry. That specification is normative (and guarded mechanically by `.github/workflows/layout-decision.yml`): any disagreement between the spec and the code is a bug in the code. This chapter explains the contract; the [layout chapter](../03-ui/02-layout.md) covers day-to-day container usage.
+A parent proposes a size, the child answers with the size it chooses, and the parent places the child. Everything in this chapter follows from that negotiation. The rules live in [`docs/layout-spec.md`](https://github.com/water-rs/waterui/blob/main/docs/layout-spec.md), frozen as of 0.5.0 and amended at 0.6.0 to add response geometry. That specification is normative (and guarded mechanically by `.github/workflows/layout-decision.yml`): any disagreement between the spec and the code is a bug in the code. This chapter explains the contract; the [layout chapter](../03-ui/02-layout.md) covers day-to-day container usage.
 
 ## Logical pixels
 
@@ -232,7 +232,7 @@ A view leaving with a removal transition exits semantic membership immediately (
 | `Grid` | Fixed column count. Under a finite width each column is `max(0, (width - spacing * (columns - 1)) / columns)` wide and the grid answers the proposal width; otherwise each column is as wide as its widest cell's ideal answer. Cells are proposed `(column width, None)`. A `GridRow` is construction-time grouping and has no size of its own. |
 | `Spacer` | `MainAxis`. Answers its minimum length (`spacer_min(n)`, 0 by default) to every measurement on the stack's main axis and zero elsewhere. Reported extent during allocation is `max(minimum, offer)`. |
 | `Divider` | Orientation comes from the enclosing stack: 1pt wide in an `HStack`, 1pt high in a `VStack`, and a horizontal rule in a container that establishes no axis. Stretch is `CrossAxis`. |
-| Lazy containers (`List`, lazy stacks) | Virtualized along one axis with the same per-child protocol over the realized children. Their response comes from the logical extent state their measurement uses, never from the union of realized children. |
+| Lazy containers (`List`, lazy stacks, `Grid::for_each`) | Virtualized along one axis with the same per-child protocol over the realized children. Their response comes from the logical extent state their measurement uses, never from the union of realized children. A virtualized grid resolves its columns once per pass before placing any row: a finite width proposal (`0` included) divides it equally exactly as the eager `Grid`; an unspecified or infinite width resolves each column from a running per-column intrinsic estimate — the widest natural-width answer a realized cell in that column has reported, seeded once for column 0 by the pinned first item's natural width. Estimates only grow, a membership change or cell replacement clears them, and every realized cell remeasures at its column's resolved width for the row-height pass. |
 
 ## Reactive layout parameters
 

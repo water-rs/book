@@ -90,7 +90,7 @@ fn dark_section() -> impl View {
 }
 ```
 
-Several built-in modifiers work through the same mechanism: `.foreground(color)` installs a `ForegroundOverride` plugin into the subtree, and ambient settings such as `ControlSize`, `DefaultFont`, `ToggleStyle`, `PickerStyle`, `ListStyle`, `TextSelectable`, `IconSize`, and `TranslationCatalog` all implement `Plugin`. See [Styling](../03-ui/11-styling.md) for the theme tokens views consume.
+Several built-in modifiers work through the same mechanism: `.foreground(color)` installs a `ForegroundOverride` plugin into the subtree, and ambient settings such as `ControlSize`, `DefaultFont`, `ToggleStyle`, `PickerStyle`, `TextFieldStyle`, `ListStyle`, `TextSelectable`, `IconSize`, and `TranslationCatalog` all implement `Plugin`. See [Styling](../03-ui/11-styling.md) for the theme tokens views consume.
 
 ## Building a plugin
 

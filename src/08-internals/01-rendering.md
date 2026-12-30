@@ -184,6 +184,8 @@ Its render path is split into three stages. First, `HydroBackend` implements `Na
 
 Painters combine where useful. Building Hydrolysis with both `gpu` and `cpu` renders on the GPU when a usable hardware adapter exists and falls back to `cherenkov-cpu` when the host has no hardware GPU. On Android, enabling `hwui` alongside `gpu` keeps HWUI as the UI painter while retaining the GPU stack for hosted `GpuView` content; `--no-default-features --features hwui` strips the GPU stack out completely.
 
+On the `hwui` painter, the within-window `Material` levels (`Regular`, `Thick`, `UltraThick`) lower to `RenderNode` backdrop captures at a quarter of device resolution, filtered by the level's color-then-blur `RenderEffect` chain to match the measured Cherenkov treatment. Custom WGSL backdrop shaders (`ChromeMaterial`) have no HWUI pipeline and report a contract violation at mount.
+
 View filters and shader effects run through Filtrate (`graphics/filtrate/`). A `Filter` is pure data describing WGSL stages composed by `cherenkov-shader` and typed as either a `ColorFilter` or a `SpatialFilter`. On GPU targets, Cherenkov and Filtrate's `Executor` run those stages on `wgpu` textures (and on Apple, `waterui-apple` fuses filter chains across views). On `cherenkov-cpu`, supported filters execute across raster bands through Filtrate's CPU lane executor (`lanes` feature); arbitrary GPU-only effects or `GpuView` leaves reaching a CPU-only build report a contract violation at mount.
 
 Hosts own the native event loop directly (Hydrolysis does not use `winit`): Win32 with DirectComposition on Windows, native Wayland and X11 on Linux, `cocoa-ui` AppKit/UIKit on macOS and iOS, the JNI/Kotlin host on Android, `wasm-bindgen`/`web-sys` on the web, and `HeadlessRuntime`/`SemanticRuntime` for tests and offscreen captures. Every host installs a `LocalExecutor` bound to its own loop rather than calling a blocking `start_main_executor`.
@@ -213,7 +215,7 @@ Every leaf and container reports how it expands into spare space through `Stretc
 
 A parent negotiates with each `SubView` using `ProposalSize`, independently per axis: `None` asks for the ideal size, `Some(0.0)` for the minimum, `Some(f32::INFINITY)` for the maximum, and `Some(v)` to fit within `v`. The child answers with `ViewDimensions`, obeying `min <= ideal <= max`. `SubView::measure` is pure within one pass and may be called repeatedly with different proposals, so expensive measurements such as text shaping must cache inside the `SubView`, never inside `Layout`. Measurement runs single-threaded on the layout thread.
 
-Layout semantics are frozen as of 0.5.0 (with one 0.6.0 amendment adding response geometry) and specified normatively in `docs/layout-spec.md`. See [the Layout chapter](../03-ui/02-layout.md) and [The layout engine](03-layout-engine.md) for the full contract.
+Layout semantics are frozen as of 0.5.0 (amended at 0.6.0 to add response geometry) and specified normatively in `docs/layout-spec.md`. See [the Layout chapter](../03-ui/02-layout.md) and [The layout engine](03-layout-engine.md) for the full contract.
 
 ## Reading a render problem
 
