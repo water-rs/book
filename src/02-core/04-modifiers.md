@@ -644,6 +644,7 @@ fn size_picker() -> impl View {
 - `capture(&handle)` (requires the `capture` feature) wires a `CaptureHandle<V>` to the active backend's offscreen `ViewRenderer` when the view dispatches, keeping `V` statically typed without erasing to `AnyView`.
 - `dynamic_range(range)` takes `impl IntoSignal<DynamicRange>` (`DynamicRange::Standard` or `DynamicRange::High`, in the prelude).
 - `frame_rate(rate)` joins the window's refresh-rate vote (`impl IntoSignal<Option<FrameRate>>`) while mounted and visible.
+- `on_animation_frame(active, handler)` runs a handler once per window frame while the view is visible and `active` is true. See [the animation chapter](../06-advanced/01-animation.md#running-code-on-every-frame).
 - `transition(t)` attaches structural insertion/removal animations inside `when`, `watch`, or `ForEach` boundaries; see [Animation](../06-advanced/01-animation.md).
 - `with(value)`, `install(plugin)`, `hooks(hooks)`, and `metadata(key)` extend environment values, plugins, native hooks, and custom metadata; see [the Environment chapter](03-environment.md) and [Library authoring](../08-internals/05-library-authoring.md).
 
@@ -736,7 +737,7 @@ Every method of `ViewExt` (`waterui/src/view.rs`) and `FilterViewExt` (`waterui/
 | Interaction | `on_tap`, `on_long_press`, `gesture`, `hittable`, `window_drag_region`, `disabled`, `selected`, `interaction_state`, `state` |
 | Feedback | `cursor`, `tooltip`, `badge`, `sensory_feedback` (`haptics` feature) |
 | Event | `event`, `on_hover`, `on_hover_enter`, `on_hover_move`, `on_hover_exit`, `on_key_press` ([keyboard](../06-advanced/09-keyboard-focus.md)), `focused` |
-| Lifecycle | `lifecycle`, `on_appear`, `on_disappear`, `on_change`, `task`, `task_for` |
+| Lifecycle | `lifecycle`, `on_appear`, `on_disappear`, `on_change`, `on_animation_frame`, `task`, `task_for` |
 | Presentation | `context_menu` (`menu`, default; [menus](../03-ui/09-menus.md)), `anchored_overlay`, `sheet`, `dialog` (`dialog`, default), `snackbar_host`, `snackbar_host_with_icons` (`snackbar`, default; [overlays](../03-ui/10-overlays.md)), `navigation_title` (`navigation`, default; [navigation](../03-ui/07-navigation.md)) |
 | Drag and drop | `draggable`, `drop_destination` ([drag and drop](../06-advanced/10-drag-drop.md)) |
 | Accessibility | `a11y_label`, `a11y_value`, `a11y_hint`, `a11y_role`, `a11y_id`, `a11y_hidden`, `a11y_state`, `a11y_live`, `a11y_action`, `a11y_adjustable`, `a11y_geometry`, `a11y_children` |
