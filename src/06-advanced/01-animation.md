@@ -6,6 +6,7 @@
 > - Animate view insertion and removal with property transitions and opt-in GPU pixel transitions
 > - Morph between built-in shapes with `ShapeExt::morph_to`
 > - Implement `Interpolatable` and `Animatable`, and drive an `AnimationTrack` yourself
+> - Run code on every animation frame of a visible view with `.on_animation_frame`
 
 WaterUI has no imperative "animate from A to B" call. Instead, you attach an
 `Animation` to a reactive signal, and every later update to that signal
@@ -606,6 +607,58 @@ spring redirects smoothly instead of snapping to zero velocity. Passing `None`
 stateless one-off sampling without a track, call `Animation::interpolate`,
 `Animation::progress`, or `Animation::is_complete` directly with an elapsed
 `Duration`.
+
+## Running code on every frame
+
+An `Animation` needs a target. Motion that you compute step by step, such as a
+wheel slowing down under friction, has none until it stops. Attach
+`.on_animation_frame(active, handler)` to the view that shows it: while the view
+is visible and `active` is true, the handler runs on the UI thread once per
+window frame, before that frame is rendered.
+
+```rust
+use waterui::prelude::*;
+
+fn wheel(degrees: &Binding<f32>, velocity: &Binding<f32>) -> impl View {
+    let moving = velocity.clone().map(|velocity| velocity.abs() > 1.0);
+    let spin = velocity.clone();
+    let (degrees, velocity) = (degrees.clone(), velocity.clone());
+
+    vstack((
+        Blue.size(80.0, 80.0)
+            .rotation(degrees.clone().map(Angle::degrees))
+            .on_animation_frame(moving, move |frame: AnimationFrame| {
+                let seconds = frame.delta().as_secs_f32();
+                let speed = velocity.snapshot();
+                degrees.set((degrees.snapshot() + speed * seconds) % 360.0);
+                velocity.set(speed * (-1.5 * seconds).exp());
+            }),
+        button("Spin").action(move || spin.set(720.0)),
+    ))
+}
+```
+
+`active` takes a `bool` or any boolean signal. Here it is derived from the
+velocity, so the callbacks stop by themselves once the wheel has nearly stopped,
+and start again when the button sets a new velocity.
+
+`AnimationFrame` carries two values:
+
+- `delta()` is the time since the previous callback. Scale motion by it rather
+  than by a fixed step, because displays refresh at different rates. It is zero
+  on the first callback and on the first one after the view was hidden or
+  `active` was false, so motion resumes where it stopped instead of jumping.
+- `presentation_time()` is the platform's estimate of when the frame reaches the
+  screen, or `None` where the platform gives none.
+
+A callback does not repaint anything on its own; the views reading the signals
+you set in it do. To ask for a particular refresh rate, add
+[`.frame_rate(rate)`](../02-core/04-modifiers.md). The callback also ignores
+`ReduceMotion`, so include that setting in `active` when the motion is only
+decorative. Extractors may follow the frame argument, as in `.on_change`.
+
+Use an `Animation` whenever there is a target value: the renderer interpolates
+it without running your code each frame.
 
 ## Testing animation
 
